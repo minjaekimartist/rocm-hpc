@@ -7,15 +7,15 @@ use super::*;
 pub enum Mask {
     /// Every token sees every other.
     None,
-    /// Tokens see only themselves and earlier ones, as in language models. The
-    /// last two dimensions must be equal.
+    /// Tokens see only themselves and earlier ones, as in language models. If there
+    /// are fewer queries than keys, they belong to the last tokens.
     Causal,
 }
 
 /// # Transformers
 ///
-/// These work for every element type. For matrix products, use
-/// [`Blas`](crate::blas::Blas) with the `rocblas` feature. `examples/transformer.rs`
+/// These work for every element type. With the `rocblas` feature, there is also
+/// `Attention`, and `Blas` for matrix products. `examples/transformer.rs`
 /// is a complete language model.
 impl Nn<'_> {
     /// Adds `x` to `y`, for example for residual connections or to accumulate
@@ -124,23 +124,41 @@ impl Nn<'_> {
         x: TensorRef<'_, T>,
         y: TensorMut<'_, T>,
     ) -> Result<()> {
-        let [queries, keys] = attention_sizes(x.shape())?;
-        if mask == Mask::Causal && queries != keys {
-            return invalid(format!(
-                "attention_softmax: a causal mask needs as many queries as keys, not {queries} and {keys}"
-            ));
-        }
+        attention_sizes(mask, x.shape())?;
         same("attention_softmax y", y.shape(), x.shape())?;
         self.uses(&[x.memory, y.memory])?;
+        self.launch_softmax(mask, x.ptr, y)
+    }
+
+    /// Like [`attention_softmax`](Self::attention_softmax), replacing the scores.
+    #[cfg(feature = "rocblas")]
+    pub(super) fn softmax_in_place<T: Element>(
+        &mut self,
+        mask: Mask,
+        x: TensorMut<'_, T>,
+    ) -> Result<()> {
+        self.uses(&[x.memory])?;
+        self.launch_softmax(mask, x.ptr, x)
+    }
+
+    /// `x` has the shape of `y`, and can be the same memory.
+    fn launch_softmax<T: Element>(
+        &mut self,
+        mask: Mask,
+        x: *const T,
+        y: TensorMut<'_, T>,
+    ) -> Result<()> {
+        let [queries, keys] = attention_sizes(mask, y.shape())?;
         let kernel = self.kernels::<T>()?.attention_softmax;
-        let causal = u32::from(mask == Mask::Causal);
+        let causal = if mask == Mask::Causal { queries } else { 0 };
         // SAFETY: the arguments match the kernel in `nn.hip`. Each block stays
-        // within its row of `keys` elements.
+        // within its row of `keys` elements, and is done reading an element before
+        // it writes there.
         unsafe {
             self.stream.launch(
                 &kernel,
-                rows(x.shape.count(), keys),
-                (y.ptr as u64, x.ptr as u64, keys as u32, causal),
+                rows(y.shape.count(), keys),
+                (y.ptr as u64, x as u64, keys as u32, causal as u32),
             )
         }
     }
@@ -153,17 +171,41 @@ impl Nn<'_> {
         y: TensorRef<'_, T>,
         dx: TensorMut<'_, T>,
     ) -> Result<()> {
-        let [_, keys] = attention_sizes(y.shape())?;
+        attention_sizes(Mask::None, y.shape())?;
         same("attention_softmax_backward dy", dy.shape(), y.shape())?;
         same("attention_softmax_backward dx", dx.shape(), y.shape())?;
         self.uses(&[dy.memory, y.memory, dx.memory])?;
+        self.launch_softmax_backward(dy.ptr, y, dx)
+    }
+
+    /// Like [`attention_softmax_backward`](Self::attention_softmax_backward),
+    /// replacing the gradient for the output with the one for the scores.
+    #[cfg(feature = "rocblas")]
+    pub(super) fn softmax_backward_in_place<T: Element>(
+        &mut self,
+        y: TensorRef<'_, T>,
+        d: TensorMut<'_, T>,
+    ) -> Result<()> {
+        same("attention_softmax_backward dy", d.shape(), y.shape())?;
+        self.uses(&[y.memory, d.memory])?;
+        self.launch_softmax_backward(d.ptr, y, d)
+    }
+
+    /// All have the same shape, and `dx` can be the same memory as `dy`.
+    fn launch_softmax_backward<T: Element>(
+        &mut self,
+        dy: *const T,
+        y: TensorRef<'_, T>,
+        dx: TensorMut<'_, T>,
+    ) -> Result<()> {
+        let [_, keys] = attention_sizes(Mask::None, y.shape())?;
         let kernel = self.kernels::<T>()?.attention_softmax_backward;
-        // SAFETY: as in `attention_softmax`.
+        // SAFETY: as in `launch_softmax`.
         unsafe {
             self.stream.launch(
                 &kernel,
                 rows(y.shape.count(), keys),
-                (dx.ptr as u64, dy.ptr as u64, y.ptr as u64, keys as u32),
+                (dx.ptr as u64, dy as u64, y.ptr as u64, keys as u32),
             )
         }
     }
@@ -175,9 +217,14 @@ fn rows(count: usize, len: usize) -> Grid {
     Grid::new((count / len) as u32, threads as u32)
 }
 
-fn attention_sizes(shape: &[usize]) -> Result<[usize; 2]> {
-    match shape {
-        &[.., queries, keys] => Ok([queries, keys]),
+/// The number of queries and keys.
+fn attention_sizes(mask: Mask, shape: &[usize]) -> Result<[usize; 2]> {
+    match *shape {
+        [.., queries, keys] if mask == Mask::Causal && queries > keys => invalid(format!(
+            "attention_softmax: a causal mask needs at least as many keys as queries, not \
+             {queries} queries and {keys} keys"
+        )),
+        [.., queries, keys] => Ok([queries, keys]),
         _ => invalid("attention_softmax: needs at least 2 dimensions".into()),
     }
 }

@@ -15,10 +15,14 @@ use bytemuck::Pod;
 pub use half::{bf16, f16};
 use std::{collections::HashMap, ffi::c_void, marker::PhantomData, ptr::null_mut};
 
+#[cfg(feature = "rocblas")]
+mod attention;
 mod backward;
 mod checkpoint;
 mod sequence;
 mod train;
+#[cfg(feature = "rocblas")]
+pub use attention::{Attention, AttentionState, KvCache};
 pub use backward::{BatchNormTrain, ConvGrads, NormGrads};
 pub use checkpoint::Checkpoint;
 pub use sequence::Mask;
@@ -384,6 +388,10 @@ struct Kernels {
     clear_sums: Kernel,
     embedding: Kernel,
     embedding_sums: Kernel,
+    #[cfg(feature = "rocblas")]
+    join_heads: Kernel,
+    #[cfg(feature = "rocblas")]
+    split_heads: Kernel,
     store_sums: Kernel,
 }
 
@@ -792,6 +800,10 @@ impl<'s> Nn<'s> {
             clear_sums: module.kernel("clear_sums")?,
             embedding: module.kernel("embedding")?,
             embedding_sums: module.kernel("embedding_sums")?,
+            #[cfg(feature = "rocblas")]
+            join_heads: module.kernel("join_heads")?,
+            #[cfg(feature = "rocblas")]
+            split_heads: module.kernel("split_heads")?,
             store_sums: module.kernel("store_sums")?,
         };
         self.kernels.insert(T::TYPE.0, kernels.clone());

@@ -1799,13 +1799,16 @@ mod backward {
             (&[4, 17], Mask::None),
             (&[1, 1], Mask::Causal),
             (&[300, 300], Mask::Causal),
+            (&[2, 3, 4, 9], Mask::Causal), // the last 4 of 9 tokens
+            (&[2, 1, 5], Mask::Causal),
         ];
         for (shape, mask) in cases {
-            let (len, keys) = (shape.iter().product::<usize>(), shape[shape.len() - 1]);
+            let len = shape.iter().product::<usize>();
+            let (queries, keys) = (shape[shape.len() - 2], shape[shape.len() - 1]);
             let softmax = |x: &[f64]| -> Vec<f64> {
                 let row = |(r, x): (usize, &[f64])| {
                     let used = if mask == Mask::Causal {
-                        r % keys + 1
+                        keys - queries + r % queries + 1
                     } else {
                         keys
                     };
@@ -1923,7 +1926,7 @@ mod backward {
         invalid(nn.embedding(t(&[4, 2]), ids, m!(8, 2)));
         invalid(nn.embedding(t(&[4, 2]), ids, m!(2, 4, 3)));
         invalid(nn.embedding_backward(ids, t(&[2, 4, 3]), m!(4, 2)));
-        invalid(nn.attention_softmax(Mask::Causal, t(&[2, 4]), m!(2, 4)));
+        invalid(nn.attention_softmax(Mask::Causal, t(&[4, 2]), m!(4, 2)));
         invalid(nn.attention_softmax(Mask::None, t(&[8]), m!(8)));
         invalid(nn.attention_softmax(Mask::None, t(&[2, 4]), m!(4, 2)));
         invalid(nn.attention_softmax_backward(t(&[2, 4]), t(&[2, 2]), m!(2, 2)));

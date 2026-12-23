@@ -20,9 +20,10 @@
 //! tensor `[rows, features]` is a matrix with `features` rows here, and a layer
 //! computes `W * x` with one input per column.
 
-use hpc::blas::{BatchMut, BatchRef, Blas, MatMut, MatRef, Scalar};
+use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    Activation, Adam, Checkpoint, Element, Mask, Nn, NormGrads, Param, TensorMut, TensorRef, bf16,
+    Activation, Adam, Attention, AttentionState, Checkpoint, Element, KvCache, Mask, Nn, NormGrads,
+    Param, TensorMut, TensorRef, bf16,
 };
 use hpc::{Buffer, Device, Result, Stream};
 use std::{collections::BTreeSet, io::Write, path::Path, time::Instant};
@@ -77,15 +78,6 @@ impl<T: Number> Weight<T> {
     }
 }
 
-/// Which tokens of a buffer to use: `first`, `first + step`, and so on.
-#[derive(Clone, Copy)]
-struct Every {
-    first: usize,
-    step: usize,
-}
-
-const ALL: Every = Every { first: 0, step: 1 };
-
 /// `y = W * x` for each token.
 struct Linear<T> {
     w: Weight<T>,
@@ -107,14 +99,13 @@ impl<T: Number> Linear<T> {
     fn forward(
         &self,
         gpu: &mut Gpu,
-        (x, from): (&Buffer<T>, Every),
+        x: &Buffer<T>,
         n: usize,
         keep: f32,
-        (y, to): (&mut Buffer<T>, Every),
+        y: &mut Buffer<T>,
     ) -> Result<()> {
-        let (i, o) = (self.inputs, self.outputs);
-        let x = MatRef::with_layout(x, from.first * i, i, n, from.step * i)?;
-        let y = MatMut::with_layout(y, to.first * o, o, n, to.step * o)?;
+        let x = MatRef::new(x, self.inputs, n)?;
+        let y = MatMut::new(y, self.outputs, n)?;
         gpu.blas.gemm(1.0, self.matrix()?, x, keep, y)
     }
 
@@ -185,19 +176,18 @@ impl<T: Number> Norm<T> {
 }
 
 /// Lets each token gather information from earlier ones.
-struct Attention<T> {
+struct AttentionLayer<T> {
     norm: Norm<T>,
     /// Queries, keys and values, next to each other for each token.
     qkv: Linear<T>,
     out: Linear<T>,
-    heads: usize,
     // From the last forward pass, for the backward pass.
     normed: Buffer<T>,
-    /// The output of `qkv`. `step` finds the keys and values of earlier tokens here.
     projected: Buffer<T>,
-    /// `[heads, batch, tokens, tokens]`
-    weights: Buffer<T>,
+    state: AttentionState<T>,
     mixed: Buffer<T>,
+    /// Earlier tokens of the texts that `Model::next` writes.
+    cache: KvCache<T>,
 }
 
 /// Works on each token separately.
@@ -218,23 +208,21 @@ struct Scratch<T> {
     /// `[tokens, 4 * width]`
     wide_a: Buffer<T>,
     wide_b: Buffer<T>,
-    /// Like `Attention::weights`.
-    scores: Buffer<T>,
-    dweights: Buffer<T>,
+    attention: Attention<T>,
 }
 
-impl<T: Number> Attention<T> {
-    fn new(s: &Stream, rng: &mut Rng, c: &Config) -> Result<Self> {
+impl<T: Number> AttentionLayer<T> {
+    fn new(s: &Stream, rng: &mut Rng, c: &Config, attention: &Attention<T>) -> Result<Self> {
         let n = c.batch * c.context;
-        Ok(Attention {
+        Ok(AttentionLayer {
             norm: Norm::new(s, c.width)?,
             qkv: Linear::new(s, rng, c.width, 3 * c.width, 0.02)?,
             out: Linear::new(s, rng, c.width, c.width, c.residual_std())?,
-            heads: c.heads,
             normed: Buffer::zeroed(s, n * c.width)?,
             projected: Buffer::zeroed(s, n * 3 * c.width)?,
-            weights: Buffer::zeroed(s, c.heads * n * c.context)?,
+            state: AttentionState::new(s, attention)?,
             mixed: Buffer::zeroed(s, n * c.width)?,
+            cache: KvCache::new(s, attention)?,
         })
     }
 
@@ -247,98 +235,42 @@ impl<T: Number> Attention<T> {
         [batch, tokens]: [usize; 2],
         y: &mut Buffer<T>,
     ) -> Result<()> {
-        let n = batch * tokens;
+        let (n, width) = (batch * tokens, self.qkv.inputs);
         self.norm.forward(gpu, x, n, &mut self.normed)?;
         self.qkv
-            .forward(gpu, (&self.normed, ALL), n, 0.0, (&mut self.projected, ALL))?;
-
-        let split = Split::new(self.qkv.inputs, self.heads, batch, tokens);
-        for head in 0..self.heads {
-            let [q, k, _] = split.qkv(&self.projected, head)?;
-            let scores = split.scores_mut(&mut scratch.scores, head)?;
-            gpu.blas
-                .gemm_batched(split.scale(), k.t(), q, 0.0, scores)?;
-        }
-        let shape = [self.heads * batch, tokens, tokens];
-        gpu.nn.attention_softmax(
+            .forward(gpu, &self.normed, n, 0.0, &mut self.projected)?;
+        scratch.attention.forward(
+            &mut gpu.nn,
+            &mut gpu.blas,
             Mask::Causal,
-            TensorRef::new(&scratch.scores, &shape)?,
-            TensorMut::new(&mut self.weights, &shape)?,
+            TensorRef::new(&self.projected, &[batch, tokens, 3 * width])?,
+            TensorMut::new(&mut self.mixed, &[batch, tokens, width])?,
+            &mut self.state,
         )?;
-        for head in 0..self.heads {
-            let [.., v] = split.qkv(&self.projected, head)?;
-            let weights = split.scores(&self.weights, head)?;
-            let mixed = split.mixed_mut(&mut self.mixed, head)?;
-            gpu.blas.gemm_batched(1.0, v, weights, 0.0, mixed)?;
-        }
-
         gpu.stream.copy(x, y)?;
-        self.out.forward(gpu, (&self.mixed, ALL), n, 1.0, (y, ALL))
+        self.out.forward(gpu, &self.mixed, n, 1.0, y)
     }
 
-    /// `x += attention(norm(x))` for one token at `place` in each of `texts`
-    /// sequences. The tokens before it have to be in `projected`, from `forward`
-    /// with sequences of `context` tokens or from `step`.
-    fn step(
+    /// `x += attention(norm(x))` for tokens that follow those in `cache`.
+    fn extend(
         &mut self,
         gpu: &mut Gpu,
         scratch: &mut Scratch<T>,
-        [context, texts]: [usize; 2],
-        place: usize,
+        [batch, tokens]: [usize; 2],
         x: &mut Buffer<T>,
     ) -> Result<()> {
-        self.norm.forward(gpu, x, texts, &mut self.normed)?;
-        let to = Every {
-            first: place,
-            step: context,
-        };
-        self.qkv.forward(
-            gpu,
-            (&self.normed, ALL),
-            texts,
-            0.0,
-            (&mut self.projected, to),
+        let (n, width) = (batch * tokens, self.qkv.inputs);
+        self.norm.forward(gpu, x, n, &mut self.normed)?;
+        self.qkv
+            .forward(gpu, &self.normed, n, 0.0, &mut self.projected)?;
+        scratch.attention.extend(
+            &mut gpu.nn,
+            &mut gpu.blas,
+            TensorRef::new(&self.projected, &[batch, tokens, 3 * width])?,
+            TensorMut::new(&mut self.mixed, &[batch, tokens, width])?,
+            &mut self.cache,
         )?;
-
-        let (width, heads, keys) = (self.qkv.inputs, self.heads, place + 1);
-        let (size, ld) = (width / heads, 3 * width);
-        // How far apart texts and heads are in `projected`, the scores and `mixed`.
-        let text = (texts, [context * ld, keys, width]);
-        let head = (heads, [size, texts * keys, size]);
-        // Batches of whichever there are more of, so that there are fewer.
-        let ((batches, apart), (count, stride)) = if texts < heads {
-            (text, head)
-        } else {
-            (head, text)
-        };
-        let part = |x, batch, i, first, tokens| {
-            let offset = batch * apart[0] + first * ld + i * width;
-            BatchRef::with_layout(x, offset, size, tokens, ld, stride[0], count)
-        };
-        let scale = 1.0 / (size as f32).sqrt();
-        for batch in 0..batches {
-            let q = part(&self.projected, batch, 0, place, 1)?;
-            let k = part(&self.projected, batch, 1, 0, keys)?;
-            let (y, offset) = (&mut scratch.scores, batch * apart[1]);
-            let y = BatchMut::with_layout(y, offset, keys, 1, keys, stride[1], count)?;
-            gpu.blas.gemm_batched(scale, k.t(), q, 0.0, y)?;
-        }
-        let shape = [heads * texts, 1, keys];
-        gpu.nn.attention_softmax(
-            Mask::None, // there are no later tokens
-            TensorRef::new(&scratch.scores, &shape)?,
-            TensorMut::new(&mut self.weights, &shape)?,
-        )?;
-        for batch in 0..batches {
-            let v = part(&self.projected, batch, 2, 0, keys)?;
-            let (w, offset) = (&self.weights, batch * apart[1]);
-            let w = BatchRef::with_layout(w, offset, keys, 1, keys, stride[1], count)?;
-            let (y, offset) = (&mut self.mixed, batch * apart[2]);
-            let y = BatchMut::with_layout(y, offset, size, 1, size, stride[2], count)?;
-            gpu.blas.gemm_batched(1.0, v, w, 0.0, y)?;
-        }
-        self.out
-            .forward(gpu, (&self.mixed, ALL), texts, 1.0, (x, ALL))
+        self.out.forward(gpu, &self.mixed, n, 1.0, x)
     }
 
     /// Turns `d` from the gradient for `y` into the one for `x`.
@@ -350,116 +282,27 @@ impl<T: Number> Attention<T> {
         [batch, tokens]: [usize; 2],
         d: &mut Buffer<T>,
     ) -> Result<()> {
-        let n = batch * tokens;
-        let dmixed = &mut scratch.a;
-        self.out.backward(gpu, d, &self.mixed, n, dmixed)?;
-
-        let split = Split::new(self.qkv.inputs, self.heads, batch, tokens);
-        let dqkv = &mut scratch.wide_a;
-        for head in 0..self.heads {
-            let [.., v] = split.qkv(&self.projected, head)?;
-            let dmixed = split.mixed(dmixed, head)?;
-            let dweights = split.scores_mut(&mut scratch.dweights, head)?;
-            gpu.blas.gemm_batched(1.0, v.t(), dmixed, 0.0, dweights)?;
-            let weights = split.scores(&self.weights, head)?;
-            let dv = split.qkv_mut(dqkv, head, 2)?;
-            gpu.blas.gemm_batched(1.0, dmixed, weights.t(), 0.0, dv)?;
-        }
-        let shape = [self.heads * batch, tokens, tokens];
-        gpu.nn.attention_softmax_backward(
-            TensorRef::new(&scratch.dweights, &shape)?,
-            TensorRef::new(&self.weights, &shape)?,
-            TensorMut::new(&mut scratch.scores, &shape)?,
+        let (n, width) = (batch * tokens, self.qkv.inputs);
+        let Scratch {
+            a,
+            b,
+            wide_a: dqkv,
+            attention,
+            ..
+        } = scratch;
+        self.out.backward(gpu, d, &self.mixed, n, a)?;
+        attention.backward(
+            &mut gpu.nn,
+            &mut gpu.blas,
+            TensorRef::new(a, &[batch, tokens, width])?,
+            &self.state,
+            TensorMut::new(dqkv, &[batch, tokens, 3 * width])?,
         )?;
-        for head in 0..self.heads {
-            let [q, k, _] = split.qkv(&self.projected, head)?;
-            let dscores = split.scores(&scratch.scores, head)?;
-            let dq = split.qkv_mut(dqkv, head, 0)?;
-            gpu.blas.gemm_batched(split.scale(), k, dscores, 0.0, dq)?;
-            let dk = split.qkv_mut(dqkv, head, 1)?;
-            gpu.blas
-                .gemm_batched(split.scale(), q, dscores.t(), 0.0, dk)?;
-        }
-
-        self.qkv
-            .backward(gpu, dqkv, &self.normed, n, &mut scratch.a)?;
-        self.norm.backward(gpu, &scratch.a, x, n, &mut scratch.b)?;
-        let shape = [n, self.qkv.inputs];
-        gpu.nn.add(
-            TensorRef::new(&scratch.b, &shape)?,
-            TensorMut::new(d, &shape)?,
-        )
-    }
-}
-
-/// Finds the matrices of each attention head. Each batch has one per sequence.
-struct Split {
-    width: usize,
-    /// Features per head.
-    size: usize,
-    batch: usize,
-    tokens: usize,
-}
-
-impl Split {
-    fn new(width: usize, heads: usize, batch: usize, tokens: usize) -> Self {
-        let size = width / heads;
-        Split {
-            width,
-            size,
-            batch,
-            tokens,
-        }
-    }
-
-    /// Keeps scores from growing with the size of a head.
-    fn scale(&self) -> f32 {
-        1.0 / (self.size as f32).sqrt()
-    }
-
-    /// Queries, keys and values: `size` rows, and one column per token.
-    fn qkv<'a, T>(&self, x: &'a Buffer<T>, head: usize) -> Result<[BatchRef<'a, T>; 3]> {
-        let part = |i| {
-            let (offset, ld) = (i * self.width + head * self.size, 3 * self.width);
-            let stride = self.tokens * ld;
-            BatchRef::with_layout(x, offset, self.size, self.tokens, ld, stride, self.batch)
-        };
-        Ok([part(0)?, part(1)?, part(2)?])
-    }
-
-    fn qkv_mut<'a, T>(
-        &self,
-        x: &'a mut Buffer<T>,
-        head: usize,
-        part: usize,
-    ) -> Result<BatchMut<'a, T>> {
-        let (offset, ld) = (part * self.width + head * self.size, 3 * self.width);
-        let stride = self.tokens * ld;
-        BatchMut::with_layout(x, offset, self.size, self.tokens, ld, stride, self.batch)
-    }
-
-    /// One row per key and one column per query.
-    fn scores<'a, T>(&self, x: &'a Buffer<T>, head: usize) -> Result<BatchRef<'a, T>> {
-        let (t, square) = (self.tokens, self.tokens * self.tokens);
-        BatchRef::with_layout(x, head * self.batch * square, t, t, t, square, self.batch)
-    }
-
-    fn scores_mut<'a, T>(&self, x: &'a mut Buffer<T>, head: usize) -> Result<BatchMut<'a, T>> {
-        let (t, square) = (self.tokens, self.tokens * self.tokens);
-        BatchMut::with_layout(x, head * self.batch * square, t, t, t, square, self.batch)
-    }
-
-    /// The output: `size` rows, and one column per token.
-    fn mixed<'a, T>(&self, x: &'a Buffer<T>, head: usize) -> Result<BatchRef<'a, T>> {
-        let (offset, ld) = (head * self.size, self.width);
-        let stride = self.tokens * ld;
-        BatchRef::with_layout(x, offset, self.size, self.tokens, ld, stride, self.batch)
-    }
-
-    fn mixed_mut<'a, T>(&self, x: &'a mut Buffer<T>, head: usize) -> Result<BatchMut<'a, T>> {
-        let (offset, ld) = (head * self.size, self.width);
-        let stride = self.tokens * ld;
-        BatchMut::with_layout(x, offset, self.size, self.tokens, ld, stride, self.batch)
+        self.qkv.backward(gpu, dqkv, &self.normed, n, a)?;
+        self.norm.backward(gpu, a, x, n, b)?;
+        let shape = [n, width];
+        gpu.nn
+            .add(TensorRef::new(b, &shape)?, TensorMut::new(d, &shape)?)
     }
 }
 
@@ -484,7 +327,7 @@ impl<T: Number> Mlp<T> {
     }
 
     /// `x += mlp(norm(x))` for `n` tokens.
-    fn step(&mut self, gpu: &mut Gpu, n: usize, x: &mut Buffer<T>) -> Result<()> {
+    fn extend(&mut self, gpu: &mut Gpu, n: usize, x: &mut Buffer<T>) -> Result<()> {
         self.norm.forward(gpu, x, n, &mut self.normed)?;
         self.add_to(gpu, n, x)
     }
@@ -492,15 +335,14 @@ impl<T: Number> Mlp<T> {
     /// `y += mlp(normed)`
     fn add_to(&mut self, gpu: &mut Gpu, n: usize, y: &mut Buffer<T>) -> Result<()> {
         self.up
-            .forward(gpu, (&self.normed, ALL), n, 0.0, (&mut self.hidden, ALL))?;
+            .forward(gpu, &self.normed, n, 0.0, &mut self.hidden)?;
         let shape = [n, self.up.outputs];
         gpu.nn.activation(
             Activation::Gelu,
             TensorRef::new(&self.hidden, &shape)?,
             TensorMut::new(&mut self.active, &shape)?,
         )?;
-        self.down
-            .forward(gpu, (&self.active, ALL), n, 1.0, (y, ALL))
+        self.down.forward(gpu, &self.active, n, 1.0, y)
     }
 
     /// Turns `d` from the gradient for `y` into the one for `x`.
@@ -548,7 +390,7 @@ struct Model<'s, T> {
     /// `[vocab, width]` and `[context, width]`
     tokens: Weight<T>,
     positions: Weight<T>,
-    layers: Vec<(Attention<T>, Mlp<T>)>,
+    layers: Vec<(AttentionLayer<T>, Mlp<T>)>,
     norm: Norm<T>,
     head: Linear<T>,
     /// The input of each attention and MLP, and the output of the last one.
@@ -564,8 +406,7 @@ struct Model<'s, T> {
     /// 0, 1, 2, ... for each sequence.
     places: Buffer<u32>,
     loss: Buffer<f32>,
-    /// The tokens of each text whose keys and values are in `Attention::projected`,
-    /// where each has room for `context` of them.
+    /// The tokens of each text that are in the `KvCache` of each layer.
     cached: Vec<Vec<u32>>,
     // For `next`: the new tokens and then their places, their vectors, and the
     // scores.
@@ -580,11 +421,12 @@ impl<'s, T: Number> Model<'s, T> {
         assert!(c.width.is_multiple_of(c.heads));
         let n = c.batch * c.context;
         let mut rng = Rng(seed);
+        let attention = Attention::new(s, c.heads, [c.batch, c.context, c.width])?;
         let mut layers = Vec::new();
         for _ in 0..c.layers {
-            layers.push((Attention::new(s, &mut rng, c)?, Mlp::new(s, &mut rng, c)?));
+            let first = AttentionLayer::new(s, &mut rng, c, &attention)?;
+            layers.push((first, Mlp::new(s, &mut rng, c)?));
         }
-        let scores = c.heads * n * c.context;
         Ok(Model {
             gpu: Gpu {
                 stream,
@@ -609,16 +451,15 @@ impl<'s, T: Number> Model<'s, T> {
                 b: Buffer::zeroed(s, n * c.width)?,
                 wide_a: Buffer::zeroed(s, n * 4 * c.width)?,
                 wide_b: Buffer::zeroed(s, n * 4 * c.width)?,
-                scores: Buffer::zeroed(s, scores)?,
-                dweights: Buffer::zeroed(s, scores)?,
+                attention,
             },
             ids: Buffer::zeroed(s, n)?,
             targets: Buffer::zeroed(s, n)?,
             places: Buffer::zeroed(s, n)?,
             loss: Buffer::zeroed(s, 1)?,
             cached: Vec::new(),
-            new: Buffer::zeroed(s, 2 * c.batch)?,
-            state: Buffer::zeroed(s, c.batch * c.width)?,
+            new: Buffer::zeroed(s, 2 * n)?,
+            state: Buffer::zeroed(s, n * c.width)?,
             scores: Buffer::zeroed(s, c.batch * c.vocab)?,
             config,
         })
@@ -629,7 +470,6 @@ impl<'s, T: Number> Model<'s, T> {
         let (c, gpu) = (self.config, &mut self.gpu);
         let (n, batch) = (ids.len(), ids.len() / tokens);
         assert!(tokens <= c.context && batch <= c.batch && batch * tokens == n);
-        self.cached.clear();
         // Buffers are for full batches, and `write` replaces all of one.
         let mut padded = ids.to_vec();
         padded.resize(c.batch * c.context, 0);
@@ -663,14 +503,17 @@ impl<'s, T: Number> Model<'s, T> {
         self.norm.forward(gpu, last, n, &mut self.normed)
     }
 
-    /// Adds one token to each text in `cached`, and computes only what is new.
-    /// Leaves the results at the start of `normed`.
-    fn step(&mut self, ids: &[u32]) -> Result<()> {
+    /// Adds `ids`, `[texts, tokens]`, to the texts in the cache, and computes only
+    /// what is new. Leaves the results in `normed`.
+    fn extend(&mut self, ids: &[u32], texts: usize) -> Result<()> {
         let (c, gpu, n) = (self.config, &mut self.gpu, ids.len());
-        let place = self.cached[0].len();
-        assert!(n == self.cached.len() && place < c.context);
-        let mut new = vec![place as u32; 2 * c.batch];
-        new[..n].copy_from_slice(ids);
+        let (tokens, room) = (n / texts, c.batch * c.context);
+        let place = self.layers[0].0.cache.len();
+        let mut new = vec![0; 2 * room];
+        for (i, &id) in ids.iter().enumerate() {
+            new[i] = id;
+            new[room + i] = (place + i % tokens) as u32;
+        }
         gpu.stream.write(&new, &mut self.new)?;
         let shape = [n, c.width];
         gpu.nn.embedding(
@@ -680,7 +523,7 @@ impl<'s, T: Number> Model<'s, T> {
         )?;
         gpu.nn.embedding(
             TensorRef::new(self.positions.param.value(), &[c.context, c.width])?,
-            TensorRef::with_offset(&self.new, c.batch, &[n])?,
+            TensorRef::with_offset(&self.new, room, &[n])?,
             TensorMut::new(&mut self.scratch.a, &shape)?,
         )?;
         gpu.nn.add(
@@ -688,15 +531,10 @@ impl<'s, T: Number> Model<'s, T> {
             TensorMut::new(&mut self.state, &shape)?,
         )?;
         for (attention, mlp) in &mut self.layers {
-            let sizes = [c.context, n];
-            attention.step(gpu, &mut self.scratch, sizes, place, &mut self.state)?;
-            mlp.step(gpu, n, &mut self.state)?;
+            attention.extend(gpu, &mut self.scratch, [texts, tokens], &mut self.state)?;
+            mlp.extend(gpu, n, &mut self.state)?;
         }
-        self.norm.forward(gpu, &self.state, n, &mut self.normed)?;
-        for (text, &id) in self.cached.iter_mut().zip(ids) {
-            text.push(id);
-        }
-        Ok(())
+        self.norm.forward(gpu, &self.state, n, &mut self.normed)
     }
 
     /// Queues the loss, and leaves its gradient for the logits in `dlogits`.
@@ -707,7 +545,7 @@ impl<'s, T: Number> Model<'s, T> {
         let (gpu, n) = (&mut self.gpu, ids.len());
         gpu.stream.write(targets, &mut self.targets)?;
         self.head
-            .forward(gpu, (&self.normed, ALL), n, 0.0, (&mut self.logits, ALL))?;
+            .forward(gpu, &self.normed, n, 0.0, &mut self.logits)?;
         gpu.nn.cross_entropy(
             TensorRef::new(&self.logits, &[n, c.vocab])?,
             TensorRef::new(&self.targets, &[n])?,
@@ -801,40 +639,38 @@ impl<'s, T: Number> Model<'s, T> {
     /// Scores for the token that follows each text. All have to be equally long, and
     /// there can be up to `batch` of them.
     ///
-    /// This is fast if each text is one token longer than in the last call. When
-    /// the context is full, the older half is dropped and the rest computed again,
-    /// as each token gets a new position. Dropping one at a time would need that
-    /// for every token.
+    /// This is fast if the texts continue those of the last call. When the context
+    /// is full, the older half is dropped and the rest computed again, as each token
+    /// gets a new position. Dropping one at a time would need that for every token.
     fn next(&mut self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         let (c, n, len) = (self.config, texts.len(), texts[0].len());
         assert!(n <= c.batch && len > 0 && texts.iter().all(|t| t.len() == len));
         let half = c.context.div_ceil(2);
         let start = len.saturating_sub(c.context).div_ceil(half) * half;
-        let last = len - start - 1;
-        let known = |(text, cached): (&Vec<u32>, &Vec<u32>)| text[start..len - 1] == *cached;
-        let from =
-            if last > 0 && self.cached.len() == n && texts.iter().zip(&self.cached).all(known) {
-                let ids: Vec<u32> = texts.iter().map(|t| t[len - 1]).collect();
-                self.step(&ids)?;
-                ALL
-            } else {
-                // Filled up, so that there is room to go on. Tokens do not see later ones.
-                let mut ids = Vec::new();
-                for (i, text) in texts.iter().enumerate() {
-                    ids.extend(&text[start..]);
-                    ids.resize((i + 1) * c.context, 0);
-                }
-                self.forward(&ids, c.context)?;
-                self.cached = texts.iter().map(|t| t[start..].to_vec()).collect();
-                Every {
-                    first: last,
-                    step: c.context,
-                }
-            };
-        let (gpu, y) = (&mut self.gpu, &mut self.scores);
-        self.head
-            .forward(gpu, (&self.normed, from), n, 0.0, (y, ALL))?;
-        let scores: Vec<f32> = gpu.stream.read(y)?.into_iter().map(Into::into).collect();
+        let windows: Vec<_> = texts.iter().map(|t| t[start..].to_vec()).collect();
+        let known = |(new, old): (&Vec<u32>, &Vec<u32>)| {
+            new.len() > old.len() && new.starts_with(old) // something has to be new
+        };
+        if self.cached.len() != n || !windows.iter().zip(&self.cached).all(known) {
+            for (attention, _) in &mut self.layers {
+                attention.cache.clear();
+            }
+            self.cached = vec![Vec::new(); n];
+        }
+        let from = self.cached[0].len();
+        let ids: Vec<u32> = windows.iter().flat_map(|w| &w[from..]).copied().collect();
+        self.cached.clear(); // in case of an error
+        self.extend(&ids, n)?;
+        self.cached = windows;
+
+        // The last token of each text.
+        let (gpu, tokens) = (&mut self.gpu, ids.len() / n);
+        let last = (tokens - 1) * c.width;
+        let x = MatRef::with_layout(&self.normed, last, c.width, n, tokens * c.width)?;
+        let y = MatMut::new(&mut self.scores, c.vocab, n)?;
+        gpu.blas.gemm(1.0, self.head.matrix()?, x, 0.0, y)?;
+        let scores = gpu.stream.read(&self.scores)?;
+        let scores: Vec<f32> = scores.into_iter().map(Into::into).collect();
         Ok(scores.chunks(c.vocab).take(n).map(<[_]>::to_vec).collect())
     }
 }
@@ -1221,12 +1057,19 @@ mod tests {
                 assert!(same(&got, &expected[n - 1]), "{count} texts, {n}: {off:?}");
             }
 
-            // It does use the cache: without the contents, the result is another.
+            // It does use the cache: with that of other texts, the result is another.
             let (eight, nine) = (first(&texts, 8), first(&texts, 9));
-            model.next(&eight).unwrap();
-            let projected = &mut model.layers[0].0.projected;
-            *projected = Buffer::zeroed(&s, projected.len()).unwrap();
+            let others: Vec<Vec<u32>> = eight
+                .iter()
+                .map(|t| t.iter().map(|id| (id + 1) % 11).collect())
+                .collect();
+            model.next(&others).unwrap();
+            model.cached = eight.clone();
             assert!(changed(&model.next(&nine).unwrap(), &expected[8]));
+
+            // Several tokens at a time.
+            model.next(&first(&texts, 3)).unwrap();
+            assert!(same(&model.next(&eight).unwrap(), &expected[7]));
 
             // It does not use one that no longer fits: after another text, other
             // sequences, or new weights.

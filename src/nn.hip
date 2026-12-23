@@ -365,12 +365,13 @@ extern "C" __global__ void add(T* y, const T* x, unsigned n) {
     map(y, x, y, n, [=] __device__(unsigned, float x, float y) { return x + y; });
 }
 
-// One block per row. With `causal`, row r of each square matrix uses only its
-// first r + 1 elements.
+// One block per row. If `causal` is not 0, it is the number of rows in each matrix.
+// The last of them uses all `len` elements, and each one before it one less. `y`
+// can be `x`.
 extern "C" __global__ void attention_softmax(T* y, const T* x, unsigned len, unsigned causal) {
     __shared__ float shared[256];
     unsigned row = blockIdx.x, t = threadIdx.x, step = blockDim.x;
-    unsigned used = causal ? row % len + 1 : len;
+    unsigned used = causal ? len - causal + row % causal + 1 : len;
     x += (size_t)row * len;
     y += (size_t)row * len;
     float top = row_max(shared, x, used), sum = 0;
@@ -379,7 +380,7 @@ extern "C" __global__ void attention_softmax(T* y, const T* x, unsigned len, uns
     for (unsigned i = t; i < len; i += step) y[i] = store(i < used ? expf(load(x[i]) - top) / sum : 0);
 }
 
-// Masked elements have y = 0, and so get a gradient of 0.
+// Masked elements have y = 0, and so get a gradient of 0. `dx` can be `dy`.
 extern "C" __global__ void attention_softmax_backward(T* dx, const T* dy, const T* y, unsigned len) {
     __shared__ float shared[256];
     unsigned row = blockIdx.x, t = threadIdx.x, step = blockDim.x;
@@ -390,6 +391,40 @@ extern "C" __global__ void attention_softmax_backward(T* dx, const T* dy, const 
     for (unsigned i = t; i < len; i += step) mean += load(y[i]) * load(dy[i]);
     mean = block_sum(shared, mean);
     for (unsigned i = t; i < len; i += step) dx[i] = store(load(y[i]) * (load(dy[i]) - mean));
+}
+
+// Element i of `[texts, tokens, parts * heads * size]`, for the two kernels below.
+struct HeadIndex {
+    unsigned part, matrix, token, feature;
+    __device__ HeadIndex(unsigned i, unsigned parts, unsigned tokens, unsigned heads, unsigned size) {
+        unsigned head = i / size, row = head / heads, all = row / parts;
+        feature = i % size;
+        part = row % parts;
+        token = all % tokens;
+        matrix = all / tokens * heads + head % heads;
+    }
+};
+
+// Turns each part into `[texts * heads, tokens, size]`. All but the first have
+// room for `room` tokens and are written from token `place` on.
+extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n, unsigned parts,
+                                       unsigned tokens, unsigned heads, unsigned size,
+                                       unsigned room, unsigned place) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    HeadIndex at(i, parts, tokens, heads, size);
+    T* y = at.part == 0 ? a : at.part == 1 ? b : c;
+    unsigned rows = at.part ? room : tokens, row = at.part ? place + at.token : at.token;
+    y[((size_t)at.matrix * rows + row) * size + at.feature] = x[i];
+}
+
+extern "C" __global__ void join_heads(T* y, const T* a, const T* b, const T* c, unsigned n,
+                                      unsigned parts, unsigned tokens, unsigned heads, unsigned size) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    HeadIndex at(i, parts, tokens, heads, size);
+    const T* x = at.part == 0 ? a : at.part == 1 ? b : c;
+    y[i] = x[((size_t)at.matrix * tokens + at.token) * size + at.feature];
 }
 
 extern "C" __global__ void embedding(T* y, const T* table, const unsigned* ids, unsigned n,
