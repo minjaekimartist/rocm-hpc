@@ -29,6 +29,22 @@ pub enum Error {
         call: &'static str,
         code: crate::sys::rocblas::rocblas_status,
     },
+    /// A MIOpen call failed. MIOpen prints the details to stderr.
+    #[cfg(feature = "miopen")]
+    Miopen {
+        call: &'static str,
+        code: crate::sys::miopen::miopenStatus_t,
+    },
+    /// A tensor does not fit in its buffer, is empty, has more than 5 dimensions,
+    /// or has more than `i32::MAX` elements.
+    InvalidTensor {
+        shape: Vec<usize>,
+        offset: usize,
+        len: usize,
+    },
+    /// The settings or shapes given to a neural network layer do not work
+    /// together. Says why.
+    InvalidLayer(String),
     /// A matrix does not fit in its buffer, or `ld` is less than `rows`.
     InvalidMatrix {
         rows: usize,
@@ -84,6 +100,24 @@ impl fmt::Display for Error {
                 let msg = unsafe { text(hiprtc::hiprtcGetErrorString(*code)) };
                 write!(f, "{call} failed: {msg} (code {})", code.0)
             }
+            #[cfg(feature = "miopen")]
+            Error::Miopen { call, code } => {
+                use crate::sys::miopen::miopenStatus_t as S;
+                let msg = match *code {
+                    S::miopenStatusBadParm | S::miopenStatusInvalidValue => "invalid value",
+                    S::miopenStatusAllocFailed => "out of memory",
+                    S::miopenStatusInternalError => "internal error",
+                    S::miopenStatusNotImplemented | S::miopenStatusUnsupportedOp => "not supported",
+                    _ => "error",
+                };
+                write!(f, "{call}: {msg} (status {})", code.0)
+            }
+            Error::InvalidTensor { shape, offset, len } => write!(
+                f,
+                "tensor of shape {shape:?} at offset {offset} is not valid for a buffer of {len} \
+                 elements"
+            ),
+            Error::InvalidLayer(reason) => f.write_str(reason),
             #[cfg(feature = "rocblas")]
             Error::Rocblas { call, code } => {
                 use crate::sys::rocblas::rocblas_status as S;
@@ -176,6 +210,17 @@ pub(crate) fn check_blas(
         // Perf-degraded means correct results from a slower path.
         S::rocblas_status_success | S::rocblas_status_perf_degraded => Ok(()),
         _ => Err(Error::Rocblas { call, code }),
+    }
+}
+
+#[cfg(feature = "miopen")]
+pub(crate) fn check_miopen(
+    call: &'static str,
+    code: crate::sys::miopen::miopenStatus_t,
+) -> Result<()> {
+    match code {
+        crate::sys::miopen::miopenStatus_t::miopenStatusSuccess => Ok(()),
+        _ => Err(Error::Miopen { call, code }),
     }
 }
 

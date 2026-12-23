@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 # The `blas` module. Links librocblas.
 rocblas = ["rocm-sys/rocblas", "dep:half"]
+# The `nn` module. Links libMIOpen.
+miopen = ["rocm-sys/miopen", "dep:half"]
 
 [dependencies]
 bytemuck = "1"

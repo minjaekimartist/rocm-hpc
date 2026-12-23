@@ -21,7 +21,8 @@
 //!
 //! To create buffers in a hot loop, use a [`Pool`].
 //!
-//! With the `rocblas` feature, the `blas` module multiplies matrices.
+//! With the `rocblas` feature, the `blas` module multiplies matrices. With
+//! the `miopen` feature, the `nn` module runs neural network layers.
 //!
 //! For anything not wrapped yet, use [`sys`] with [`Stream::as_raw`] and
 //! [`Buffer::as_ptr`].
@@ -34,6 +35,8 @@ mod error;
 mod event;
 mod host;
 mod kernel;
+#[cfg(feature = "miopen")]
+pub mod nn;
 mod pool;
 mod stream;
 
