@@ -212,7 +212,7 @@ impl Nn<'_> {
 }
 
 /// One block per row. The kernels need a power of two.
-fn rows(count: usize, len: usize) -> Grid {
+pub(super) fn rows(count: usize, len: usize) -> Grid {
     let threads = len.next_power_of_two().min(256);
     Grid::new((count / len) as u32, threads as u32)
 }

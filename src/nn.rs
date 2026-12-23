@@ -392,6 +392,10 @@ struct Kernels {
     join_heads: Kernel,
     #[cfg(feature = "rocblas")]
     split_heads: Kernel,
+    #[cfg(feature = "rocblas")]
+    clear_starting: Kernel,
+    #[cfg(feature = "rocblas")]
+    softmax_per_text: Kernel,
     store_sums: Kernel,
 }
 
@@ -804,6 +808,10 @@ impl<'s> Nn<'s> {
             join_heads: module.kernel("join_heads")?,
             #[cfg(feature = "rocblas")]
             split_heads: module.kernel("split_heads")?,
+            #[cfg(feature = "rocblas")]
+            clear_starting: module.kernel("clear_starting")?,
+            #[cfg(feature = "rocblas")]
+            softmax_per_text: module.kernel("softmax_per_text")?,
             store_sums: module.kernel("store_sums")?,
         };
         self.kernels.insert(T::TYPE.0, kernels.clone());

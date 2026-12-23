@@ -365,19 +365,46 @@ extern "C" __global__ void add(T* y, const T* x, unsigned n) {
     map(y, x, y, n, [=] __device__(unsigned, float x, float y) { return x + y; });
 }
 
-// One block per row. If `causal` is not 0, it is the number of rows in each matrix.
-// The last of them uses all `len` elements, and each one before it one less. `y`
-// can be `x`.
-extern "C" __global__ void attention_softmax(T* y, const T* x, unsigned len, unsigned causal) {
-    __shared__ float shared[256];
-    unsigned row = blockIdx.x, t = threadIdx.x, step = blockDim.x;
-    unsigned used = causal ? len - causal + row % causal + 1 : len;
-    x += (size_t)row * len;
-    y += (size_t)row * len;
+// Softmax over the first `used` of `len` elements. The others become 0. `y` can be
+// `x`.
+__device__ void masked_softmax(float* shared, T* y, const T* x, unsigned len, unsigned used) {
+    unsigned t = threadIdx.x, step = blockDim.x;
     float top = row_max(shared, x, used), sum = 0;
     for (unsigned i = t; i < used; i += step) sum += expf(load(x[i]) - top);
     sum = block_sum(shared, sum);
     for (unsigned i = t; i < len; i += step) y[i] = store(i < used ? expf(load(x[i]) - top) / sum : 0);
+}
+
+// One block per row. If `causal` is not 0, it is the number of rows in each matrix.
+// The last of them uses all `len` elements, and each one before it one less.
+extern "C" __global__ void attention_softmax(T* y, const T* x, unsigned len, unsigned causal) {
+    __shared__ float shared[256];
+    unsigned row = blockIdx.x, used = causal ? len - causal + row % causal + 1 : len;
+    masked_softmax(shared, y + (size_t)row * len, x + (size_t)row * len, len, used);
+}
+
+// What a cache does in this step for one text, which has one for each head.
+struct Step {
+    unsigned place, count;
+};
+
+// Row r of a text uses the elements before the step and r + 1 more. Rows that the
+// text does not have become 0.
+extern "C" __global__ void softmax_per_text(T* x, unsigned len, unsigned rows, unsigned heads,
+                                            const Step* steps) {
+    __shared__ float shared[256];
+    Step step = steps[blockIdx.x / (rows * heads)];
+    unsigned row = blockIdx.x % rows;
+    x += (size_t)blockIdx.x * len;
+    masked_softmax(shared, x, x, len, row < step.count ? step.place + row + 1 : 0);
+}
+
+// Each text has `size` elements.
+extern "C" __global__ void clear_starting(T* x, unsigned n, unsigned size, const Step* steps) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Step step = steps[i / size];
+    if (step.place == 0 && step.count > 0) x[i] = store(0);
 }
 
 // Masked elements have y = 0, and so get a gradient of 0. `dx` can be `dy`.
@@ -395,26 +422,36 @@ extern "C" __global__ void attention_softmax_backward(T* dx, const T* dy, const 
 
 // Element i of `[texts, tokens, parts * heads * size]`, for the two kernels below.
 struct HeadIndex {
-    unsigned part, matrix, token, feature;
+    unsigned part, text, matrix, token, feature;
     __device__ HeadIndex(unsigned i, unsigned parts, unsigned tokens, unsigned heads, unsigned size) {
         unsigned head = i / size, row = head / heads, all = row / parts;
         feature = i % size;
         part = row % parts;
         token = all % tokens;
-        matrix = all / tokens * heads + head % heads;
+        text = all / tokens;
+        matrix = text * heads + head % heads;
     }
 };
 
 // Turns each part into `[texts * heads, tokens, size]`. All but the first have
-// room for `room` tokens and are written from token `place` on.
+// room for `room` tokens. With `steps`, texts start at their place there, and
+// tokens they do not have are left out.
 extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n, unsigned parts,
                                        unsigned tokens, unsigned heads, unsigned size,
-                                       unsigned room, unsigned place) {
+                                       unsigned room, const Step* steps) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     HeadIndex at(i, parts, tokens, heads, size);
     T* y = at.part == 0 ? a : at.part == 1 ? b : c;
-    unsigned rows = at.part ? room : tokens, row = at.part ? place + at.token : at.token;
+    unsigned rows = tokens, row = at.token;
+    if (at.part) {
+        rows = room;
+        if (steps) {
+            Step step = steps[at.text];
+            if (row >= step.count) return;
+            row += step.place;
+        }
+    }
     y[((size_t)at.matrix * rows + row) * size + at.feature] = x[i];
 }
 

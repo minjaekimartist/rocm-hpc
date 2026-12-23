@@ -186,8 +186,6 @@ struct AttentionLayer<T> {
     projected: Buffer<T>,
     state: AttentionState<T>,
     mixed: Buffer<T>,
-    /// Earlier tokens of the texts that `Model::next` writes.
-    cache: KvCache<T>,
 }
 
 /// Works on each token separately.
@@ -222,7 +220,6 @@ impl<T: Number> AttentionLayer<T> {
             projected: Buffer::zeroed(s, n * 3 * c.width)?,
             state: AttentionState::new(s, attention)?,
             mixed: Buffer::zeroed(s, n * c.width)?,
-            cache: KvCache::new(s, attention)?,
         })
     }
 
@@ -251,11 +248,12 @@ impl<T: Number> AttentionLayer<T> {
         self.out.forward(gpu, &self.mixed, n, 1.0, y)
     }
 
-    /// `x += attention(norm(x))` for tokens that follow those in `cache`.
+    /// `x += attention(norm(x))` for the tokens that are new in `cache`.
     fn extend(
         &mut self,
         gpu: &mut Gpu,
         scratch: &mut Scratch<T>,
+        (cache, layer): (&mut KvCache<T>, usize),
         [batch, tokens]: [usize; 2],
         x: &mut Buffer<T>,
     ) -> Result<()> {
@@ -266,9 +264,10 @@ impl<T: Number> AttentionLayer<T> {
         scratch.attention.extend(
             &mut gpu.nn,
             &mut gpu.blas,
+            layer,
             TensorRef::new(&self.projected, &[batch, tokens, 3 * width])?,
             TensorMut::new(&mut self.mixed, &[batch, tokens, width])?,
-            &mut self.cache,
+            cache,
         )?;
         self.out.forward(gpu, &self.mixed, n, 1.0, x)
     }
@@ -406,10 +405,12 @@ struct Model<'s, T> {
     /// 0, 1, 2, ... for each sequence.
     places: Buffer<u32>,
     loss: Buffer<f32>,
-    /// The tokens of each text that are in the `KvCache` of each layer.
+    cache: KvCache<T>,
+    /// The tokens of each text in `cache`. Empty if they do not belong to the
+    /// current weights.
     cached: Vec<Vec<u32>>,
-    // For `next`: the new tokens and then their places, their vectors, and the
-    // scores.
+    /// For `next`: the new tokens, their places, and which of them are the last of
+    /// each text. Then their vectors, and the scores.
     new: Buffer<u32>,
     state: Buffer<T>,
     scores: Buffer<T>,
@@ -422,6 +423,7 @@ impl<'s, T: Number> Model<'s, T> {
         let n = c.batch * c.context;
         let mut rng = Rng(seed);
         let attention = Attention::new(s, c.heads, [c.batch, c.context, c.width])?;
+        let cache = KvCache::new(s, &attention, c.layers)?;
         let mut layers = Vec::new();
         for _ in 0..c.layers {
             let first = AttentionLayer::new(s, &mut rng, c, &attention)?;
@@ -457,8 +459,9 @@ impl<'s, T: Number> Model<'s, T> {
             targets: Buffer::zeroed(s, n)?,
             places: Buffer::zeroed(s, n)?,
             loss: Buffer::zeroed(s, 1)?,
+            cache,
             cached: Vec::new(),
-            new: Buffer::zeroed(s, 2 * n)?,
+            new: Buffer::zeroed(s, 2 * n + c.batch)?,
             state: Buffer::zeroed(s, n * c.width)?,
             scores: Buffer::zeroed(s, c.batch * c.vocab)?,
             config,
@@ -503,18 +506,24 @@ impl<'s, T: Number> Model<'s, T> {
         self.norm.forward(gpu, last, n, &mut self.normed)
     }
 
-    /// Adds `ids`, `[texts, tokens]`, to the texts in the cache, and computes only
-    /// what is new. Leaves the results in `normed`.
-    fn extend(&mut self, ids: &[u32], texts: usize) -> Result<()> {
-        let (c, gpu, n) = (self.config, &mut self.gpu, ids.len());
-        let (tokens, room) = (n / texts, c.batch * c.context);
-        let place = self.layers[0].0.cache.len();
-        let mut new = vec![0; 2 * room];
-        for (i, &id) in ids.iter().enumerate() {
-            new[i] = id;
-            new[room + i] = (place + i % tokens) as u32;
+    /// Adds tokens to each text in the cache, and computes only what is new. Leaves
+    /// the results for the last token of each at the start of `scratch.a`.
+    fn extend(&mut self, new: &[&[u32]]) -> Result<()> {
+        let (c, gpu, texts) = (self.config, &mut self.gpu, new.len());
+        let counts: Vec<usize> = new.iter().map(|ids| ids.len()).collect();
+        let tokens = counts.iter().copied().max().unwrap_or(0);
+        let (n, room) = (texts * tokens, c.batch * c.context);
+        let mut numbers = vec![0; 2 * room + c.batch];
+        for (text, ids) in new.iter().enumerate() {
+            for (i, &id) in ids.iter().enumerate() {
+                numbers[text * tokens + i] = id;
+                numbers[room + text * tokens + i] = (self.cache.lens()[text] + i) as u32;
+            }
+            numbers[2 * room + text] = (text * tokens + ids.len() - 1) as u32;
         }
-        gpu.stream.write(&new, &mut self.new)?;
+        gpu.stream.write(&numbers, &mut self.new)?;
+        self.cache.advance(&mut gpu.nn, &counts)?;
+
         let shape = [n, c.width];
         gpu.nn.embedding(
             TensorRef::new(self.tokens.param.value(), &[c.vocab, c.width])?,
@@ -530,11 +539,18 @@ impl<'s, T: Number> Model<'s, T> {
             TensorRef::new(&self.scratch.a, &shape)?,
             TensorMut::new(&mut self.state, &shape)?,
         )?;
-        for (attention, mlp) in &mut self.layers {
-            attention.extend(gpu, &mut self.scratch, [texts, tokens], &mut self.state)?;
+        for (i, (attention, mlp)) in self.layers.iter_mut().enumerate() {
+            let (scratch, cache) = (&mut self.scratch, (&mut self.cache, i));
+            attention.extend(gpu, scratch, cache, [texts, tokens], &mut self.state)?;
             mlp.extend(gpu, n, &mut self.state)?;
         }
-        self.norm.forward(gpu, &self.state, n, &mut self.normed)
+        self.norm.forward(gpu, &self.state, n, &mut self.normed)?;
+        // Looks up rows of the result.
+        gpu.nn.embedding(
+            TensorRef::new(&self.normed, &shape)?,
+            TensorRef::with_offset(&self.new, 2 * room, &[texts])?,
+            TensorMut::new(&mut self.scratch.a, &[texts, c.width])?,
+        )
     }
 
     /// Queues the loss, and leaves its gradient for the logits in `dlogits`.
@@ -636,39 +652,45 @@ impl<'s, T: Number> Model<'s, T> {
         Ok(())
     }
 
-    /// Scores for the token that follows each text. All have to be equally long, and
-    /// there can be up to `batch` of them.
+    /// Scores for the token that follows each text. There can be up to `batch` texts.
     ///
-    /// This is fast if the texts continue those of the last call. When the context
-    /// is full, the older half is dropped and the rest computed again, as each token
-    /// gets a new position. Dropping one at a time would need that for every token.
+    /// This is fast for texts that continue the one in the same place in the last
+    /// call. Others start from the beginning. When the context is full, the older
+    /// half is dropped and the rest computed again, as each token gets a new
+    /// position. Dropping one at a time would need that for every token.
     fn next(&mut self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
-        let (c, n, len) = (self.config, texts.len(), texts[0].len());
-        assert!(n <= c.batch && len > 0 && texts.iter().all(|t| t.len() == len));
+        let (c, n) = (self.config, texts.len());
+        assert!(n <= c.batch && texts.iter().all(|t| !t.is_empty()));
         let half = c.context.div_ceil(2);
-        let start = len.saturating_sub(c.context).div_ceil(half) * half;
-        let windows: Vec<_> = texts.iter().map(|t| t[start..].to_vec()).collect();
-        let known = |(new, old): (&Vec<u32>, &Vec<u32>)| {
-            new.len() > old.len() && new.starts_with(old) // something has to be new
+        let window = |text: &'_ Vec<u32>| {
+            let start = text.len().saturating_sub(c.context).div_ceil(half) * half;
+            text[start..].to_vec()
         };
-        if self.cached.len() != n || !windows.iter().zip(&self.cached).all(known) {
-            for (attention, _) in &mut self.layers {
-                attention.cache.clear();
-            }
-            self.cached = vec![Vec::new(); n];
-        }
-        let from = self.cached[0].len();
-        let ids: Vec<u32> = windows.iter().flat_map(|w| &w[from..]).copied().collect();
-        self.cached.clear(); // in case of an error
-        self.extend(&ids, n)?;
-        self.cached = windows;
+        let windows: Vec<_> = texts.iter().map(window).collect();
 
-        // The last token of each text.
-        let (gpu, tokens) = (&mut self.gpu, ids.len() / n);
-        let last = (tokens - 1) * c.width;
-        let x = MatRef::with_layout(&self.normed, last, c.width, n, tokens * c.width)?;
-        let y = MatMut::new(&mut self.scores, c.vocab, n)?;
-        gpu.blas.gemm(1.0, self.head.matrix()?, x, 0.0, y)?;
+        let mut cached = std::mem::take(&mut self.cached); // empty in case of an error
+        if cached.is_empty() {
+            self.cache.clear_all();
+            cached = vec![Vec::new(); c.batch];
+        }
+        let mut new = Vec::new();
+        for (i, (window, old)) in windows.iter().zip(&mut cached).enumerate() {
+            // Something has to be new.
+            if window.len() == old.len() || !window.starts_with(old) {
+                self.cache.clear(i);
+                old.clear();
+            }
+            new.push(&window[old.len()..]);
+        }
+        self.extend(&new)?;
+        for (old, window) in cached.iter_mut().zip(windows) {
+            *old = window;
+        }
+        self.cached = cached;
+
+        let gpu = &mut self.gpu;
+        self.head
+            .forward(gpu, &self.scratch.a, n, 0.0, &mut self.scores)?;
         let scores = gpu.stream.read(&self.scores)?;
         let scores: Vec<f32> = scores.into_iter().map(Into::into).collect();
         Ok(scores.chunks(c.vocab).take(n).map(<[_]>::to_vec).collect())
@@ -874,11 +896,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let speed = 500.0 / start.elapsed().as_secs_f64();
     println!("\n\n{speed:.0} characters per second for one text");
 
-    // Several at once take little longer than one.
+    // Several at once take little longer than one. They can have any length.
     let mut texts: Vec<Vec<u32>> = (0..config.batch)
         .map(|_| {
-            let start = rng.below(test.len() - 32);
-            test[start..start + 32].to_vec()
+            let (start, len) = (rng.below(test.len() - 64), 1 + rng.below(64));
+            test[start..start + len].to_vec()
         })
         .collect();
     let start = Instant::now();
@@ -1064,7 +1086,7 @@ mod tests {
                 .map(|t| t.iter().map(|id| (id + 1) % 11).collect())
                 .collect();
             model.next(&others).unwrap();
-            model.cached = eight.clone();
+            model.cached[..count].clone_from_slice(&eight);
             assert!(changed(&model.next(&nine).unwrap(), &expected[8]));
 
             // Several tokens at a time.
@@ -1089,6 +1111,38 @@ mod tests {
             let after = model.next(&nine).unwrap();
             assert!(same(&after, &again(&mut model, &nine)));
             train(&mut model, 5); // for the next count
+        }
+    }
+
+    /// Texts of different lengths, each of which starts over at another time.
+    #[test]
+    fn texts_do_not_affect_each_other() {
+        let s = stream();
+        let mut model = Model::<f32>::new(&s, SMALL, 1).unwrap();
+        train(&mut model, 20);
+        let mut rng = Rng(8);
+        let mut texts: Vec<Vec<u32>> = vec![vec![1], vec![2, 3, 4, 5, 6], vec![7, 8, 9]];
+        let mut steps = Vec::new();
+        for _ in 0..60 {
+            let got = model.next(&texts).unwrap();
+            steps.push((texts.clone(), got));
+            for text in &mut texts {
+                if rng.below(15) == 0 {
+                    text.clear(); // another one takes its place
+                }
+                for _ in 0..1 + rng.below(20) / 18 * 3 {
+                    text.push(rng.below(11) as u32);
+                }
+            }
+        }
+        for (texts, got) in steps {
+            for (text, got) in texts.into_iter().zip(got) {
+                model.cached.clear();
+                let alone = model.next(&[text]).unwrap().remove(0);
+                let pairs = alone.iter().zip(&got);
+                let far = pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(far < 1e-4, "off by {far}");
+            }
         }
     }
 

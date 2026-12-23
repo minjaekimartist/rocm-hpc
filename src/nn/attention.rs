@@ -11,8 +11,8 @@ use crate::blas::{BatchMut, BatchRef, Blas, Scalar};
 /// follows the output, are matrix products of your own.
 ///
 /// This holds only working memory, so all layers of a model can share one. What a
-/// layer has to remember is in an [`AttentionState`] when training, and in a
-/// [`KvCache`] when writing text.
+/// layer has to remember is in an [`AttentionState`] when training. For writing
+/// text, a [`KvCache`] holds it for all layers.
 ///
 /// Needs the `rocblas` feature as well.
 ///
@@ -66,19 +66,60 @@ pub struct AttentionState<T> {
     last: Option<[usize; 2]>,
 }
 
-/// The keys and values of earlier tokens, so that [`Attention::extend`] only
-/// computes new ones. Each layer needs its own.
+/// The keys and values of earlier tokens in every layer, so that
+/// [`Attention::extend`] only computes new ones.
 ///
-/// They depend on the weights of the model and on all earlier tokens. After a
-/// change to either, use [`clear`](Self::clear).
+/// Texts can have different lengths, and start and end independently. For each step
+/// of the model, call [`advance`](Self::advance) with the number of new tokens of
+/// each text, and then `extend` once for each layer.
+///
+/// The contents depend on the weights of the model. When those change, use
+/// [`clear_all`](Self::clear_all).
+///
+/// ```no_run
+/// # use hpc::{Buffer, Stream, blas::Blas};
+/// # use hpc::nn::{Attention, KvCache, Nn, TensorMut, TensorRef};
+/// # fn step(
+/// #     stream: &Stream, nn: &mut Nn, blas: &mut Blas, attention: &mut Attention<f32>,
+/// #     qkv: &Buffer<f32>, y: &mut Buffer<f32>, layers: usize, width: usize,
+/// # ) -> hpc::Result<()> {
+/// let mut cache = KvCache::new(stream, attention, layers)?;
+/// // Two texts, one starting with 5 tokens and one with 3.
+/// cache.advance(nn, &[5, 3])?;
+/// for layer in 0..layers {
+///     // Compute `qkv` for this layer. The last 2 rows of the second text are ignored.
+///     let x = TensorRef::new(qkv, &[2, 5, 3 * width])?;
+///     attention.extend(nn, blas, layer, x, TensorMut::new(y, &[2, 5, width])?, &mut cache)?;
+/// }
+/// // The first goes on, and another takes the place of the second.
+/// cache.clear(1);
+/// cache.advance(nn, &[1, 4])?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct KvCache<T> {
     sizes: Sizes,
-    /// `[texts * heads, room for tokens, width / heads]`
+    layers: Vec<CacheLayer<T>>,
+    /// The number of tokens in each text.
+    lens: Vec<usize>,
+    /// Texts that may have left something behind.
+    used: Vec<bool>,
+    /// For each text, its length before the current step and the number of new
+    /// tokens.
+    steps: Buffer<u32>,
+    /// `[texts, new tokens, all tokens]` of the current step, each the most of any
+    /// text.
+    step: [usize; 3],
+}
+
+#[derive(Debug)]
+struct CacheLayer<T> {
+    /// `[batch * heads, room for tokens, width / heads]`
     k: Buffer<T>,
     v: Buffer<T>,
-    texts: usize,
-    len: usize,
+    /// Whether it still has to do the current step.
+    waiting: bool,
 }
 
 /// The largest sizes that fit.
@@ -144,37 +185,110 @@ impl<T: Element + Scalar<Factor = f32>> AttentionState<T> {
 }
 
 impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
-    /// An empty cache with room for the `batch` and `tokens` of `attention`.
-    pub fn new(stream: &Stream, attention: &Attention<T>) -> Result<Self> {
+    /// An empty cache for `layers` layers, with room for the `batch` and `tokens` of
+    /// `attention`.
+    pub fn new(stream: &Stream, attention: &Attention<T>, layers: usize) -> Result<Self> {
         let sizes = attention.sizes;
+        let layer = |_| {
+            Ok(CacheLayer {
+                k: Buffer::zeroed(stream, sizes.features())?,
+                v: Buffer::zeroed(stream, sizes.features())?,
+                waiting: false,
+            })
+        };
         Ok(KvCache {
             sizes,
-            k: Buffer::zeroed(stream, sizes.features())?,
-            v: Buffer::zeroed(stream, sizes.features())?,
-            texts: 0,
-            len: 0,
+            layers: (0..layers).map(layer).collect::<Result<_>>()?,
+            lens: vec![0; sizes.batch],
+            used: vec![false; sizes.batch],
+            steps: Buffer::zeroed(stream, 2 * sizes.batch)?,
+            step: [0; 3],
         })
+    }
+
+    /// Starts a step that adds `new[i]` tokens to text `i`. That can be 0, and texts
+    /// after the last in `new` stay as they are.
+    ///
+    /// Every layer has to finish the step with [`Attention::extend`] before the next
+    /// one. If something fails in between, use [`clear_all`](Self::clear_all).
+    ///
+    /// This copies the numbers to the GPU, and so waits for earlier work.
+    pub fn advance(&mut self, nn: &mut Nn<'_>, new: &[usize]) -> Result<()> {
+        let what = "KvCache::advance";
+        if let Some(layer) = self.layers.iter().position(|l| l.waiting) {
+            return invalid(format!("{what}: layer {layer} has not done the last step"));
+        }
+        if new.len() > self.sizes.batch {
+            return invalid(format!(
+                "{what}: {} texts, but there is room for {}",
+                new.len(),
+                self.sizes.batch
+            ));
+        }
+        let most = new.iter().copied().max().unwrap_or(0);
+        if most == 0 {
+            return invalid(format!("{what}: no new tokens"));
+        }
+        let room = self.sizes.tokens;
+        for (i, (&len, &new)) in self.lens.iter().zip(new).enumerate() {
+            if new > room - len {
+                return invalid(format!(
+                    "{what}: no room for {new} more tokens after {len} of {room} in text {i}"
+                ));
+            }
+        }
+        let mut steps = vec![0; 2 * self.sizes.batch];
+        for (i, len) in self.lens.iter().enumerate() {
+            steps[2 * i] = *len as u32;
+            steps[2 * i + 1] = new.get(i).map_or(0, |&n| n as u32);
+        }
+        nn.stream.write(&steps, &mut self.steps)?;
+        // Masked values count 0 times, but that is NaN if one of them is not finite.
+        // So a new text must not find those of the last one.
+        let starts = |i: usize| self.lens[i] == 0 && new.get(i).is_some_and(|&n| n > 0);
+        if (0..self.lens.len()).any(|i| self.used[i] && starts(i)) {
+            for layer in &mut self.layers {
+                nn.clear_starting(&self.sizes, &mut layer.v, &self.steps)?;
+            }
+        }
+        let mut all = 0;
+        for (i, &new) in new.iter().enumerate().filter(|(_, n)| **n > 0) {
+            self.used[i] = true;
+            self.lens[i] += new;
+            all = all.max(self.lens[i]);
+        }
+        self.step = [new.len(), most, all];
+        for layer in &mut self.layers {
+            layer.waiting = true;
+        }
+        Ok(())
     }
 }
 
 impl<T> KvCache<T> {
-    /// The number of tokens in each text so far.
-    pub fn len(&self) -> usize {
-        self.len
+    /// The number of tokens in each text, including those of the current step.
+    pub fn lens(&self) -> &[usize] {
+        &self.lens
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The most tokens that fit.
+    /// The most tokens that fit in a text.
     pub fn capacity(&self) -> usize {
         self.sizes.tokens
     }
 
-    /// Forgets all tokens, so that other texts can start. Keeps the memory.
-    pub fn clear(&mut self) {
-        self.len = 0;
+    /// Forgets the tokens of one text, so that another can take its place.
+    ///
+    /// Panics if there is no room for that many texts.
+    pub fn clear(&mut self, text: usize) {
+        self.lens[text] = 0;
+    }
+
+    /// Forgets all texts, and any step that is not finished. Keeps the memory.
+    pub fn clear_all(&mut self) {
+        self.lens.fill(0);
+        for layer in &mut self.layers {
+            layer.waiting = false;
+        }
     }
 }
 
@@ -236,19 +350,11 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         let AttentionState {
             q, k, v, weights, ..
         } = state;
-        nn.split_heads(&sizes, qkv, [&mut *q, &mut *k, &mut *v], tokens, 0)?;
+        nn.split_heads(&sizes, qkv, [&mut *q, &mut *k, &mut *v], None)?;
         let counts = [texts * sizes.heads, tokens, tokens];
-        attend(
-            nn,
-            blas,
-            mask,
-            sizes.size(),
-            [q, k, v],
-            tokens,
-            counts,
-            weights,
-            &mut self.mixed,
-        )?;
+        let rows = Rows::Same(mask);
+        let mixed = &mut self.mixed;
+        attend(nn, blas, rows, &sizes, [q, k, v], counts, weights, mixed)?;
         nn.join_heads(&sizes, [&self.mixed], y)?;
         state.last = Some([texts, tokens]);
         Ok(())
@@ -287,7 +393,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         let weights = BatchRef::new(&state.weights, tokens, tokens, count)?;
         let scale = scale(size);
 
-        nn.split_heads(&sizes, dy, [&mut self.mixed], tokens, 0)?;
+        nn.split_heads(&sizes, dy, [&mut self.mixed], None)?;
         let dmixed = features(&self.mixed)?;
         let dweights = BatchMut::new(&mut self.scores, tokens, tokens, count)?;
         blas.gemm_batched(1.0, v.t(), dmixed, 0.0, dweights)?;
@@ -305,15 +411,21 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         nn.join_heads(&sizes, [&self.q, &self.k, &self.v], dqkv)
     }
 
-    /// Adds tokens to the end of the texts in `cache`, and computes the output `y`
-    /// for only those. They see themselves and all earlier tokens.
+    /// Does one layer's part of the step that [`KvCache::advance`] started: adds the
+    /// new tokens to the cache, and computes the output `y` for only those. They see
+    /// themselves and all earlier tokens of their text.
     ///
-    /// Gives the same as [`forward`](Self::forward) with [`Mask::Causal`] on whole
-    /// texts. The number of texts can change only when the cache is empty.
+    /// `qkv` has the shape `[texts, tokens, 3 * width]`, where `tokens` is the most
+    /// that any text adds. Texts with fewer have theirs first, and get an output of 0
+    /// for the rest.
+    ///
+    /// Gives the same as [`forward`](Self::forward) with [`Mask::Causal`] on each
+    /// whole text.
     pub fn extend(
         &mut self,
         nn: &mut Nn<'_>,
         blas: &mut Blas<'_>,
+        layer: usize,
         qkv: TensorRef<'_, T>,
         y: TensorMut<'_, T>,
         cache: &mut KvCache<T>,
@@ -323,46 +435,39 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         let [texts, tokens] = sizes.check(what, qkv.shape(), y.shape())?;
         sizes.matches("KvCache", &cache.sizes)?;
         same_stream(nn, blas)?;
-        if cache.len > 0 && cache.texts != texts {
+        let layers = cache.layers.len();
+        let Some(CacheLayer { k, v, waiting }) = cache.layers.get_mut(layer) else {
+            return invalid(format!("{what}: layer {layer} of a cache for {layers}"));
+        };
+        if !*waiting {
             return invalid(format!(
-                "{what}: the cache holds {} texts, not {texts}",
-                cache.texts
+                "{what}: layer {layer} has done this step, so call KvCache::advance first"
             ));
         }
-        let keys = cache.len + tokens;
-        if keys > sizes.tokens {
+        let [step_texts, step_tokens, all] = cache.step;
+        if [texts, tokens] != [step_texts, step_tokens] {
             return invalid(format!(
-                "{what}: no room for {tokens} more tokens after {} of {}",
-                cache.len, sizes.tokens
+                "{what}: qkv is for {texts} texts and {tokens} tokens, but the step for \
+                 {step_texts} and {step_tokens}"
             ));
         }
-        let (q, k, v) = (&mut self.q, &mut cache.k, &mut cache.v);
-        nn.split_heads(
-            &sizes,
-            qkv,
-            [&mut *q, &mut *k, &mut *v],
-            sizes.tokens,
-            cache.len,
-        )?;
-        // A single token has no later ones to hide.
-        let mask = if tokens > 1 { Mask::Causal } else { Mask::None };
-        let counts = [texts * sizes.heads, tokens, keys];
+        let (q, steps) = (&mut self.q, &cache.steps);
+        nn.split_heads(&sizes, qkv, [&mut *q, &mut *k, &mut *v], Some(steps))?;
+        let counts = [texts * sizes.heads, tokens, all];
         let (weights, mixed) = (&mut self.scores, &mut self.mixed);
-        attend(
-            nn,
-            blas,
-            mask,
-            sizes.size(),
-            [q, k, v],
-            sizes.tokens,
-            counts,
-            weights,
-            mixed,
-        )?;
+        let rows = Rows::PerText(steps);
+        attend(nn, blas, rows, &sizes, [q, k, v], counts, weights, mixed)?;
         nn.join_heads(&sizes, [&self.mixed], y)?;
-        (cache.texts, cache.len) = (texts, keys);
+        *waiting = false;
         Ok(())
     }
+}
+
+/// Which keys each query sees.
+enum Rows<'a> {
+    Same(Mask),
+    /// As `KvCache::steps` says. Keys and values have room for all tokens.
+    PerText(&'a Buffer<u32>),
 }
 
 /// Keeps scores from growing with the size of a head.
@@ -370,29 +475,35 @@ fn scale(size: usize) -> f32 {
     1.0 / (size as f32).sqrt()
 }
 
-/// Computes the attention weights and the output of every head. `k` and `v` have
-/// room for `room` tokens in each.
+/// Computes the attention weights and the output of every head.
 #[allow(clippy::too_many_arguments)]
 fn attend<T: Element + Scalar<Factor = f32>>(
     nn: &mut Nn<'_>,
     blas: &mut Blas<'_>,
-    mask: Mask,
-    size: usize,
+    rows: Rows<'_>,
+    sizes: &Sizes,
     [q, k, v]: [&Buffer<T>; 3],
-    room: usize,
     [count, queries, keys]: [usize; 3],
     weights: &mut Buffer<T>,
     mixed: &mut Buffer<T>,
 ) -> Result<()> {
     // `blas` is column-major, so a head has one column per token, and the weights
     // one per query.
+    let size = sizes.size();
+    let stride = match rows {
+        Rows::Same(_) => keys * size,
+        Rows::PerText(_) => sizes.tokens * size,
+    };
     let q = BatchRef::new(q, size, queries, count)?;
-    let k = BatchRef::with_layout(k, 0, size, keys, size, room * size, count)?;
-    let v = BatchRef::with_layout(v, 0, size, keys, size, room * size, count)?;
+    let k = BatchRef::with_layout(k, 0, size, keys, size, stride, count)?;
+    let v = BatchRef::with_layout(v, 0, size, keys, size, stride, count)?;
     let scores = BatchMut::new(weights, keys, queries, count)?;
     blas.gemm_batched(scale(size), k.t(), q, 0.0, scores)?;
-    let shape = [count, queries, keys];
-    nn.softmax_in_place(mask, TensorMut::new(weights, &shape)?)?;
+    let scores = TensorMut::new(weights, &[count, queries, keys])?;
+    match rows {
+        Rows::Same(mask) => nn.softmax_in_place(mask, scores)?,
+        Rows::PerText(steps) => nn.softmax_per_text(sizes, scores, steps)?,
+    }
     let weights = BatchRef::new(weights, keys, queries, count)?;
     let mixed = BatchMut::new(mixed, size, queries, count)?;
     blas.gemm_batched(1.0, v, weights, 0.0, mixed)
@@ -410,23 +521,33 @@ impl Nn<'_> {
     /// Moves each part of `x`, `[texts, tokens, parts * width]`, to a buffer of its
     /// own as `[texts * heads, tokens, width / heads]`.
     ///
-    /// All but the first have room for `room` tokens, and start at token `place`.
+    /// With `steps`, from a [`KvCache`], all but the first have room for all tokens,
+    /// each text starts at its place, and tokens it does not have are left out.
     fn split_heads<T: Element, const PARTS: usize>(
         &mut self,
         sizes: &Sizes,
         x: TensorRef<'_, T>,
         to: [&mut Buffer<T>; PARTS],
-        room: usize,
-        place: usize,
+        steps: Option<&Buffer<u32>>,
     ) -> Result<()> {
         let &[texts, tokens, features] = x.shape() else {
             unreachable!("checked by the caller")
         };
-        // What the kernel relies on. `sizes` has made sure that this fits.
-        assert!(features == PARTS * sizes.width && place + tokens <= room);
+        // What the kernel relies on. `KvCache::advance` keeps each text within the
+        // room.
+        let room = if steps.is_some() {
+            sizes.tokens
+        } else {
+            tokens
+        };
+        assert!(features == PARTS * sizes.width);
+        assert!(steps.is_none_or(|s| 2 * texts <= s.len()));
         let rows = |i| if i == 0 { tokens } else { room };
         for (i, to) in to.iter().enumerate() {
             assert!(texts * rows(i) * sizes.width <= to.len());
+        }
+        if let Some(steps) = steps {
+            self.uses(&[steps.memory()])?;
         }
         self.uses(&[x.memory])?;
         for to in &to {
@@ -452,7 +573,66 @@ impl Nn<'_> {
                     sizes.heads as u32,
                     sizes.size() as u32,
                     room as u32,
-                    place as u32,
+                    steps.map_or(0, |s| s.raw() as u64),
+                ),
+            )
+        }
+    }
+
+    /// Sets the texts that start in this step to 0 in `x`, `[batch * heads, tokens,
+    /// width / heads]`.
+    fn clear_starting<T: Element>(
+        &mut self,
+        sizes: &Sizes,
+        x: &mut Buffer<T>,
+        steps: &Buffer<u32>,
+    ) -> Result<()> {
+        let count = sizes.features();
+        assert!(count <= x.len() && 2 * sizes.batch <= steps.len());
+        self.uses(&[x.memory(), steps.memory()])?;
+        let kernel = self.kernels::<T>()?.clear_starting;
+        // SAFETY: the arguments match the kernel in `nn.hip`. It stays within
+        // `count` elements of `x`, and reads two numbers per text.
+        unsafe {
+            self.stream.launch(
+                &kernel,
+                Grid::covering(count as u32, 256),
+                (
+                    x.raw() as u64,
+                    count as u32,
+                    (sizes.tokens * sizes.width) as u32,
+                    steps.raw() as u64,
+                ),
+            )
+        }
+    }
+
+    /// Turns scores into weights, where queries see only the tokens of their text up
+    /// to themselves.
+    fn softmax_per_text<T: Element>(
+        &mut self,
+        sizes: &Sizes,
+        x: TensorMut<'_, T>,
+        steps: &Buffer<u32>,
+    ) -> Result<()> {
+        let &[count, queries, keys] = x.shape() else {
+            unreachable!("checked by the caller")
+        };
+        assert!(count / sizes.heads * 2 <= steps.len());
+        self.uses(&[x.memory, steps.memory()])?;
+        let kernel = self.kernels::<T>()?.softmax_per_text;
+        // SAFETY: the arguments match the kernel in `nn.hip`. Each block stays
+        // within its row of `keys` elements, and reads two numbers for its text.
+        unsafe {
+            self.stream.launch(
+                &kernel,
+                sequence::rows(x.shape.count(), keys),
+                (
+                    x.ptr as u64,
+                    keys as u32,
+                    queries as u32,
+                    sizes.heads as u32,
+                    steps.raw() as u64,
                 ),
             )
         }

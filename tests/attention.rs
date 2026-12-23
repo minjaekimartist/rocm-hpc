@@ -169,54 +169,122 @@ fn forward_and_backward<T: Num>() {
     }
 }
 
-/// Adds tokens in pieces, and compares with whole texts.
+/// Texts grow by different numbers of tokens, end, and make room for others. Each
+/// has to give the same as when computed alone and at once.
 fn extending<T: Num>() {
     let s = stream();
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
     let mut a = Attention::<T>::new(&s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
-    let mut cache = KvCache::new(&s, &a).unwrap();
-    assert_eq!((cache.len(), cache.capacity()), (0, TOKENS));
-    for (texts, pieces) in [
-        (BATCH, &[1; TOKENS][..]),
-        (1, &[4, 1, 1, 3]),
-        (3, &[2, 5]),
-        (2, &[TOKENS]),
-    ] {
-        cache.clear();
-        assert!(cache.is_empty());
-        let tokens: usize = pieces.iter().sum();
-        let qkv = data::<T>(texts * tokens * 3 * WIDTH, texts as u32);
-        let expected = attention(&qkv, tokens, Mask::Causal);
-        // The rows from `start` on in each text.
-        let part = |x: &[f64], features: usize, start: usize, len: usize| -> Vec<f64> {
-            x.chunks(tokens * features)
-                .flat_map(|text| text[start * features..(start + len) * features].to_vec())
-                .collect()
-        };
-        let mut start = 0;
-        for &len in pieces {
-            let x = upload::<T>(&s, &part(&qkv, 3 * WIDTH, start, len));
-            let mut y = room::<T>(&s, texts * len * WIDTH);
+    // Layers get different input, so that mixing them up shows.
+    let mut cache = KvCache::new(&s, &a, 2).unwrap();
+    assert_eq!((cache.lens(), cache.capacity()), (&[0; BATCH][..], TOKENS));
+    // For each layer, the input of each text so far.
+    let mut inputs = [vec![Vec::<f64>::new(); BATCH], vec![Vec::new(); BATCH]];
+    let steps: [(&[usize], &[usize]); 11] = [
+        // Texts to clear, and the new tokens of each.
+        (&[], &[1, 1, 1, 1]),
+        (&[], &[1, 1, 1, 1]),
+        (&[], &[3, 0, 1, 7]),  // the last is full
+        (&[3], &[1, 1, 1, 0]), // and rests
+        (&[], &[1]),           // only the first
+        (&[1], &[0, 5, 1, 2]), // others start next to longer ones
+        (&[], &[0, 1]),
+        (&[0, 1, 2, 3], &[9, 2]),
+        (&[0], &[1, 1, 4]),
+        (&[], &[8, 6, 5, 9]),
+        (&[0, 1, 2, 3], &[4, 4, 4]),
+    ];
+    for (i, (clear, new)) in steps.into_iter().enumerate() {
+        for &text in clear {
+            cache.clear(text);
+            inputs.iter_mut().for_each(|texts| texts[text].clear());
+        }
+        cache.advance(&mut nn, new).unwrap();
+        let most = *new.iter().max().unwrap();
+        for (layer, texts) in inputs.iter_mut().enumerate() {
+            // NaN where there is no token.
+            let mut x = vec![f64::NAN; new.len() * most * 3 * WIDTH];
+            let mut expected = vec![0.0; new.len() * most * WIDTH];
+            for (t, &n) in new.iter().enumerate() {
+                let tokens = data::<T>(n * 3 * WIDTH, (100 * i + 10 * t + layer) as u32);
+                x[t * most * 3 * WIDTH..][..tokens.len()].copy_from_slice(&tokens);
+                let text = &mut texts[t];
+                text.extend(tokens);
+                let len = text.len() / (3 * WIDTH);
+                assert_eq!(cache.lens()[t], len);
+                if n > 0 {
+                    let y = attention(text, len, Mask::Causal);
+                    expected[t * most * WIDTH..][..n * WIDTH]
+                        .copy_from_slice(&y[(len - n) * WIDTH..]);
+                }
+            }
+            let x = upload::<T>(&s, &x);
+            let mut y = room::<T>(&s, expected.len());
             a.extend(
                 &mut nn,
                 &mut blas,
-                TensorRef::new(&x, &[texts, len, 3 * WIDTH]).unwrap(),
-                TensorMut::new(&mut y, &[texts, len, WIDTH]).unwrap(),
+                layer,
+                TensorRef::new(&x, &[new.len(), most, 3 * WIDTH]).unwrap(),
+                TensorMut::new(&mut y, &[new.len(), most, WIDTH]).unwrap(),
                 &mut cache,
             )
             .unwrap();
-            let what = format!("{texts} texts, {len} tokens after {start}");
             verify(
                 &s,
-                &what,
+                &format!("step {i}, layer {layer}"),
                 &y,
-                &part(&expected, WIDTH, start, len),
+                &expected,
                 2.0 * T::EPS,
             );
-            start += len;
-            assert_eq!(cache.len(), start);
         }
     }
+}
+
+/// One text full of NaN must not spoil its neighbors or the next in its place.
+fn broken_texts<T: Num>() {
+    let s = stream();
+    let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
+    let mut a = Attention::<T>::new(&s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
+    let mut cache = KvCache::new(&s, &a, 1).unwrap();
+    let (features, n) = (3 * WIDTH, 2 * WIDTH);
+    let mut run = |cache: &mut KvCache<T>, x: &[f64], new: &[usize]| {
+        cache.advance(&mut nn, new).unwrap();
+        let most = *new.iter().max().unwrap();
+        let x = upload::<T>(&s, x);
+        let mut y = Buffer::<T>::zeroed(&s, new.len() * most * WIDTH).unwrap();
+        a.extend(
+            &mut nn,
+            &mut blas,
+            0,
+            TensorRef::new(&x, &[new.len(), most, features]).unwrap(),
+            TensorMut::new(&mut y, &[new.len(), most, WIDTH]).unwrap(),
+            cache,
+        )
+        .unwrap();
+        s.read(&y).unwrap()
+    };
+    let near = |a: &[T], b: &[f64]| {
+        let mut pairs = a.iter().zip(b);
+        a.len() == b.len() && pairs.all(|(a, b)| (a.get() - b).abs() < 3.0 * T::EPS)
+    };
+    let long = data::<T>(8 * features, 1);
+    let mut x = long.clone();
+    x.extend(vec![f64::NAN; 8 * features]);
+    let y = run(&mut cache, &x, &[8, 8]);
+    let expected = attention(&long, 8, Mask::Causal);
+    assert!(near(&y[..8 * WIDTH], &expected));
+    assert!(y[8 * WIDTH..].iter().all(|y| y.get().is_nan()));
+
+    // The first goes on, so that the second has many masked tokens.
+    cache.clear(1);
+    let (one, short) = (data::<T>(features, 2), data::<T>(2 * features, 3));
+    let mut x = one.clone();
+    x.extend(vec![0.0; features]);
+    x.extend(&short);
+    let y = run(&mut cache, &x, &[1, 2]);
+    let whole = attention(&[long, one].concat(), 9, Mask::Causal);
+    assert!(near(&y[..WIDTH], &whole[8 * WIDTH..]));
+    assert!(near(&y[n..], &attention(&short, 2, Mask::Causal)));
 }
 
 macro_rules! each_type {
@@ -241,6 +309,7 @@ macro_rules! each_type {
 each_type! {
     training: forward_and_backward;
     cache: extending;
+    broken: broken_texts;
 }
 
 #[test]
@@ -263,7 +332,7 @@ fn misuse_is_an_error() {
     let mut a = Attention::<f32>::new(&s, 3, [2, 4, 12]).unwrap();
     let other = Attention::<f32>::new(&s, 2, [2, 4, 12]).unwrap();
     let mut state = AttentionState::new(&s, &a).unwrap();
-    let mut cache = KvCache::new(&s, &a).unwrap();
+    let mut cache = KvCache::new(&s, &a, 2).unwrap();
     let x = Buffer::<f32>::zeroed(&s, 1000).unwrap();
     let mut out = Buffer::<f32>::zeroed(&s, 1000).unwrap();
     let x = |shape: &[usize]| TensorRef::new(&x, shape).unwrap();
@@ -288,8 +357,9 @@ fn misuse_is_an_error() {
     let mut wrong = AttentionState::new(&s, &other).unwrap();
     let r = a.forward(nn, blas, causal, x(&[2, 4, 36]), y!(2, 4, 12), &mut wrong);
     invalid(r, "other sizes");
-    let mut wrong = KvCache::new(&s, &other).unwrap();
-    let r = a.extend(nn, blas, x(&[2, 4, 36]), y!(2, 4, 12), &mut wrong);
+    let mut wrong = KvCache::new(&s, &other, 1).unwrap();
+    wrong.advance(nn, &[4, 4]).unwrap();
+    let r = a.extend(nn, blas, 0, x(&[2, 4, 36]), y!(2, 4, 12), &mut wrong);
     invalid(r, "other sizes");
 
     a.forward(nn, blas, causal, x(&[2, 3, 36]), y!(2, 3, 12), &mut state)
@@ -297,15 +367,29 @@ fn misuse_is_an_error() {
     let r = a.backward(nn, blas, x(&[2, 4, 12]), &state, y!(2, 4, 36));
     invalid(r, "last forward pass");
 
-    a.extend(nn, blas, x(&[2, 3, 36]), y!(2, 3, 12), &mut cache)
+    invalid(cache.advance(nn, &[1, 1, 1]), "3 texts");
+    invalid(cache.advance(nn, &[0, 0]), "no new tokens");
+    invalid(cache.advance(nn, &[]), "no new tokens");
+    invalid(cache.advance(nn, &[1, 5]), "in text 1");
+    let r = a.extend(nn, blas, 0, x(&[2, 3, 36]), y!(2, 3, 12), &mut cache);
+    invalid(r, "advance first");
+    cache.advance(nn, &[3, 1]).unwrap();
+    let r = a.extend(nn, blas, 2, x(&[2, 3, 36]), y!(2, 3, 12), &mut cache);
+    invalid(r, "layer 2 of a cache for 2");
+    let r = a.extend(nn, blas, 0, x(&[2, 1, 36]), y!(2, 1, 12), &mut cache);
+    invalid(r, "but the step for 2 and 3");
+    a.extend(nn, blas, 0, x(&[2, 3, 36]), y!(2, 3, 12), &mut cache)
         .unwrap();
-    let r = a.extend(nn, blas, x(&[1, 1, 36]), y!(1, 1, 12), &mut cache);
-    invalid(r, "holds 2 texts");
-    let r = a.extend(nn, blas, x(&[2, 2, 36]), y!(2, 2, 12), &mut cache);
-    invalid(r, "no room");
-    assert_eq!(cache.len(), 3);
-    a.extend(nn, blas, x(&[2, 1, 36]), y!(2, 1, 12), &mut cache)
+    let r = a.extend(nn, blas, 0, x(&[2, 3, 36]), y!(2, 3, 12), &mut cache);
+    invalid(r, "advance first");
+    invalid(cache.advance(nn, &[1, 1]), "layer 1 has not");
+    a.extend(nn, blas, 1, x(&[2, 3, 36]), y!(2, 3, 12), &mut cache)
         .unwrap();
+    invalid(cache.advance(nn, &[2, 1]), "in text 0");
+    assert_eq!(cache.lens(), [3, 1]);
+    cache.advance(nn, &[1, 3]).unwrap();
+    cache.clear_all(); // also gives up the step
+    cache.advance(nn, &[4, 4]).unwrap();
 
     let elsewhere = stream();
     let mut blas = Blas::new(&elsewhere).unwrap();
