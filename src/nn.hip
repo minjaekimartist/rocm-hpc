@@ -388,15 +388,16 @@ struct Step {
     unsigned place, count;
 };
 
-// Row r of a text uses the elements before the step and r + 1 more. Rows that the
-// text does not have become 0.
+// Row r of a text uses the elements before the step and r + 1 more, or all if the
+// text is full. Rows that the text does not have become 0.
 extern "C" __global__ void softmax_per_text(T* x, unsigned len, unsigned rows, unsigned heads,
                                             const Step* steps) {
     __shared__ float shared[256];
     Step step = steps[blockIdx.x / (rows * heads)];
     unsigned row = blockIdx.x % rows;
     x += (size_t)blockIdx.x * len;
-    masked_softmax(shared, x, x, len, row < step.count ? step.place + row + 1 : 0);
+    unsigned used = step.place + row + 1;
+    masked_softmax(shared, x, x, len, row >= step.count ? 0 : used < len ? used : len);
 }
 
 // Each text has `size` elements.
@@ -433,35 +434,57 @@ struct HeadIndex {
     }
 };
 
+// Rotary positions: turns each pair of features by an angle that grows with the
+// position, and slower for later pairs. The product of a query and a key then
+// depends on how far apart they are. `other` is the other element of the pair.
+__device__ float rotate(float x, float other, unsigned feature, unsigned size, double position,
+                        float base) {
+    float speed = powf(base, -(float)(feature / 2 * 2) / size);
+    // In double, as the angle loses its fraction in float for late positions.
+    double turns = position * speed * 0.15915494309189535;
+    float angle = (float)(turns - floor(turns)) * 6.2831853f;
+    return feature % 2 ? x * cosf(angle) + other * sinf(angle) : x * cosf(angle) - other * sinf(angle);
+}
+
 // Turns each part into `[texts * heads, tokens, size]`. All but the first have
 // room for `room` tokens. With `steps`, texts start at their place there, and
-// tokens they do not have are left out.
+// tokens they do not have are left out. A full text goes on in place of its oldest
+// token. If `base` is not 0, the first two parts get rotary positions.
 extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n, unsigned parts,
                                        unsigned tokens, unsigned heads, unsigned size,
-                                       unsigned room, const Step* steps) {
+                                       unsigned room, const Step* steps, float base) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     HeadIndex at(i, parts, tokens, heads, size);
     T* y = at.part == 0 ? a : at.part == 1 ? b : c;
-    unsigned rows = tokens, row = at.token;
+    unsigned rows = tokens, row = at.token, position = at.token;
+    if (steps) position += steps[at.text].place;
     if (at.part) {
         rows = room;
         if (steps) {
-            Step step = steps[at.text];
-            if (row >= step.count) return;
-            row += step.place;
+            if (at.token >= steps[at.text].count) return;
+            row = position % room;
         }
     }
-    y[((size_t)at.matrix * rows + row) * size + at.feature] = x[i];
+    T value = x[i];
+    // `size` is even, so the pair is next to each other here as well.
+    if (base != 0 && at.part < 2) value = store(rotate(load(value), load(x[i ^ 1]), at.feature, size, position, base));
+    y[((size_t)at.matrix * rows + row) * size + at.feature] = value;
 }
 
+// The opposite. With `base`, it turns the first two parts back, which is also what
+// their gradients need.
 extern "C" __global__ void join_heads(T* y, const T* a, const T* b, const T* c, unsigned n,
-                                      unsigned parts, unsigned tokens, unsigned heads, unsigned size) {
+                                      unsigned parts, unsigned tokens, unsigned heads, unsigned size,
+                                      float base) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     HeadIndex at(i, parts, tokens, heads, size);
     const T* x = at.part == 0 ? a : at.part == 1 ? b : c;
-    y[i] = x[((size_t)at.matrix * tokens + at.token) * size + at.feature];
+    x += ((size_t)at.matrix * tokens + at.token) * size;
+    T value = x[at.feature];
+    if (base != 0 && at.part < 2) value = store(rotate(load(value), load(x[at.feature ^ 1]), at.feature, size, -(double)at.token, base));
+    y[i] = value;
 }
 
 extern "C" __global__ void embedding(T* y, const T* table, const unsigned* ids, unsigned n,

@@ -39,7 +39,7 @@ const MAX_NORM: f32 = 1.0;
 struct Config {
     /// Number of different tokens.
     vocab: usize,
-    /// The most tokens the model can look back on.
+    /// The most tokens that attention looks back on.
     context: usize,
     batch: usize,
     /// Features per token.
@@ -386,9 +386,8 @@ impl Config {
 struct Model<'s, T> {
     config: Config,
     gpu: Gpu<'s>,
-    /// `[vocab, width]` and `[context, width]`
+    /// `[vocab, width]`
     tokens: Weight<T>,
-    positions: Weight<T>,
     layers: Vec<(AttentionLayer<T>, Mlp<T>)>,
     norm: Norm<T>,
     head: Linear<T>,
@@ -402,15 +401,13 @@ struct Model<'s, T> {
     scratch: Scratch<T>,
     ids: Buffer<u32>,
     targets: Buffer<u32>,
-    /// 0, 1, 2, ... for each sequence.
-    places: Buffer<u32>,
     loss: Buffer<f32>,
     cache: KvCache<T>,
-    /// The tokens of each text in `cache`. Empty if they do not belong to the
-    /// current weights.
+    /// The texts in `cache`, including what it has dropped. Empty if they do not
+    /// belong to the current weights.
     cached: Vec<Vec<u32>>,
-    /// For `next`: the new tokens, their places, and which of them are the last of
-    /// each text. Then their vectors, and the scores.
+    /// For `next`: the new tokens, and which of them are the last of each text. Then
+    /// their vectors, and the scores.
     new: Buffer<u32>,
     state: Buffer<T>,
     scores: Buffer<T>,
@@ -423,6 +420,7 @@ impl<'s, T: Number> Model<'s, T> {
         let n = c.batch * c.context;
         let mut rng = Rng(seed);
         let attention = Attention::new(s, c.heads, [c.batch, c.context, c.width])?;
+        let attention = attention.with_rotary(10000.0)?; // the only sign of order
         let cache = KvCache::new(s, &attention, c.layers)?;
         let mut layers = Vec::new();
         for _ in 0..c.layers {
@@ -437,7 +435,6 @@ impl<'s, T: Number> Model<'s, T> {
                 norm: Buffer::zeroed(s, 1)?,
             },
             tokens: Weight::new(s, &rng.normal(c.vocab * c.width, 0.02), true)?,
-            positions: Weight::new(s, &rng.normal(c.context * c.width, 0.02), true)?,
             layers,
             norm: Norm::new(s, c.width)?,
             head: Linear::new(s, &mut rng, c.width, c.vocab, 0.02)?,
@@ -457,11 +454,10 @@ impl<'s, T: Number> Model<'s, T> {
             },
             ids: Buffer::zeroed(s, n)?,
             targets: Buffer::zeroed(s, n)?,
-            places: Buffer::zeroed(s, n)?,
             loss: Buffer::zeroed(s, 1)?,
             cache,
             cached: Vec::new(),
-            new: Buffer::zeroed(s, 2 * n + c.batch)?,
+            new: Buffer::zeroed(s, n + c.batch)?,
             state: Buffer::zeroed(s, n * c.width)?,
             scores: Buffer::zeroed(s, c.batch * c.vocab)?,
             config,
@@ -477,22 +473,11 @@ impl<'s, T: Number> Model<'s, T> {
         let mut padded = ids.to_vec();
         padded.resize(c.batch * c.context, 0);
         gpu.stream.write(&padded, &mut self.ids)?;
-        let places: Vec<u32> = (0..padded.len()).map(|i| (i % tokens) as u32).collect();
-        gpu.stream.write(&places, &mut self.places)?;
 
         let shape = [n, c.width];
         gpu.nn.embedding(
             TensorRef::new(self.tokens.param.value(), &[c.vocab, c.width])?,
             TensorRef::new(&self.ids, &[n])?,
-            TensorMut::new(&mut self.states[0], &shape)?,
-        )?;
-        gpu.nn.embedding(
-            TensorRef::new(self.positions.param.value(), &[c.context, c.width])?,
-            TensorRef::new(&self.places, &[n])?,
-            TensorMut::new(&mut self.scratch.a, &shape)?,
-        )?;
-        gpu.nn.add(
-            TensorRef::new(&self.scratch.a, &shape)?,
             TensorMut::new(&mut self.states[0], &shape)?,
         )?;
         for (i, (attention, mlp)) in self.layers.iter_mut().enumerate() {
@@ -513,13 +498,12 @@ impl<'s, T: Number> Model<'s, T> {
         let counts: Vec<usize> = new.iter().map(|ids| ids.len()).collect();
         let tokens = counts.iter().copied().max().unwrap_or(0);
         let (n, room) = (texts * tokens, c.batch * c.context);
-        let mut numbers = vec![0; 2 * room + c.batch];
+        let mut numbers = vec![0; room + c.batch];
         for (text, ids) in new.iter().enumerate() {
             for (i, &id) in ids.iter().enumerate() {
                 numbers[text * tokens + i] = id;
-                numbers[room + text * tokens + i] = (self.cache.lens()[text] + i) as u32;
             }
-            numbers[2 * room + text] = (text * tokens + ids.len() - 1) as u32;
+            numbers[room + text] = (text * tokens + ids.len() - 1) as u32;
         }
         gpu.stream.write(&numbers, &mut self.new)?;
         self.cache.advance(&mut gpu.nn, &counts)?;
@@ -528,15 +512,6 @@ impl<'s, T: Number> Model<'s, T> {
         gpu.nn.embedding(
             TensorRef::new(self.tokens.param.value(), &[c.vocab, c.width])?,
             TensorRef::new(&self.new, &[n])?,
-            TensorMut::new(&mut self.state, &shape)?,
-        )?;
-        gpu.nn.embedding(
-            TensorRef::new(self.positions.param.value(), &[c.context, c.width])?,
-            TensorRef::with_offset(&self.new, room, &[n])?,
-            TensorMut::new(&mut self.scratch.a, &shape)?,
-        )?;
-        gpu.nn.add(
-            TensorRef::new(&self.scratch.a, &shape)?,
             TensorMut::new(&mut self.state, &shape)?,
         )?;
         for (i, (attention, mlp)) in self.layers.iter_mut().enumerate() {
@@ -548,7 +523,7 @@ impl<'s, T: Number> Model<'s, T> {
         // Looks up rows of the result.
         gpu.nn.embedding(
             TensorRef::new(&self.normed, &shape)?,
-            TensorRef::with_offset(&self.new, 2 * room, &[texts])?,
+            TensorRef::with_offset(&self.new, room, &[texts])?,
             TensorMut::new(&mut self.scratch.a, &[texts, c.width])?,
         )
     }
@@ -590,22 +565,16 @@ impl<'s, T: Number> Model<'s, T> {
             let shape = [c.batch, c.context];
             attention.backward(gpu, scratch, &self.states[2 * i], shape, d)?;
         }
-        for (table, ids, entries) in [
-            (&mut self.tokens, &self.ids, c.vocab),
-            (&mut self.positions, &self.places, c.context),
-        ] {
-            gpu.nn.embedding_backward(
-                TensorRef::new(ids, &[n])?,
-                TensorRef::new(d, &[n, c.width])?,
-                TensorMut::new(&mut table.grad, &[entries, c.width])?,
-            )?;
-        }
-        Ok(())
+        gpu.nn.embedding_backward(
+            TensorRef::new(&self.ids, &[n])?,
+            TensorRef::new(d, &[n, c.width])?,
+            TensorMut::new(&mut self.tokens.grad, &[c.vocab, c.width])?,
+        )
     }
 
     fn weights(&mut self) -> (&mut Gpu<'s>, Vec<&mut Weight<T>>) {
         self.cached.clear(); // the caller may change them
-        let mut all = vec![&mut self.tokens, &mut self.positions, &mut self.head.w];
+        let mut all = vec![&mut self.tokens, &mut self.head.w];
         all.extend([&mut self.norm.scale, &mut self.norm.bias]);
         for (attention, mlp) in &mut self.layers {
             all.extend([&mut attention.qkv.w, &mut attention.out.w]);
@@ -655,36 +624,30 @@ impl<'s, T: Number> Model<'s, T> {
     /// Scores for the token that follows each text. There can be up to `batch` texts.
     ///
     /// This is fast for texts that continue the one in the same place in the last
-    /// call. Others start from the beginning. When the context is full, the older
-    /// half is dropped and the rest computed again, as each token gets a new
-    /// position. Dropping one at a time would need that for every token.
+    /// call. Others start from the last `context` tokens. Texts can grow without
+    /// end, as the cache then drops the oldest tokens.
     fn next(&mut self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         let (c, n) = (self.config, texts.len());
         assert!(n <= c.batch && texts.iter().all(|t| !t.is_empty()));
-        let half = c.context.div_ceil(2);
-        let window = |text: &'_ Vec<u32>| {
-            let start = text.len().saturating_sub(c.context).div_ceil(half) * half;
-            text[start..].to_vec()
-        };
-        let windows: Vec<_> = texts.iter().map(window).collect();
-
         let mut cached = std::mem::take(&mut self.cached); // empty in case of an error
         if cached.is_empty() {
             self.cache.clear_all();
             cached = vec![Vec::new(); c.batch];
         }
         let mut new = Vec::new();
-        for (i, (window, old)) in windows.iter().zip(&mut cached).enumerate() {
-            // Something has to be new.
-            if window.len() == old.len() || !window.starts_with(old) {
+        for (i, (text, old)) in texts.iter().zip(&cached).enumerate() {
+            let added = text.len().saturating_sub(old.len());
+            let fits = added == 1 || self.cache.lens()[i] + added <= c.context;
+            if added > 0 && fits && !old.is_empty() && text.starts_with(old) {
+                new.push(&text[old.len()..]);
+            } else {
                 self.cache.clear(i);
-                old.clear();
+                new.push(&text[text.len().saturating_sub(c.context)..]);
             }
-            new.push(&window[old.len()..]);
         }
         self.extend(&new)?;
-        for (old, window) in cached.iter_mut().zip(windows) {
-            *old = window;
+        for (old, text) in cached.iter_mut().zip(texts) {
+            old.clone_from(text);
         }
         self.cached = cached;
 
@@ -783,7 +746,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ]
         .concat(),
     };
-    let steps: usize = args.next().map_or(Ok(600), |a| a.parse())?;
+    let steps: usize = args.next().map_or(Ok(400), |a| a.parse())?;
     let file = args.next();
 
     let chars: Vec<char> = text.chars().collect::<BTreeSet<_>>().into_iter().collect();
@@ -982,7 +945,7 @@ mod tests {
         model.backward().unwrap();
         let read = |w: &mut Weight<f32>| (w.param.read(&s).unwrap(), s.read(&w.grad).unwrap());
         let all: Vec<_> = model.weights().1.into_iter().map(read).collect();
-        assert_eq!(all.len(), 5 + 8 * 2);
+        assert_eq!(all.len(), 4 + 8 * 2);
         for (i, (values, grad)) in all.iter().enumerate() {
             let length = grad.iter().map(|g| g * g).sum::<f32>().sqrt();
             assert!(length > 1e-3, "parameter {i} has gradient {length}");
@@ -1030,7 +993,7 @@ mod tests {
         const CHANGED: f32 = 0.03;
         let s = stream();
         let mut model = Model::<T>::new(&s, SMALL, 1).unwrap();
-        train(&mut model, 20);
+        train(&mut model, 60); // before, attention hardly matters
         // The largest difference for each text.
         let far = |a: &[Vec<f32>], b: &[Vec<f32>]| -> Vec<f32> {
             assert_eq!(a.len(), b.len());
@@ -1059,22 +1022,15 @@ mod tests {
             let mut texts: Vec<Vec<u32>> = (0..count)
                 .map(|_| (0..40).map(|_| rng.below(11) as u32).collect())
                 .collect();
-            // Past the context of 12 several times.
-            let expected: Vec<_> = (1..=40)
+            // Until the context is full, computing again gives the same.
+            let expected: Vec<_> = (1..=12)
                 .map(|n| again(&mut model, &first(&texts, n)))
                 .collect();
             model.cached.clear();
-            for n in 1..=40 {
+            for n in 1..=12 {
                 let got = model.next(&first(&texts, n)).unwrap();
-                let window = model.cached[0].len();
-                assert!(if n <= 12 {
-                    window == n
-                } else {
-                    window > 6 && window <= 12
-                });
-                for (cached, text) in model.cached.iter().zip(&texts) {
-                    assert_eq!(cached, &text[n - window..n]);
-                }
+                assert_eq!(model.cached[..count], first(&texts, n));
+                assert!(model.cache.lens()[..count].iter().all(|&len| len == n));
                 let off = far(&got, &expected[n - 1]);
                 assert!(same(&got, &expected[n - 1]), "{count} texts, {n}: {off:?}");
             }
@@ -1097,7 +1053,7 @@ mod tests {
             // sequences, or new weights.
             model.next(&eight).unwrap();
             let last = &mut texts[count - 1];
-            last[3] = (last[3] + 1) % 11;
+            last[7] = (last[7] + 1) % 11; // the last one in the cache
             let nine = first(&texts, 9);
             let got = model.next(&nine).unwrap();
             assert!(same(&got, &again(&mut model, &nine)));
@@ -1114,7 +1070,33 @@ mod tests {
         }
     }
 
-    /// Texts of different lengths, each of which starts over at another time.
+    /// The cache has to agree with the code for training, which computes all tokens
+    /// at once.
+    #[test]
+    fn cache_agrees_with_training() {
+        let s = stream();
+        let mut model = Model::<f32>::new(&s, SMALL, 1).unwrap();
+        train(&mut model, 20);
+        let ids = text()[..12].to_vec();
+        let mut padded = ids.clone();
+        padded.resize(36, 0);
+        model.forward(&padded, 12).unwrap();
+        let n = 36;
+        model
+            .head
+            .forward(&mut model.gpu, &model.normed, n, 0.0, &mut model.logits)
+            .unwrap();
+        let expected = s.read(&model.logits).unwrap();
+        for i in 1..=12 {
+            let got = model.next(&[ids[..i].to_vec()]).unwrap().remove(0);
+            let pairs = got.iter().zip(&expected[(i - 1) * 11..]);
+            let far = pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(far < 1e-4, "off by {far} after {i}");
+        }
+    }
+
+    /// Texts of different lengths, each of which starts over at another time. Most
+    /// grow longer than the context.
     #[test]
     fn texts_do_not_affect_each_other() {
         let s = stream();
@@ -1127,7 +1109,7 @@ mod tests {
             let got = model.next(&texts).unwrap();
             steps.push((texts.clone(), got));
             for text in &mut texts {
-                if rng.below(15) == 0 {
+                if rng.below(30) == 0 {
                     text.clear(); // another one takes its place
                 }
                 for _ in 0..1 + rng.below(20) / 18 * 3 {
@@ -1135,13 +1117,15 @@ mod tests {
                 }
             }
         }
-        for (texts, got) in steps {
-            for (text, got) in texts.into_iter().zip(got) {
-                model.cached.clear();
-                let alone = model.next(&[text]).unwrap().remove(0);
-                let pairs = alone.iter().zip(&got);
+        let longest = steps.iter().flat_map(|(t, _)| t.iter().map(Vec::len)).max();
+        assert!(longest > Some(3 * SMALL.context));
+        for i in 0..texts.len() {
+            model.cached.clear();
+            for (texts, got) in &steps {
+                let alone = model.next(&texts[i..=i]).unwrap().remove(0);
+                let pairs = alone.iter().zip(&got[i]);
                 let far = pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-                assert!(far < 1e-4, "off by {far}");
+                assert!(far < 1e-4, "text {i} is off by {far}");
             }
         }
     }

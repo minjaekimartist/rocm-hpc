@@ -56,8 +56,20 @@ fn upload<T: Num>(s: &Stream, x: &[f64]) -> Buffer<T> {
     Buffer::from_slice(s, &x.iter().map(|&x| T::new(x)).collect::<Vec<_>>()).unwrap()
 }
 
-/// The definition, for `qkv` of shape `[texts, tokens, 3 * WIDTH]`.
-fn attention(qkv: &[f64], tokens: usize, mask: Mask) -> Vec<f64> {
+/// Turns pairs of features as complex numbers.
+fn rotate(x: &[f64], position: usize, base: Option<f64>) -> Vec<f64> {
+    let Some(base) = base else { return x.to_vec() };
+    let pair = |(i, p): (usize, &[f64])| {
+        let angle = position as f64 / base.powf(2.0 * i as f64 / x.len() as f64);
+        let (sin, cos) = angle.sin_cos();
+        [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos]
+    };
+    x.chunks(2).enumerate().flat_map(pair).collect()
+}
+
+/// The definition, for `qkv` of shape `[texts, tokens, 3 * WIDTH]`. With a causal
+/// mask, tokens see only the last `TOKENS`.
+fn attention(qkv: &[f64], tokens: usize, mask: Mask, base: Option<f64>) -> Vec<f64> {
     let size = WIDTH / HEADS;
     let mut y = vec![0.0; qkv.len() / 3];
     for (text, y) in y.chunks_mut(tokens * WIDTH).enumerate() {
@@ -66,15 +78,19 @@ fn attention(qkv: &[f64], tokens: usize, mask: Mask) -> Vec<f64> {
             &qkv[start..start + size]
         };
         for (head, t) in (0..HEADS).flat_map(|h| (0..tokens).map(move |t| (h, t))) {
-            let seen = if mask == Mask::Causal { t + 1 } else { tokens };
+            let seen = match mask {
+                Mask::Causal => (t + 1).saturating_sub(TOKENS)..t + 1,
+                Mask::None => 0..tokens,
+            };
+            let query = rotate(row(t, 0, head), t, base);
             let fit = |other| {
-                let pairs = row(t, 0, head).iter().zip(row(other, 1, head));
-                let dot: f64 = pairs.map(|(q, k)| q * k).sum();
+                let key = rotate(row(other, 1, head), other, base);
+                let dot: f64 = query.iter().zip(key).map(|(q, k)| q * k).sum();
                 (dot / (size as f64).sqrt()).exp()
             };
-            let fits: Vec<f64> = (0..seen).map(fit).collect();
+            let fits: Vec<f64> = seen.clone().map(fit).collect();
             let sum: f64 = fits.iter().sum();
-            for (other, fit) in fits.iter().enumerate() {
+            for (other, fit) in seen.zip(&fits) {
                 for (i, v) in row(other, 2, head).iter().enumerate() {
                     y[t * WIDTH + head * size + i] += fit / sum * v;
                 }
@@ -109,10 +125,23 @@ fn room<T: Num>(s: &Stream, n: usize) -> Buffer<T> {
     upload(s, &vec![123.0; n + 50])
 }
 
+fn new_attention<T: Num>(s: &Stream, base: Option<f64>) -> Attention<T> {
+    let a = Attention::new(s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
+    match base {
+        Some(base) => a.with_rotary(base as f32).unwrap(),
+        None => a,
+    }
+}
+
 fn forward_and_backward<T: Num>() {
+    training_with::<T>(None);
+    training_with::<T>(Some(20.0));
+}
+
+fn training_with<T: Num>(base: Option<f64>) {
     let s = stream();
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
-    let mut a = Attention::<T>::new(&s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
+    let mut a = new_attention::<T>(&s, base);
     let mut state = AttentionState::new(&s, &a).unwrap();
     // The large one first, so that the others find something left behind.
     let mut cases = vec![(BATCH, TOKENS, Mask::None), (BATCH, TOKENS, Mask::Causal)];
@@ -122,7 +151,7 @@ fn forward_and_backward<T: Num>() {
         (1, 1, Mask::Causal),
     ]);
     for (texts, tokens, mask) in cases {
-        let what = format!("{texts} texts of {tokens} tokens, {mask:?}");
+        let what = format!("{texts} texts of {tokens} tokens, {mask:?}, {base:?}");
         let n = texts * tokens * WIDTH;
         let (qkv, dy) = (data::<T>(3 * n, 1), data::<T>(n, 2));
         let (inputs, outputs) = ([texts, tokens, 3 * WIDTH], [texts, tokens, WIDTH]);
@@ -137,7 +166,13 @@ fn forward_and_backward<T: Num>() {
             &mut state,
         )
         .unwrap();
-        verify(&s, &what, &y, &attention(&qkv, tokens, mask), 2.0 * T::EPS);
+        verify(
+            &s,
+            &what,
+            &y,
+            &attention(&qkv, tokens, mask, base),
+            2.0 * T::EPS,
+        );
 
         a.backward(
             &mut nn,
@@ -151,7 +186,7 @@ fn forward_and_backward<T: Num>() {
         let slope = |i: usize| {
             let mut loss = |h: f64| {
                 moved[i] = qkv[i] + h;
-                let y = attention(&moved, tokens, mask);
+                let y = attention(&moved, tokens, mask, base);
                 moved[i] = qkv[i];
                 y.iter().zip(&dy).map(|(y, d)| y * d).sum::<f64>()
             };
@@ -172,15 +207,20 @@ fn forward_and_backward<T: Num>() {
 /// Texts grow by different numbers of tokens, end, and make room for others. Each
 /// has to give the same as when computed alone and at once.
 fn extending<T: Num>() {
+    extending_with::<T>(None);
+    extending_with::<T>(Some(20.0));
+}
+
+fn extending_with<T: Num>(base: Option<f64>) {
     let s = stream();
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
-    let mut a = Attention::<T>::new(&s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
+    let mut a = new_attention::<T>(&s, base);
     // Layers get different input, so that mixing them up shows.
     let mut cache = KvCache::new(&s, &a, 2).unwrap();
     assert_eq!((cache.lens(), cache.capacity()), (&[0; BATCH][..], TOKENS));
     // For each layer, the input of each text so far.
     let mut inputs = [vec![Vec::<f64>::new(); BATCH], vec![Vec::new(); BATCH]];
-    let steps: [(&[usize], &[usize]); 11] = [
+    let mut steps: Vec<(&[usize], &[usize])> = vec![
         // Texts to clear, and the new tokens of each.
         (&[], &[1, 1, 1, 1]),
         (&[], &[1, 1, 1, 1]),
@@ -194,6 +234,15 @@ fn extending<T: Num>() {
         (&[], &[8, 6, 5, 9]),
         (&[0, 1, 2, 3], &[4, 4, 4]),
     ];
+    if base.is_some() {
+        // Texts of length 4, 4, 4 and 0 go on, until none of the tokens they had when
+        // they became full is left.
+        steps.push((&[], &[1, 1, 5, 1]));
+        steps.extend([(&[][..], &[1, 1, 1, 1][..]); 17]);
+        // One starts next to full ones, with several tokens.
+        steps.extend([(&[1][..], &[1, 6, 0, 1][..]), (&[], &[1, 3, 1, 1])]);
+        steps.extend([(&[][..], &[0, 1, 1][..]); 3]);
+    }
     for (i, (clear, new)) in steps.into_iter().enumerate() {
         for &text in clear {
             cache.clear(text);
@@ -213,7 +262,7 @@ fn extending<T: Num>() {
                 let len = text.len() / (3 * WIDTH);
                 assert_eq!(cache.lens()[t], len);
                 if n > 0 {
-                    let y = attention(text, len, Mask::Causal);
+                    let y = attention(text, len, Mask::Causal, base);
                     expected[t * most * WIDTH..][..n * WIDTH]
                         .copy_from_slice(&y[(len - n) * WIDTH..]);
                 }
@@ -231,7 +280,7 @@ fn extending<T: Num>() {
             .unwrap();
             verify(
                 &s,
-                &format!("step {i}, layer {layer}"),
+                &format!("step {i}, layer {layer}, {base:?}"),
                 &y,
                 &expected,
                 2.0 * T::EPS,
@@ -242,9 +291,9 @@ fn extending<T: Num>() {
 
 /// One text full of NaN must not spoil its neighbors or the next in its place.
 fn broken_texts<T: Num>() {
-    let s = stream();
+    let (s, base) = (stream(), None);
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
-    let mut a = Attention::<T>::new(&s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
+    let mut a = new_attention::<T>(&s, base);
     let mut cache = KvCache::new(&s, &a, 1).unwrap();
     let (features, n) = (3 * WIDTH, 2 * WIDTH);
     let mut run = |cache: &mut KvCache<T>, x: &[f64], new: &[usize]| {
@@ -271,7 +320,7 @@ fn broken_texts<T: Num>() {
     let mut x = long.clone();
     x.extend(vec![f64::NAN; 8 * features]);
     let y = run(&mut cache, &x, &[8, 8]);
-    let expected = attention(&long, 8, Mask::Causal);
+    let expected = attention(&long, 8, Mask::Causal, base);
     assert!(near(&y[..8 * WIDTH], &expected));
     assert!(y[8 * WIDTH..].iter().all(|y| y.get().is_nan()));
 
@@ -282,9 +331,9 @@ fn broken_texts<T: Num>() {
     x.extend(vec![0.0; features]);
     x.extend(&short);
     let y = run(&mut cache, &x, &[1, 2]);
-    let whole = attention(&[long, one].concat(), 9, Mask::Causal);
+    let whole = attention(&[long, one].concat(), 9, Mask::Causal, base);
     assert!(near(&y[..WIDTH], &whole[8 * WIDTH..]));
-    assert!(near(&y[n..], &attention(&short, 2, Mask::Causal)));
+    assert!(near(&y[n..], &attention(&short, 2, Mask::Causal, base)));
 }
 
 macro_rules! each_type {
@@ -390,6 +439,24 @@ fn misuse_is_an_error() {
     cache.advance(nn, &[1, 3]).unwrap();
     cache.clear_all(); // also gives up the step
     cache.advance(nn, &[4, 4]).unwrap();
+
+    let new = |heads, base| {
+        let a = Attention::<f32>::new(&s, heads, [2, 4, 12]).unwrap();
+        a.with_rotary(base)
+    };
+    invalid(new(4, 1e4).map(drop), "not 3 and");
+    invalid(new(3, 0.0).map(drop), "and 0");
+    invalid(new(3, f32::NAN).map(drop), "NaN");
+    let rotary = new(3, 1e4).unwrap();
+    let mut wrong = AttentionState::new(&s, &rotary).unwrap();
+    let r = a.forward(nn, blas, causal, x(&[2, 4, 36]), y!(2, 4, 12), &mut wrong);
+    invalid(r, "other sizes");
+    let mut sliding = KvCache::new(&s, &rotary, 0).unwrap();
+    sliding.advance(nn, &[3, 4]).unwrap();
+    invalid(sliding.advance(nn, &[2, 1]), "one at a time");
+    sliding.advance(nn, &[1, 1]).unwrap();
+    assert_eq!(sliding.lens(), [4, 5]);
+    invalid(sliding.advance(nn, &[1, 2]), "in text 1");
 
     let elsewhere = stream();
     let mut blas = Blas::new(&elsewhere).unwrap();

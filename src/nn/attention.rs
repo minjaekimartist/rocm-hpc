@@ -14,6 +14,10 @@ use crate::blas::{BatchMut, BatchRef, Blas, Scalar};
 /// layer has to remember is in an [`AttentionState`] when training. For writing
 /// text, a [`KvCache`] holds it for all layers.
 ///
+/// By itself, attention ignores the order of tokens. Either add something that
+/// depends on the position to the input of the model, or use
+/// [`with_rotary`](Self::with_rotary).
+///
 /// Needs the `rocblas` feature as well.
 ///
 /// ```no_run
@@ -108,7 +112,7 @@ pub struct KvCache<T> {
     /// For each text, its length before the current step and the number of new
     /// tokens.
     steps: Buffer<u32>,
-    /// `[texts, new tokens, all tokens]` of the current step, each the most of any
+    /// `[texts, new tokens, kept tokens]` of the current step, each the most of any
     /// text.
     step: [usize; 3],
 }
@@ -122,13 +126,15 @@ struct CacheLayer<T> {
     waiting: bool,
 }
 
-/// The largest sizes that fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The largest sizes that fit, and how to use them.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Sizes {
     heads: usize,
     batch: usize,
     tokens: usize,
     width: usize,
+    /// The base of rotary positions.
+    rotary: Option<f32>,
 }
 
 impl Sizes {
@@ -212,6 +218,9 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
     /// Every layer has to finish the step with [`Attention::extend`] before the next
     /// one. If something fails in between, use [`clear_all`](Self::clear_all).
     ///
+    /// A full text cannot grow, unless the attention uses
+    /// [rotary positions](Attention::with_rotary). Then it can by one token per step.
+    ///
     /// This copies the numbers to the GPU, and so waits for earlier work.
     pub fn advance(&mut self, nn: &mut Nn<'_>, new: &[usize]) -> Result<()> {
         let what = "KvCache::advance";
@@ -231,9 +240,17 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
         }
         let room = self.sizes.tokens;
         for (i, (&len, &new)) in self.lens.iter().zip(new).enumerate() {
-            if new > room - len {
+            let fits = new <= room.saturating_sub(len);
+            // Several at once would replace tokens that the first of them should see.
+            let slides = self.sizes.rotary.is_some() && new <= 1 && len < u32::MAX as usize;
+            if !fits && !slides {
+                let hint = match self.sizes.rotary {
+                    Some(_) => ". A full text can grow by one at a time",
+                    None => "",
+                };
                 return invalid(format!(
-                    "{what}: no room for {new} more tokens after {len} of {room} in text {i}"
+                    "{what}: no room for {new} more tokens after {len} of {room} in text \
+                     {i}{hint}"
                 ));
             }
         }
@@ -257,7 +274,7 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
             self.lens[i] += new;
             all = all.max(self.lens[i]);
         }
-        self.step = [new.len(), most, all];
+        self.step = [new.len(), most, all.min(room)];
         for layer in &mut self.layers {
             layer.waiting = true;
         }
@@ -266,12 +283,13 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
 }
 
 impl<T> KvCache<T> {
-    /// The number of tokens in each text, including those of the current step.
+    /// The number of tokens in each text, including those of the current step. With
+    /// rotary positions, that can be more than the capacity.
     pub fn lens(&self) -> &[usize] {
         &self.lens
     }
 
-    /// The most tokens that fit in a text.
+    /// The most tokens to keep of a text.
     pub fn capacity(&self) -> usize {
         self.sizes.tokens
     }
@@ -316,6 +334,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
             batch,
             tokens,
             width,
+            rotary: None,
         };
         Ok(Attention {
             sizes,
@@ -325,6 +344,30 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
             k: Buffer::zeroed(stream, sizes.features())?,
             v: Buffer::zeroed(stream, sizes.features())?,
         })
+    }
+
+    /// Uses rotary positions (RoPE): how well a query fits a key also depends on how
+    /// far apart the two tokens are. A usual `base` is 10000.
+    ///
+    /// Each head's features are turned in pairs of neighbors, 0 with 1, 2 with 3 and
+    /// so on, as in the original paper. Some models pair the first half with the
+    /// second instead, and their weights need reordering.
+    ///
+    /// As only distances matter, a full text in a [`KvCache`] can go on: each new
+    /// token replaces the oldest.
+    ///
+    /// Call this before making an [`AttentionState`] or [`KvCache`]. The number of
+    /// features per head must be even.
+    pub fn with_rotary(mut self, base: f32) -> Result<Self> {
+        let size = self.sizes.size();
+        if !size.is_multiple_of(2) || !base.is_finite() || base < 1.0 {
+            return invalid(format!(
+                "attention: rotary positions need an even number of features per head and a \
+                 base of at least 1, not {size} and {base}"
+            ));
+        }
+        self.sizes.rotary = Some(base);
+        Ok(self)
     }
 
     /// Computes `y`, `[texts, tokens, width]`, from `qkv`, `[texts, tokens, 3 * width]`,
@@ -420,7 +463,8 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
     /// for the rest.
     ///
     /// Gives the same as [`forward`](Self::forward) with [`Mask::Causal`] on each
-    /// whole text.
+    /// whole text. In a text that goes on after it is full, tokens see only the last
+    /// [`capacity`](KvCache::capacity) tokens, including themselves.
     pub fn extend(
         &mut self,
         nn: &mut Nn<'_>,
@@ -460,6 +504,16 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         nn.join_heads(&sizes, [&self.mixed], y)?;
         *waiting = false;
         Ok(())
+    }
+}
+
+/// For the kernels, where 0 stands for none. Only queries and keys have positions,
+/// not a single part, which is the output.
+fn rotary_base<const PARTS: usize>(sizes: &Sizes) -> f32 {
+    if PARTS == 3 {
+        sizes.rotary.unwrap_or(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -554,6 +608,7 @@ impl Nn<'_> {
             self.uses(&[to.memory()])?;
         }
         let kernel = self.kernels::<T>()?.split_heads;
+        let base = rotary_base::<PARTS>(sizes);
         let part = |i: usize| to.get(i).map_or(0, |b| b.raw() as u64);
         let count = x.shape.count() as u32;
         // SAFETY: the arguments match the kernel in `nn.hip`. It reads `count`
@@ -574,6 +629,7 @@ impl Nn<'_> {
                     sizes.size() as u32,
                     room as u32,
                     steps.map_or(0, |s| s.raw() as u64),
+                    base,
                 ),
             )
         }
@@ -654,6 +710,7 @@ impl Nn<'_> {
         self.uses(&[y.memory])?;
         self.uses(&from.map(|b| b.memory()))?;
         let kernel = self.kernels::<T>()?.join_heads;
+        let base = rotary_base::<PARTS>(sizes);
         let part = |i: usize| from.get(i).map_or(0, |b| b.raw() as u64);
         // SAFETY: the arguments match the kernel in `nn.hip`. It writes `count`
         // elements, and reads as many in total from the parts.
@@ -671,6 +728,7 @@ impl Nn<'_> {
                     tokens as u32,
                     sizes.heads as u32,
                     sizes.size() as u32,
+                    base,
                 ),
             )
         }
