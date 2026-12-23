@@ -45,6 +45,9 @@ pub enum Error {
     /// The settings or shapes given to a neural network layer do not work
     /// together. Says why.
     InvalidLayer(String),
+    /// A checkpoint could not be read or written, or does not contain what was
+    /// asked for. Says why.
+    Checkpoint(String),
     /// A matrix does not fit in its buffer, or `ld` is less than `rows`.
     InvalidMatrix {
         rows: usize,
@@ -117,7 +120,7 @@ impl fmt::Display for Error {
                 "tensor of shape {shape:?} at offset {offset} is not valid for a buffer of {len} \
                  elements"
             ),
-            Error::InvalidLayer(reason) => f.write_str(reason),
+            Error::InvalidLayer(reason) | Error::Checkpoint(reason) => f.write_str(reason),
             #[cfg(feature = "rocblas")]
             Error::Rocblas { call, code } => {
                 use crate::sys::rocblas::rocblas_status as S;

@@ -7,11 +7,12 @@ edition = "2024"
 # The `blas` module. Links librocblas.
 rocblas = ["rocm-sys/rocblas", "dep:half"]
 # The `nn` module. Links libMIOpen.
-miopen = ["rocm-sys/miopen", "dep:half"]
+miopen = ["rocm-sys/miopen", "dep:half", "dep:safetensors"]
 
 [dependencies]
-bytemuck = "1"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 half = { version = "2", features = ["bytemuck"], optional = true }
+safetensors = { version = "0.8", optional = true }
 rocm-sys = { path = "crates/rocm-sys", features = ["hiprtc"] }
 
 [package.metadata.docs.rs]
@@ -19,3 +20,9 @@ all-features = true
 
 [workspace]
 members = ["crates/rocm-sys", "crates/rocm-bindgen"]
+
+[[example]]
+name = "transformer"
+required-features = ["rocblas", "miopen"]
+# It has tests of its own, for the gradients of the whole model.
+test = true

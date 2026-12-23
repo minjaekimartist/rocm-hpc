@@ -1,19 +1,28 @@
 //! Neural network layers through MIOpen.
 //!
-//! These are the forward passes, for inference. Tensors are packed and in
+//! Each layer has a forward pass and, for training, a backward pass that computes
+//! gradients. There are also a loss and optimizers. Tensors are packed and in
 //! row-major order, so images are `[batch, channels, height, width]`. They hold
 //! `f32` or the half-precision types [`f16`](struct@f16) and [`bf16`].
 
 use crate::{
-    Buffer, Stream,
+    Buffer, Grid, Kernel, Module, Stream,
     buffer::Memory,
     error::{Error, Result, check_miopen as check},
     sys::miopen as mi,
 };
 use bytemuck::Pod;
 pub use half::{bf16, f16};
-use sealed::Sealed;
 use std::{collections::HashMap, ffi::c_void, marker::PhantomData, ptr::null_mut};
+
+mod backward;
+mod checkpoint;
+mod sequence;
+mod train;
+pub use backward::{BatchNormTrain, ConvGrads, NormGrads};
+pub use checkpoint::Checkpoint;
+pub use sequence::Mask;
+pub use train::{Adam, GradMut, IGNORE, Param, Sgd};
 
 /// Tensor element types: `f32`, [`f16`](struct@f16) and [`bf16`].
 pub trait Element: Pod + sealed::Sealed {}
@@ -30,17 +39,38 @@ impl FullElement for f16 {}
 
 mod sealed {
     use super::{bf16, f16, mi::miopenDataType_t};
-    pub trait Sealed {
+    pub trait Sealed: Sized {
         const TYPE: miopenDataType_t;
+        /// To the nearest value of this type.
+        fn round(v: f32) -> Self;
+        fn to_f32(self) -> f32;
     }
     impl Sealed for f32 {
         const TYPE: miopenDataType_t = miopenDataType_t::miopenFloat;
+        fn round(v: f32) -> Self {
+            v
+        }
+        fn to_f32(self) -> f32 {
+            self
+        }
     }
     impl Sealed for f16 {
         const TYPE: miopenDataType_t = miopenDataType_t::miopenHalf;
+        fn round(v: f32) -> Self {
+            f16::from_f32(v)
+        }
+        fn to_f32(self) -> f32 {
+            f16::to_f32(self)
+        }
     }
     impl Sealed for bf16 {
         const TYPE: miopenDataType_t = miopenDataType_t::miopenBFloat16;
+        fn round(v: f32) -> Self {
+            bf16::from_f32(v)
+        }
+        fn to_f32(self) -> f32 {
+            bf16::to_f32(self)
+        }
     }
 }
 
@@ -140,6 +170,11 @@ impl Shape {
         &self.dims[..self.rank]
     }
 
+    /// Number of elements.
+    fn count(&self) -> usize {
+        self.dims.iter().product()
+    }
+
     /// The same elements in four dimensions, keeping the first two.
     fn flat4(&self) -> [usize; 4] {
         let [a, b, c, d, e] = self.dims;
@@ -190,6 +225,22 @@ pub struct Pool2d {
     pub padding: [usize; 2],
 }
 
+impl Pool2d {
+    /// The output shape, if the settings are valid.
+    fn output(&self, x: &[usize]) -> Result<[usize; 4]> {
+        let [n, c, h, w] = rank4("pool2d x", x)?;
+        let size = |i: usize, size| {
+            // Otherwise a window could lie entirely in the padding.
+            (self.padding[i] < self.window[i])
+                .then(|| window(size, self.window[i], self.stride[i], self.padding[i], 1))?
+        };
+        match (size(0, h), size(1, w)) {
+            (Some(oh), Some(ow)) => Ok([n, c, oh, ow]),
+            _ => invalid(format!("pool2d: {self:?} does not work for {x:?}")),
+        }
+    }
+}
+
 /// Functions for [`Nn::activation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Activation {
@@ -209,10 +260,47 @@ pub enum Activation {
     /// `ln(1 + exp(x))`
     Softplus,
     Abs,
-    /// `min(max(0, x), max)`. With a `max` of 6 this is ReLU6.
-    ClippedRelu {
-        max: f32,
+    /// `min(max(low, x), high)`. From 0 to 6 this is ReLU6.
+    Clamp {
+        low: f32,
+        high: f32,
     },
+    /// `x * P(x)`, with `P` the cumulative normal distribution. PyTorch's
+    /// default GELU.
+    Gelu,
+    /// The approximation of [`Gelu`](Self::Gelu) with `tanh` that GPT-2 and some
+    /// other models were trained with.
+    GeluTanh,
+    /// `x * sigmoid(x)`, also called Swish.
+    Silu,
+}
+
+impl Activation {
+    fn check(self) -> Result<()> {
+        match self {
+            Activation::Clamp { low, high } if low > high || low.is_nan() || high.is_nan() => {
+                invalid(format!("activation: cannot clamp from {low} to {high}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The function's number in `nn.hip`, and its parameters.
+    fn code(self) -> (i32, f32, f32) {
+        match self {
+            Activation::Relu => (0, 0.0, 0.0),
+            Activation::LeakyRelu { slope } => (1, slope, 0.0),
+            Activation::Elu { alpha } => (2, alpha, 0.0),
+            Activation::Sigmoid => (3, 0.0, 0.0),
+            Activation::Tanh => (4, 0.0, 0.0),
+            Activation::Softplus => (5, 0.0, 0.0),
+            Activation::Abs => (6, 0.0, 0.0),
+            Activation::Clamp { low, high } => (7, low, high),
+            Activation::Gelu => (8, 0.0, 0.0),
+            Activation::GeluTanh => (9, 0.0, 0.0),
+            Activation::Silu => (10, 0.0, 0.0),
+        }
+    }
 }
 
 /// Learned values for [`Nn::batch_norm`], one per channel.
@@ -230,7 +318,7 @@ pub struct BatchNorm<'a> {
 ///
 /// Every layer is queued and returns without waiting for the GPU. But the first
 /// call with a new combination of settings, shapes and types compiles its kernel,
-/// which can take seconds. MIOpen keeps compiled kernels on disk for the next
+/// which can take seconds. Activations compile only once per type. MIOpen keeps compiled kernels on disk for the next
 /// run.
 ///
 /// Create one per stream and keep it: it remembers the kernels, and the memory
@@ -264,22 +352,142 @@ pub struct Nn<'s> {
     stream: &'s Stream,
     /// The best algorithm for each convolution seen so far.
     convs: HashMap<ConvKey, Found>,
+    /// See `exact_weights_solution`: ID and workspace size.
+    exact: HashMap<ConvKey, Option<(u64, usize)>>,
     /// Shared by all convolutions, as the stream runs them one by one.
     workspace: Option<Buffer<u8>>,
+    /// Our own kernels, for each element type used so far.
+    kernels: HashMap<u32, Kernels>,
+}
+
+/// From `nn.hip`: what MIOpen lacks, or does not support for every type.
+#[derive(Debug, Clone)]
+struct Kernels {
+    activation: Kernel,
+    activation_backward: Kernel,
+    add_bias: Kernel,
+    channel_grads: Kernel,
+    feature_grads: Kernel,
+    norm_backward: Kernel,
+    pool_backward: Kernel,
+    adam: Kernel,
+    count_targets: Kernel,
+    cross_entropy: Kernel,
+    mean_loss: Kernel,
+    clip_factor: Kernel,
+    scale_grad: Kernel,
+    square_sums: Kernel,
+    sgd: Kernel,
+    add: Kernel,
+    attention_softmax: Kernel,
+    attention_softmax_backward: Kernel,
+    clear_sums: Kernel,
+    embedding: Kernel,
+    embedding_sums: Kernel,
+    store_sums: Kernel,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ConvKey {
+    pass: Pass,
     ty: u32,
     conv: Conv2d,
     x: Shape,
     w: Shape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Pass {
+    Forward,
+    Data,
+    Weights,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Found {
-    algorithm: mi::miopenConvFwdAlgorithm_t,
+    /// A value of MIOpen's enum for the pass.
+    algorithm: u32,
     workspace: usize,
+}
+
+/// A checked convolution, described for MIOpen.
+struct ConvSetup {
+    ty: u32,
+    conv: Conv2d,
+    shapes: [Shape; 2],
+    desc: Conv,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    /// The shape of `y`.
+    out: [usize; 4],
+}
+
+impl ConvSetup {
+    fn new<T: Element>(conv: &Conv2d, x: Shape, w: Shape) -> Result<Self> {
+        let [n, inputs, height, width] = rank4("conv2d x", x.dims())?;
+        let [outputs, per_group, fh, fw] = rank4("conv2d w", w.dims())?;
+        let g = conv.groups;
+        if g == 0 || inputs % g != 0 || outputs % g != 0 || inputs / g != per_group {
+            return invalid(format!(
+                "conv2d: {inputs} inputs and {outputs} outputs in {g} groups do not match \
+                 filters of shape {:?}",
+                w.dims()
+            ));
+        }
+        let Conv2d {
+            stride,
+            padding,
+            dilation,
+            ..
+        } = *conv;
+        let size =
+            |i: usize, size, filter| window(size, filter, stride[i], padding[i], dilation[i]);
+        let (Some(oh), Some(ow)) = (size(0, height, fh), size(1, width, fw)) else {
+            return invalid(format!(
+                "conv2d: {conv:?} does not work for input {:?} and filters {:?}",
+                x.dims(),
+                w.dims()
+            ));
+        };
+        let out = [n, outputs, oh, ow];
+        let desc = Conv::new()?;
+        let [s, p, d] = [stride, padding, dilation].map(|p| p.map(|v| v as i32));
+        let mode = mi::miopenConvolutionMode_t::miopenConvolution;
+        // SAFETY: the descriptor is alive. `window` made sure the casts fit.
+        unsafe {
+            check(
+                "miopenInitConvolutionDescriptor",
+                mi::miopenInitConvolutionDescriptor(
+                    desc.0, mode, p[0], p[1], s[0], s[1], d[0], d[1],
+                ),
+            )?;
+            check(
+                "miopenSetConvolutionGroupCount",
+                mi::miopenSetConvolutionGroupCount(desc.0, g as i32),
+            )?;
+        }
+        Ok(ConvSetup {
+            ty: T::TYPE.0,
+            conv: *conv,
+            shapes: [x, w],
+            desc,
+            x: Tensor::new::<T>(x.dims())?,
+            w: Tensor::new::<T>(w.dims())?,
+            y: Tensor::new::<T>(&out)?,
+            out,
+        })
+    }
+
+    fn key(&self, pass: Pass) -> ConvKey {
+        ConvKey {
+            pass,
+            ty: self.ty,
+            conv: self.conv,
+            x: self.shapes[0],
+            w: self.shapes[1],
+        }
+    }
 }
 
 // SAFETY: a handle may move between threads, but not be used by two at once,
@@ -309,7 +517,9 @@ impl<'s> Nn<'s> {
             raw,
             stream,
             convs: HashMap::new(),
+            exact: HashMap::new(),
             workspace: None,
+            kernels: HashMap::new(),
         })
     }
 
@@ -339,8 +549,6 @@ impl<'s> Nn<'s> {
     ///
     /// The first call for each combination of settings and shapes also searches
     /// for the fastest algorithm.
-    ///
-    /// MIOpen cannot add a bias to [`bf16`] tensors, so that is an error.
     pub fn conv2d<T: Element>(
         &mut self,
         conv: &Conv2d,
@@ -349,180 +557,115 @@ impl<'s> Nn<'s> {
         bias: Option<TensorRef<'_, T>>,
         y: TensorMut<'_, T>,
     ) -> Result<()> {
-        let [n, inputs, h, wd] = rank4("conv2d x", x.shape())?;
-        let [outputs, per_group, fh, fw] = rank4("conv2d w", w.shape())?;
-        let g = conv.groups;
-        if g == 0 || inputs % g != 0 || outputs % g != 0 || inputs / g != per_group {
-            return invalid(format!(
-                "conv2d: {inputs} inputs and {outputs} outputs in {g} groups do not match \
-                 filters of shape {:?}",
-                w.shape()
-            ));
-        }
-        let size = |i: usize, size, filter| {
-            window(
-                size,
-                filter,
-                conv.stride[i],
-                conv.padding[i],
-                conv.dilation[i],
-            )
-        };
-        let (Some(oh), Some(ow)) = (size(0, h, fh), size(1, wd, fw)) else {
-            return invalid(format!(
-                "conv2d: {conv:?} does not work for input {:?} and filters {:?}",
-                x.shape(),
-                w.shape()
-            ));
-        };
-        same("conv2d y", y.shape(), &[n, outputs, oh, ow])?;
+        let c = ConvSetup::new::<T>(conv, x.shape, w.shape)?;
+        let [n, outputs, oh, ow] = c.out;
+        same("conv2d y", y.shape(), &c.out)?;
         if let Some(b) = &bias {
             same("conv2d bias", b.shape(), &[outputs])?;
-            if T::TYPE == bf16::TYPE {
-                return invalid("conv2d: MIOpen does not support a bias for bf16".into());
-            }
-            b.memory.use_on(self.stream)?;
+            self.uses(&[b.memory])?;
         }
         self.uses(&[x.memory, w.memory, y.memory])?;
 
-        let (dx, dw, dy) = (
-            Tensor::new::<T>(x.shape())?,
-            Tensor::new::<T>(w.shape())?,
-            Tensor::new::<T>(y.shape())?,
-        );
-        let desc = Conv::new()?;
-        let [[sh, sw], [ph, pw], [dh, dw_]] =
-            [conv.stride, conv.padding, conv.dilation].map(|p| p.map(|v| v as i32));
-        // SAFETY: the descriptor is alive. `window` made sure the casts fit.
+        let (tx, tw, ty, desc) = (c.x.0, c.w.0, c.y.0, c.desc.0);
+        let (px, pw, py) = (x.ptr.cast(), w.ptr.cast(), y.ptr.cast());
+        // SAFETY, for all MIOpen calls below: the tensors match their descriptors
+        // and each other, are on this device, and `y` is borrowed mutably so it
+        // overlaps no input. Dropping any buffer early is fine.
+        let (algorithm, work, bytes) = self.algorithm(
+            c.key(Pass::Forward),
+            |h, bytes| unsafe {
+                mi::miopenConvolutionForwardGetWorkSpaceSize(h, tw, tx, desc, ty, bytes)
+            },
+            |h, count, best, work, bytes| unsafe {
+                mi::miopenFindConvolutionForwardAlgorithm(
+                    h, tx, px, tw, pw, desc, ty, py, 1, count, best, work, bytes, false,
+                )
+            },
+            |best| unsafe { best.fwd_algo.0 },
+        )?;
+        self.call("miopenConvolutionForward", |h| unsafe {
+            mi::miopenConvolutionForward(
+                h,
+                scalar(&ONE),
+                tx,
+                px,
+                tw,
+                pw,
+                desc,
+                mi::miopenConvFwdAlgorithm_t(algorithm),
+                scalar(&ZERO),
+                ty,
+                py,
+                work,
+                bytes,
+            )
+        })?;
+        let Some(b) = bias else { return Ok(()) };
+        let kernel = self.kernels::<T>()?.add_bias;
+        let size = oh * ow;
+        let count = n * outputs * size;
+        // SAFETY: the arguments match the kernel in `nn.hip`, which stays within
+        // `count` elements of `y` and `outputs` of `b`. Both were checked above.
         unsafe {
-            check(
-                "miopenInitConvolutionDescriptor",
-                mi::miopenInitConvolutionDescriptor(
-                    desc.0,
-                    mi::miopenConvolutionMode_t::miopenConvolution,
-                    ph,
-                    pw,
-                    sh,
-                    sw,
-                    dh,
-                    dw_,
+            self.stream.launch(
+                &kernel,
+                elementwise::<T>(count),
+                (
+                    y.ptr as u64,
+                    b.ptr as u64,
+                    count as u32,
+                    outputs as u32,
+                    size as u32,
                 ),
-            )?;
-            check(
-                "miopenSetConvolutionGroupCount",
-                mi::miopenSetConvolutionGroupCount(desc.0, g as i32),
-            )?;
+            )
         }
+    }
 
-        let key = ConvKey {
-            ty: T::TYPE.0,
-            conv: *conv,
-            x: x.shape,
-            w: w.shape,
-        };
+    /// The fastest algorithm for a convolution, with the workspace it needs.
+    ///
+    /// The first time this calls `size` for the workspace that `search` needs.
+    /// The search may run some algorithms, and so write to the output.
+    fn algorithm(
+        &mut self,
+        key: ConvKey,
+        size: impl FnOnce(mi::miopenHandle_t, *mut usize) -> mi::miopenStatus_t,
+        search: impl FnOnce(
+            mi::miopenHandle_t,
+            *mut i32,
+            *mut mi::miopenConvAlgoPerf_t,
+            *mut c_void,
+            usize,
+        ) -> mi::miopenStatus_t,
+        pick: impl FnOnce(mi::miopenConvAlgoPerf_t__bindgen_ty_1) -> u32,
+    ) -> Result<(u32, *mut c_void, usize)> {
         let found = match self.convs.get(&key) {
             Some(&found) => found,
             None => {
-                let found = self.find(&desc, (&dx, x.ptr), (&dw, w.ptr), (&dy, y.ptr))?;
+                let (mut bytes, mut count) = (0, 0);
+                self.call("miopenConvolution*GetWorkSpaceSize", |h| {
+                    size(h, &mut bytes)
+                })?;
+                let work = self.workspace(bytes)?;
+                // SAFETY: plain data for which zeros are valid.
+                let mut best: mi::miopenConvAlgoPerf_t = unsafe { std::mem::zeroed() };
+                let name = "miopenFindConvolution*Algorithm";
+                self.call(name, |h| search(h, &mut count, &mut best, work, bytes))?;
+                if count < 1 {
+                    return Err(Error::Miopen {
+                        call: name,
+                        code: mi::miopenStatus_t::miopenStatusNotImplemented,
+                    });
+                }
+                let found = Found {
+                    algorithm: pick(best.__bindgen_anon_1),
+                    workspace: best.memory,
+                };
                 self.convs.insert(key, found);
                 found
             }
         };
-        let workspace = self.workspace(found.workspace)?;
-        self.call("miopenConvolutionForward", |h| {
-            // SAFETY: the tensors match their descriptors and each other, are on
-            // this device, and `y` is borrowed mutably so it overlaps no input.
-            // Dropping any buffer early is fine.
-            unsafe {
-                mi::miopenConvolutionForward(
-                    h,
-                    scalar(&ONE),
-                    dx.0,
-                    x.ptr.cast(),
-                    dw.0,
-                    w.ptr.cast(),
-                    desc.0,
-                    found.algorithm,
-                    scalar(&ZERO),
-                    dy.0,
-                    y.ptr.cast(),
-                    workspace,
-                    found.workspace,
-                )
-            }
-        })?;
-        let Some(b) = bias else { return Ok(()) };
-        let db = Tensor::new::<T>(&[1, outputs, 1, 1])?;
-        self.call("miopenConvolutionForwardBias", |h| {
-            // SAFETY: as above, with one bias per output channel.
-            unsafe {
-                mi::miopenConvolutionForwardBias(
-                    h,
-                    scalar(&ONE),
-                    db.0,
-                    b.ptr.cast(),
-                    scalar(&ZERO),
-                    dy.0,
-                    y.ptr.cast(),
-                )
-            }
-        })
-    }
-
-    /// Finds the fastest algorithm, which may run some of them and write to `y`.
-    fn find<T>(
-        &mut self,
-        desc: &Conv,
-        (dx, x): (&Tensor, *const T),
-        (dw, w): (&Tensor, *const T),
-        (dy, y): (&Tensor, *mut T),
-    ) -> Result<Found> {
-        let mut bytes = 0;
-        self.call("miopenConvolutionForwardGetWorkSpaceSize", |h| {
-            // SAFETY: the descriptors are complete and `bytes` is valid.
-            unsafe {
-                mi::miopenConvolutionForwardGetWorkSpaceSize(
-                    h, dw.0, dx.0, desc.0, dy.0, &mut bytes,
-                )
-            }
-        })?;
-        let workspace = self.workspace(bytes)?;
-        let mut count = 0;
-        // SAFETY: plain data for which zeros are valid.
-        let mut best: mi::miopenConvAlgoPerf_t = unsafe { std::mem::zeroed() };
-        self.call("miopenFindConvolutionForwardAlgorithm", |h| {
-            // SAFETY: as for the convolution itself, and there is room for the
-            // one result we ask for.
-            unsafe {
-                mi::miopenFindConvolutionForwardAlgorithm(
-                    h,
-                    dx.0,
-                    x.cast(),
-                    dw.0,
-                    w.cast(),
-                    desc.0,
-                    dy.0,
-                    y.cast(),
-                    1,
-                    &mut count,
-                    &mut best,
-                    workspace,
-                    bytes,
-                    false,
-                )
-            }
-        })?;
-        if count < 1 {
-            return Err(Error::Miopen {
-                call: "miopenFindConvolutionForwardAlgorithm",
-                code: mi::miopenStatus_t::miopenStatusNotImplemented,
-            });
-        }
-        Ok(Found {
-            // SAFETY: the field that a forward search fills in.
-            algorithm: unsafe { best.__bindgen_anon_1.fwd_algo },
-            workspace: best.memory,
-        })
+        let work = self.workspace(found.workspace)?;
+        Ok((found.algorithm, work, found.workspace))
     }
 
     /// At least `bytes` of scratch memory, null for none.
@@ -553,19 +696,7 @@ impl<'s> Nn<'s> {
         x: TensorRef<'_, T>,
         y: TensorMut<'_, T>,
     ) -> Result<()> {
-        let [n, c, h, w] = rank4("pool2d x", x.shape())?;
-        let size = |i: usize, size| {
-            // Otherwise a window could lie entirely in the padding.
-            (pool.padding[i] < pool.window[i])
-                .then(|| window(size, pool.window[i], pool.stride[i], pool.padding[i], 1))?
-        };
-        let (Some(oh), Some(ow)) = (size(0, h), size(1, w)) else {
-            return invalid(format!(
-                "pool2d: {pool:?} does not work for {:?}",
-                x.shape()
-            ));
-        };
-        same("pool2d y", y.shape(), &[n, c, oh, ow])?;
+        same("pool2d y", y.shape(), &pool.output(x.shape())?)?;
         self.uses(&[x.memory, y.memory])?;
         let mode = match pool.kind {
             Pooling::Max => mi::miopenPoolingMode_t::miopenPoolingMax,
@@ -601,46 +732,70 @@ impl<'s> Nn<'s> {
     }
 
     /// Applies a function to every element. `x` and `y` have the same shape.
-    pub fn activation<T: FullElement>(
+    pub fn activation<T: Element>(
         &mut self,
         function: Activation,
         x: TensorRef<'_, T>,
         y: TensorMut<'_, T>,
     ) -> Result<()> {
-        use mi::miopenActivationMode_t as M;
         same("activation y", y.shape(), x.shape())?;
+        function.check()?;
         self.uses(&[x.memory, y.memory])?;
-        let (mode, a, b) = match function {
-            Activation::Relu => (M::miopenActivationRELU, 0.0, 0.0),
-            Activation::LeakyRelu { slope } => (M::miopenActivationLEAKYRELU, slope, 0.0),
-            Activation::Elu { alpha } => (M::miopenActivationELU, alpha, 0.0),
-            Activation::Sigmoid => (M::miopenActivationLOGISTIC, 0.0, 0.0),
-            Activation::Tanh => (M::miopenActivationTANH, 1.0, 1.0),
-            Activation::Softplus => (M::miopenActivationSOFTRELU, 0.0, 0.0),
-            Activation::Abs => (M::miopenActivationABS, 0.0, 0.0),
-            Activation::ClippedRelu { max } => (M::miopenActivationCLIPPEDRELU, max, 0.0),
+        let kernel = self.kernels::<T>()?.activation;
+        let count = x.shape.count();
+        let (code, a, b) = function.code();
+        // SAFETY: the arguments match the kernel in `nn.hip`, which stays within
+        // `count` elements of both tensors.
+        unsafe {
+            self.stream.launch(
+                &kernel,
+                elementwise::<T>(count),
+                (y.ptr as u64, x.ptr as u64, count as u32, code, a, b),
+            )
+        }
+    }
+
+    /// Compiles our kernels on first use.
+    fn kernels<T: Element>(&mut self) -> Result<Kernels> {
+        if let Some(kernels) = self.kernels.get(&T::TYPE.0) {
+            return Ok(kernels.clone());
+        }
+        let ty = match T::TYPE {
+            mi::miopenDataType_t::miopenFloat => "-DTYPE=0",
+            mi::miopenDataType_t::miopenHalf => "-DTYPE=1",
+            _ => "-DTYPE=2",
         };
-        let d = Tensor::new::<T>(&x.shape.flat4())?;
-        let desc = ActivDesc::new()?;
-        // SAFETY: the descriptor is alive.
-        check("miopenSetActivationDescriptor", unsafe {
-            mi::miopenSetActivationDescriptor(desc.0, mode, a.into(), b, 0.0)
-        })?;
-        self.call("miopenActivationForward", |h| {
-            // SAFETY: as in `conv2d`.
-            unsafe {
-                mi::miopenActivationForward(
-                    h,
-                    desc.0,
-                    scalar(&ONE),
-                    d.0,
-                    x.ptr.cast(),
-                    scalar(&ZERO),
-                    d.0,
-                    y.ptr.cast(),
-                )
-            }
-        })
+        let per = format!("-DPER={}", per_thread::<T>());
+        // Allows atomics that need memory which is not shared with the host or
+        // another GPU. The only ones are in our workspace.
+        let options = ["-O3", "-munsafe-fp-atomics", ty, &per];
+        let module = Module::compile(self.stream.device(), include_str!("nn.hip"), &options)?;
+        let kernels = Kernels {
+            activation: module.kernel("activation")?,
+            activation_backward: module.kernel("activation_backward")?,
+            add_bias: module.kernel("add_bias")?,
+            channel_grads: module.kernel("channel_grads")?,
+            feature_grads: module.kernel("feature_grads")?,
+            norm_backward: module.kernel("norm_backward")?,
+            pool_backward: module.kernel("pool_backward")?,
+            adam: module.kernel("adam")?,
+            count_targets: module.kernel("count_targets")?,
+            cross_entropy: module.kernel("cross_entropy")?,
+            mean_loss: module.kernel("mean_loss")?,
+            clip_factor: module.kernel("clip_factor")?,
+            scale_grad: module.kernel("scale_grad")?,
+            square_sums: module.kernel("square_sums")?,
+            sgd: module.kernel("sgd")?,
+            add: module.kernel("add")?,
+            attention_softmax: module.kernel("attention_softmax")?,
+            attention_softmax_backward: module.kernel("attention_softmax_backward")?,
+            clear_sums: module.kernel("clear_sums")?,
+            embedding: module.kernel("embedding")?,
+            embedding_sums: module.kernel("embedding_sums")?,
+            store_sums: module.kernel("store_sums")?,
+        };
+        self.kernels.insert(T::TYPE.0, kernels.clone());
+        Ok(kernels)
     }
 
     /// Turns scores into probabilities that add up to 1 over dimension 1, such
@@ -755,18 +910,12 @@ impl<'s> Nn<'s> {
         y: TensorMut<'_, T>,
     ) -> Result<()> {
         let (dims, inner) = (x.shape(), scale.shape());
-        if inner.len() >= dims.len() || !dims.ends_with(inner) {
-            return invalid(format!(
-                "layer_norm: scale {inner:?} does not match the last dimensions of x {dims:?}"
-            ));
-        }
+        let (rows, features) = layer_norm_sizes(inner, dims)?;
         same("layer_norm bias", bias.shape(), inner)?;
         same("layer_norm y", y.shape(), dims)?;
         positive("layer_norm", epsilon)?;
         self.uses(&[scale.memory, bias.memory, x.memory, y.memory])?;
         // Only the total sizes matter, and not every rank is supported.
-        let features: usize = inner.iter().product();
-        let rows = dims.iter().product::<usize>() / features;
         let d = Tensor::new::<T>(&[rows, 1, 1, features])?;
         let dp = Tensor::new::<T>(&[features])?;
         let ds = Tensor::new::<T>(&[rows, 1, 1, 1])?;
@@ -813,14 +962,7 @@ impl<'s> Nn<'s> {
         x: TensorRef<'_, T>,
         y: TensorMut<'_, T>,
     ) -> Result<()> {
-        let &[n, channels, _, ..] = x.shape() else {
-            return invalid("group_norm: x needs at least 3 dimensions".into());
-        };
-        if groups == 0 || channels % groups != 0 {
-            return invalid(format!(
-                "group_norm: {channels} channels in {groups} groups"
-            ));
-        }
+        let [n, channels, _] = group_norm_sizes(groups, x.shape())?;
         same("group_norm scale", scale.shape(), &[channels])?;
         same("group_norm bias", bias.shape(), &[channels])?;
         same("group_norm y", y.shape(), x.shape())?;
@@ -904,6 +1046,17 @@ fn window(
     Some(free as usize / stride + 1)
 }
 
+/// Elements per thread in `nn.hip`. Two 16-bit ones fit in a register, which is
+/// faster than one. More than fills a register is slower.
+const fn per_thread<T>() -> usize {
+    if size_of::<T>() == 2 { 2 } else { 1 }
+}
+
+/// A grid for `count` elements. `Shape` made sure that they fit.
+fn elementwise<T>(count: usize) -> Grid {
+    Grid::covering(count.div_ceil(per_thread::<T>()) as u32, 256)
+}
+
 fn invalid<R>(reason: String) -> Result<R> {
     Err(Error::InvalidLayer(reason))
 }
@@ -919,6 +1072,30 @@ fn same(what: &str, got: &[usize], expected: &[usize]) -> Result<()> {
         return Ok(());
     }
     invalid(format!("{what} has shape {got:?}, expected {expected:?}"))
+}
+
+/// The number of rows to normalize and their length.
+fn layer_norm_sizes(inner: &[usize], x: &[usize]) -> Result<(usize, usize)> {
+    if inner.len() >= x.len() || !x.ends_with(inner) {
+        return invalid(format!(
+            "layer_norm: scale {inner:?} does not match the last dimensions of x {x:?}"
+        ));
+    }
+    let features = inner.iter().product();
+    Ok((x.iter().product::<usize>() / features, features))
+}
+
+/// The batch size, channels and elements per channel.
+fn group_norm_sizes(groups: usize, x: &[usize]) -> Result<[usize; 3]> {
+    let &[n, channels, _, ..] = x else {
+        return invalid("group_norm: x needs at least 3 dimensions".into());
+    };
+    if groups == 0 || channels % groups != 0 {
+        return invalid(format!(
+            "group_norm: {channels} channels in {groups} groups"
+        ));
+    }
+    Ok([n, channels, x[2..].iter().product()])
 }
 
 fn positive(what: &str, epsilon: f32) -> Result<()> {
@@ -959,12 +1136,6 @@ descriptor!(
     miopenPoolingDescriptor_t,
     miopenCreatePoolingDescriptor,
     miopenDestroyPoolingDescriptor
-);
-descriptor!(
-    ActivDesc,
-    miopenActivationDescriptor_t,
-    miopenCreateActivationDescriptor,
-    miopenDestroyActivationDescriptor
 );
 descriptor!(
     TensorDesc,
