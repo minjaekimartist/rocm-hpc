@@ -64,7 +64,8 @@ pub enum Error {
     NoDevice,
     /// Source and destination of a copy have different lengths.
     LengthMismatch { src: usize, dst: usize },
-    /// A buffer or kernel lives on a different device than the stream using it.
+    /// A buffer or kernel lives on a different device than the stream using it,
+    /// or two events that are compared do.
     DeviceMismatch { stream: Device, other: Device },
     /// The requested buffer is larger than the address space.
     SizeOverflow,
@@ -138,7 +139,7 @@ impl fmt::Display for Error {
             }
             Error::DeviceMismatch { stream, other } => write!(
                 f,
-                "stream is on device {}, buffer or kernel is on device {}",
+                "expected everything on device {}, but something is on device {}",
                 stream.ordinal(),
                 other.ordinal()
             ),

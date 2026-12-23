@@ -17,6 +17,8 @@
 //! To run your own code on the GPU, see [`Module::compile`] and
 //! [`Stream::launch`].
 //!
+//! To load data while the GPU computes, see [`Stream::upload`] and [`Event`].
+//!
 //! To create buffers in a hot loop, use a [`Pool`].
 //!
 //! With the `rocblas` feature, the `blas` module multiplies matrices.
@@ -29,6 +31,8 @@ pub mod blas;
 mod buffer;
 mod device;
 mod error;
+mod event;
+mod host;
 mod kernel;
 mod pool;
 mod stream;
@@ -37,6 +41,8 @@ pub use buffer::Buffer;
 pub use bytemuck::Pod;
 pub use device::{Device, DeviceInfo};
 pub use error::{Error, Result};
+pub use event::Event;
+pub use host::{HostBuffer, Transfer};
 pub use kernel::{Arg, Args, Grid, Kernel, Module};
 pub use pool::{Pool, PoolStats};
 /// The raw bindings this crate is built on.

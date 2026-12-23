@@ -9,8 +9,9 @@ use std::{ptr::null_mut, sync::Arc};
 /// An in-order queue of work on one GPU.
 ///
 /// Work on one stream runs in the order it was submitted. There is no ordering
-/// between streams: call [`synchronize`](Stream::synchronize) before another
-/// stream uses the results.
+/// between streams: before another stream uses the results, make it
+/// [`wait_for`](Stream::wait_for) an [`Event`](crate::Event) of this one, or call
+/// [`synchronize`](Stream::synchronize).
 #[derive(Debug)]
 pub struct Stream(Arc<Inner>);
 
@@ -55,7 +56,8 @@ impl Stream {
         }
     }
 
-    /// Copies host memory to the GPU. Blocks until done.
+    /// Copies host memory to the GPU. Blocks until done, unlike
+    /// [`upload`](Stream::upload).
     pub fn write<T: Pod>(&self, src: &[T], dst: &mut Buffer<T>) -> Result<()> {
         self.accepts(dst)?;
         same_len(src.len(), dst.len())?;
@@ -71,7 +73,8 @@ impl Stream {
         }
     }
 
-    /// Copies GPU memory into `dst`. Blocks until done.
+    /// Copies GPU memory into `dst`. Blocks until done, unlike
+    /// [`download`](Stream::download).
     pub fn read_into<T: Pod>(&self, src: &Buffer<T>, dst: &mut [T]) -> Result<()> {
         self.accepts(src)?;
         same_len(src.len(), dst.len())?;
@@ -194,7 +197,7 @@ impl Drop for Inner {
     }
 }
 
-fn same_len(src: usize, dst: usize) -> Result<()> {
+pub(crate) fn same_len(src: usize, dst: usize) -> Result<()> {
     if src == dst {
         Ok(())
     } else {
