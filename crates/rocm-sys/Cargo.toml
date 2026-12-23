@@ -1,0 +1,40 @@
+[package]
+name = "rocm-sys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Raw FFI bindings to AMD HIP, MIOpen and related ROCm libraries"
+links = "rocm-sys"
+
+[lib]
+# The generated code contains no doc examples.
+doctest = false
+
+# Each feature adds one module and links one shared library.
+[features]
+default = ["hip"]
+# Everything except `amdsmi`, which conflicts with `rccl` (see below).
+full = [
+    "hip", "hiprtc", "hipblas", "hipblaslt", "hipfft", "hiprand", "hipsolver",
+    "hipsparse", "hipsparselt", "hiptensor", "miopen", "rccl", "rocblas",
+    "rocsolver", "comgr", "roctx",
+]
+hip = []
+hiprtc = ["hip"]
+hipblas = ["hip"]
+hipblaslt = ["hipblas"]
+hipfft = ["hip"]
+hiprand = ["hip"]
+hipsolver = ["hip"]
+hipsparse = ["hip"]
+hipsparselt = ["hipsparse"]
+hiptensor = ["hip"]
+miopen = ["hip"]
+rccl = ["hip"]
+rocblas = ["hip"]
+rocsolver = ["rocblas"]
+comgr = []
+roctx = []
+# librccl pulls in librocm_smi64, which exports the same C++ globals as
+# libamd_smi. With both loaded, ROCm 7.1 can abort at exit with a double free.
+amdsmi = []

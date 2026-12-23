@@ -1,0 +1,9 @@
+[package]
+name = "rocm-bindgen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Regenerates the checked-in bindings of rocm-sys"
+
+[dependencies]
+bindgen = "0.72"

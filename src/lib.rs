@@ -1,0 +1,44 @@
+//! Safe Rust access to AMD GPUs through HIP.
+//!
+//! ```no_run
+//! use hpc::{Buffer, Device, Stream};
+//!
+//! # fn main() -> hpc::Result<()> {
+//! let device = Device::first_discrete()?;
+//! let stream = Stream::new(device)?;
+//! let a = Buffer::from_slice(&stream, &[1.0f32, 2.0, 3.0])?;
+//! let mut b = Buffer::zeroed(&stream, a.len())?;
+//! stream.copy(&a, &mut b)?;
+//! assert_eq!(stream.read(&b)?, [1.0, 2.0, 3.0]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! To run your own code on the GPU, see [`Module::compile`] and
+//! [`Stream::launch`].
+//!
+//! To create buffers in a hot loop, use a [`Pool`].
+//!
+//! With the `rocblas` feature, the `blas` module multiplies matrices.
+//!
+//! For anything not wrapped yet, use [`sys`] with [`Stream::as_raw`] and
+//! [`Buffer::as_ptr`].
+
+#[cfg(feature = "rocblas")]
+pub mod blas;
+mod buffer;
+mod device;
+mod error;
+mod kernel;
+mod pool;
+mod stream;
+
+pub use buffer::Buffer;
+pub use bytemuck::Pod;
+pub use device::{Device, DeviceInfo};
+pub use error::{Error, Result};
+pub use kernel::{Arg, Args, Grid, Kernel, Module};
+pub use pool::{Pool, PoolStats};
+/// The raw bindings this crate is built on.
+pub use rocm_sys as sys;
+pub use stream::Stream;

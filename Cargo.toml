@@ -1,0 +1,19 @@
+[package]
+name = "hpc"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# The `blas` module. Links librocblas.
+rocblas = ["rocm-sys/rocblas", "dep:half"]
+
+[dependencies]
+bytemuck = "1"
+half = { version = "2", features = ["bytemuck"], optional = true }
+rocm-sys = { path = "crates/rocm-sys", features = ["hiprtc"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[workspace]
+members = ["crates/rocm-sys", "crates/rocm-bindgen"]
