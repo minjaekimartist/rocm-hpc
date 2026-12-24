@@ -125,7 +125,7 @@ some seconds, and then writes text with it:
 cargo run --release --features rocblas,miopen --example transformer
 ```
 
-[`llama`](examples/llama.rs) runs published models of the Llama and Qwen2 families. This
+[`llama`](examples/llama.rs) runs published models of the Llama, Qwen2 and Qwen3 families. This
 downloads one of 270 MB and continues a sentence:
 
 ```bash

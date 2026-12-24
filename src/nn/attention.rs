@@ -174,6 +174,16 @@ pub struct RotaryScaling {
     pub original_context: usize,
 }
 
+/// Parameters for [`Attention::normalize`]: what to multiply each feature of a head by
+/// after the norm. All heads share them. They have the shape `[width / heads]`.
+#[derive(Debug, Clone, Copy)]
+pub struct HeadNorm<'a, T> {
+    pub query: TensorRef<'a, T>,
+    pub key: TensorRef<'a, T>,
+    /// Keeps the norm from dividing by 0.
+    pub epsilon: f32,
+}
+
 impl Sizes {
     fn features(&self) -> usize {
         self.batch * self.step * self.width
@@ -226,6 +236,25 @@ impl Sizes {
         }
         same(&format!("{what} y"), y, &[texts, tokens, self.width])?;
         Ok([texts, tokens])
+    }
+
+    /// Returns the number of tokens in all texts.
+    fn check_norm<T>(
+        &self,
+        what: &str,
+        norm: &HeadNorm<'_, T>,
+        x: &[usize],
+        y: &[usize],
+    ) -> Result<usize> {
+        let &[texts, tokens, features] = x else {
+            return invalid(format!("{what}: qkv must have 3 dimensions, not {x:?}"));
+        };
+        same(&format!("{what} qkv"), &[features], &[self.joined(3)])?;
+        same(&format!("{what} y"), y, x)?;
+        same(&format!("{what} query"), norm.query.shape(), &[self.size()])?;
+        same(&format!("{what} key"), norm.key.shape(), &[self.size()])?;
+        positive(what, norm.epsilon)?;
+        Ok(texts * tokens)
     }
 
     fn matches(&self, what: &str, other: &Sizes) -> Result<()> {
@@ -506,6 +535,92 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         }
         self.sizes.shared = kv_heads;
         Ok(self)
+    }
+
+    /// Applies an [RMS norm](Nn::rms_norm) to the query and key of every head, as in
+    /// Qwen3, and copies the values. `y` can then be the `qkv` of
+    /// [`forward`](Self::forward) or [`extend`](Self::extend). Both have the shape
+    /// `[texts, tokens, features]` described there.
+    pub fn normalize(
+        &self,
+        nn: &mut Nn<'_>,
+        norm: HeadNorm<'_, T>,
+        x: TensorRef<'_, T>,
+        y: TensorMut<'_, T>,
+    ) -> Result<()> {
+        let sizes = &self.sizes;
+        sizes.check_norm("attention normalize", &norm, x.shape(), y.shape())?;
+        nn.uses(&[norm.query.memory, norm.key.memory, x.memory, y.memory])?;
+        let kernel = nn.kernels::<T>()?.head_norm;
+        // SAFETY: the arguments match the kernel in `nn.hip`. Each block stays within
+        // its row of `size` elements, and reads as many of a scale.
+        unsafe {
+            nn.stream.launch(
+                &kernel,
+                sequence::rows(x.shape.count(), sizes.size()),
+                (
+                    y.ptr as u64,
+                    x.ptr as u64,
+                    norm.query.ptr as u64,
+                    norm.key.ptr as u64,
+                    sizes.size() as u32,
+                    sizes.heads as u32,
+                    sizes.shared as u32,
+                    norm.epsilon,
+                ),
+            )
+        }
+    }
+
+    /// Gradients of [`normalize`](Self::normalize), for `x` and for the parameters,
+    /// given the one for `y`. `norm` and `x` are the same as there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn normalize_backward(
+        &self,
+        nn: &mut Nn<'_>,
+        norm: HeadNorm<'_, T>,
+        dy: TensorRef<'_, T>,
+        x: TensorRef<'_, T>,
+        dx: TensorMut<'_, T>,
+        dquery: TensorMut<'_, T>,
+        dkey: TensorMut<'_, T>,
+    ) -> Result<()> {
+        let what = "attention normalize_backward";
+        let sizes = &self.sizes;
+        let tokens = sizes.check_norm(what, &norm, x.shape(), dy.shape())?;
+        same(&format!("{what} dx"), dx.shape(), x.shape())?;
+        same(&format!("{what} dquery"), dquery.shape(), &[sizes.size()])?;
+        same(&format!("{what} dkey"), dkey.shape(), &[sizes.size()])?;
+        nn.uses(&[norm.query.memory, norm.key.memory, dy.memory, x.memory])?;
+        nn.uses(&[dx.memory, dquery.memory, dkey.memory])?;
+        let kernel = nn.kernels::<T>()?.head_norm_backward;
+        let (size, heads, shared) = (sizes.size(), sizes.heads, sizes.shared);
+        let every = heads + 2 * shared;
+        let stats = nn.workspace(tokens * every * 2 * size_of::<f32>())?;
+        // SAFETY: as in `normalize`. It also writes two numbers per row to `stats`.
+        unsafe {
+            nn.stream.launch(
+                &kernel,
+                sequence::rows(x.shape.count(), size),
+                (
+                    dx.ptr as u64,
+                    stats as u64,
+                    dy.ptr as u64,
+                    x.ptr as u64,
+                    norm.query.ptr as u64,
+                    norm.key.ptr as u64,
+                    size as u32,
+                    heads as u32,
+                    shared as u32,
+                    norm.epsilon,
+                ),
+            )?;
+        }
+        for (to, first, count) in [(&dquery, 0, heads), (&dkey, heads, shared)] {
+            let (rows, which) = ([tokens * count, size], [every, first, count]);
+            nn.feature_grads(to, None, dy.ptr, x.ptr, stats, rows, which)?;
+        }
+        Ok(())
     }
 
     /// Computes `y`, `[texts, tokens, width]`, from `qkv`, `[texts, tokens, 3 * width]`,

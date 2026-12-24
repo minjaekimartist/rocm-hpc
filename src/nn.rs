@@ -23,7 +23,7 @@ mod sequence;
 mod tensor_file;
 mod train;
 #[cfg(feature = "rocblas")]
-pub use attention::{Attention, AttentionState, KvCache, RotaryScaling};
+pub use attention::{Attention, AttentionState, HeadNorm, KvCache, RotaryScaling};
 pub use backward::{BatchNormTrain, ConvGrads, NormGrads};
 pub use checkpoint::Checkpoint;
 pub use sequence::Mask;
@@ -423,6 +423,10 @@ struct Kernels {
     add: Kernel,
     mul: Kernel,
     rms_norm: Kernel,
+    #[cfg_attr(not(feature = "rocblas"), allow(dead_code))]
+    head_norm: Kernel,
+    #[cfg_attr(not(feature = "rocblas"), allow(dead_code))]
+    head_norm_backward: Kernel,
     attention_softmax: Kernel,
     attention_softmax_backward: Kernel,
     clear_sums: Kernel,
@@ -845,6 +849,8 @@ impl<'s> Nn<'s> {
             add: module.kernel("add")?,
             mul: module.kernel("mul")?,
             rms_norm: module.kernel("rms_norm")?,
+            head_norm: module.kernel("head_norm")?,
+            head_norm_backward: module.kernel("head_norm_backward")?,
             attention_softmax: module.kernel("attention_softmax")?,
             attention_softmax_backward: module.kernel("attention_softmax_backward")?,
             clear_sums: module.kernel("clear_sums")?,

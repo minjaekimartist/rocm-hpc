@@ -163,10 +163,9 @@ __device__ float row_max(float* shared, const T* x, unsigned len) {
 // backward.rs. With z = (x - mean) * r and g = dy * scale, the gradient is
 // r * (g - mean(g) - z * mean(g * z)). RMS norm is not `centered`, so both means
 // other than the last are 0.
-extern "C" __global__ void norm_backward(T* dx, float* stats, const T* dy, const T* x, const T* scale,
-                                         unsigned len, unsigned groups, unsigned per_row, unsigned size,
-                                         float epsilon, unsigned centered) {
-    __shared__ float shared[256];
+__device__ void norm_row_backward(float* shared, T* dx, float* stats, const T* dy, const T* x,
+                                  const T* scale, unsigned len, unsigned groups, unsigned per_row,
+                                  unsigned size, float epsilon, unsigned centered) {
     unsigned row = blockIdx.x, t = threadIdx.x, step = blockDim.x;
     dx += (size_t)row * len;
     dy += (size_t)row * len;
@@ -223,16 +222,26 @@ extern "C" __global__ void channel_grads(T* dscale, T* dbias, const T* dy, const
     }
 }
 
+extern "C" __global__ void norm_backward(T* dx, float* stats, const T* dy, const T* x, const T* scale,
+                                         unsigned len, unsigned groups, unsigned per_row, unsigned size,
+                                         float epsilon, unsigned centered) {
+    __shared__ float shared[256];
+    norm_row_backward(shared, dx, stats, dy, x, scale, len, groups, per_row, size, epsilon, centered);
+}
+
 // Parameter gradients for tensors of shape [rows, features]. A block of 256 takes
 // 16 neighbouring features, which share cache lines, times 16 parts of the rows.
-// `dbias` can be null.
+// `dbias` can be null. Of each `every` rows, only the `count` from `first` on use the
+// parameters. `rows` is the number of those.
 extern "C" __global__ void feature_grads(T* dscale, T* dbias, const T* dy, const T* x, const float* stats,
-                                         unsigned rows, unsigned features) {
+                                         unsigned rows, unsigned features, unsigned every, unsigned first,
+                                         unsigned count) {
     __shared__ float as[256], bs[256];
     unsigned t = threadIdx.x, f = blockIdx.x * 16 + t % 16;
     float a = 0, b = 0;
     if (f < features) {
-        for (unsigned r = t / 16; r < rows; r += 16) {
+        for (unsigned n = t / 16; n < rows; n += 16) {
+            unsigned r = n / count * every + first + n % count;
             size_t i = (size_t)r * features + f;
             float g = load(dy[i]);
             b += g;
@@ -253,8 +262,7 @@ extern "C" __global__ void feature_grads(T* dscale, T* dbias, const T* dy, const
 }
 
 // One block per row of `len` elements.
-extern "C" __global__ void rms_norm(T* y, const T* x, const T* scale, unsigned len, float epsilon) {
-    __shared__ float shared[256];
+__device__ void rms_norm_row(float* shared, T* y, const T* x, const T* scale, unsigned len, float epsilon) {
     unsigned t = threadIdx.x, step = blockDim.x;
     x += (size_t)blockIdx.x * len;
     y += (size_t)blockIdx.x * len;
@@ -262,6 +270,42 @@ extern "C" __global__ void rms_norm(T* y, const T* x, const T* scale, unsigned l
     for (unsigned i = t; i < len; i += step) sum += load(x[i]) * load(x[i]);
     float r = 1 / sqrtf(block_sum(shared, sum) / len + epsilon);
     for (unsigned i = t; i < len; i += step) y[i] = store(load(x[i]) * r * load(scale[i]));
+}
+
+extern "C" __global__ void rms_norm(T* y, const T* x, const T* scale, unsigned len, float epsilon) {
+    __shared__ float shared[256];
+    rms_norm_row(shared, y, x, scale, len, epsilon);
+}
+
+// Each token has `heads` rows of `len` features for queries, and `kv_heads` each for
+// keys and values. The scale for the row of this block, or null for values.
+__device__ const T* head_scale(const T* q, const T* k, unsigned heads, unsigned kv_heads) {
+    unsigned head = blockIdx.x % (heads + 2 * kv_heads);
+    return head < heads ? q : head < heads + kv_heads ? k : nullptr;
+}
+
+// RMS norm for queries and keys. Values are copied.
+extern "C" __global__ void head_norm(T* y, const T* x, const T* q, const T* k, unsigned len,
+                                     unsigned heads, unsigned kv_heads, float epsilon) {
+    __shared__ float shared[256];
+    if (const T* scale = head_scale(q, k, heads, kv_heads)) {
+        rms_norm_row(shared, y, x, scale, len, epsilon);
+        return;
+    }
+    size_t row = (size_t)blockIdx.x * len;
+    for (unsigned i = threadIdx.x; i < len; i += blockDim.x) y[row + i] = x[row + i];
+}
+
+extern "C" __global__ void head_norm_backward(T* dx, float* stats, const T* dy, const T* x, const T* q,
+                                              const T* k, unsigned len, unsigned heads,
+                                              unsigned kv_heads, float epsilon) {
+    __shared__ float shared[256];
+    if (const T* scale = head_scale(q, k, heads, kv_heads)) {
+        norm_row_backward(shared, dx, stats, dy, x, scale, len, 1, len, 1, epsilon, 0);
+        return;
+    }
+    size_t row = (size_t)blockIdx.x * len;
+    for (unsigned i = threadIdx.x; i < len; i += blockDim.x) dx[row + i] = dy[row + i];
 }
 
 // The mean loss in three steps. `losses` has one value per row, then the number

@@ -30,15 +30,15 @@
 //!     models/SmolLM2-360M-Instruct --chat "You are a friendly pirate."
 //! ```
 //!
-//! Works for models with the architecture of Llama 1 to 3 or Qwen2, such as
-//! [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct). Others
-//! are refused, see `Config::read`. Large ones come in several files, which
+//! Works for models with the architecture of Llama 1 to 3, Qwen2 or Qwen3, such as
+//! [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B). That one thinks before it
+//! answers, unless the message ends with `/no_think`. Others are refused, see `Config::read`. Large ones come in several files, which
 //! `model.safetensors.index.json` lists. Download that as well then.
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    self, Activation, Attention, Element, KvCache, Nn, RotaryScaling, TensorFile, TensorMut,
-    TensorRef, bf16, f16,
+    self, Activation, Attention, Element, HeadNorm, KvCache, Nn, RotaryScaling, TensorFile,
+    TensorMut, TensorRef, bf16, f16,
 };
 use hpc::{Buffer, Device, Stream};
 use minijinja::{Environment, context, syntax::SyntaxConfig, value::Serde};
@@ -84,12 +84,16 @@ struct Config {
     /// one of the latter.
     heads: usize,
     kv_heads: usize,
+    /// Features per head. All heads together can have more than a token.
+    size: usize,
     /// Base of the rotary positions.
     rotary: f32,
     scaling: Option<RotaryScaling>,
     epsilon: f32,
     /// Whether queries, keys and values have a bias, as in Qwen2.
     biased: bool,
+    /// Whether queries and keys have a norm, as in Qwen3.
+    normed: bool,
     /// Whether the scores use the same matrix as the embedding.
     tied: bool,
     /// The most tokens it was made for.
@@ -123,8 +127,8 @@ impl Config {
             Value::Null => &scaling["type"], // in old files
             kind => kind,
         };
-        let biased = json["model_type"] == "qwen2";
-        let supported = (biased || json["model_type"] == "llama")
+        let architecture = json["model_type"].as_str().unwrap_or_default();
+        let supported = ["llama", "qwen2", "qwen3"].contains(&architecture)
             && json["use_sliding_window"] != true
             && json["hidden_act"] == "silu"
             && json["attention_bias"] != true
@@ -132,7 +136,8 @@ impl Config {
             && (kind.is_null() || kind == "default" || kind == "llama3");
         if !supported {
             return Err(
-                "config: only the architectures of Llama 1 to 3 and Qwen2 are supported".into(),
+                "config: only the architectures of Llama 1 to 3, Qwen2 and Qwen3 are supported"
+                    .into(),
             );
         }
         let scaling = if kind == "llama3" {
@@ -150,9 +155,10 @@ impl Config {
             None
         };
         let heads = size("num_attention_heads")?;
+        let width = size("hidden_size")?;
         let config = Config {
             vocab: size("vocab_size")?,
-            width: size("hidden_size")?,
+            width,
             hidden: size("intermediate_size")?,
             layers: size("num_hidden_layers")?,
             heads,
@@ -160,28 +166,41 @@ impl Config {
                 Value::Null => heads,
                 _ => size("num_key_value_heads")?,
             },
+            size: match json["head_dim"] {
+                Value::Null if width.is_multiple_of(heads) => width / heads,
+                _ => size("head_dim")?,
+            },
             rotary: rotary["rope_theta"].as_f64().unwrap_or(10000.0) as f32,
             scaling,
             epsilon: json["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
-            biased,
+            biased: architecture == "qwen2",
+            normed: architecture == "qwen3",
             tied: json["tie_word_embeddings"] == true,
             longest: size("max_position_embeddings")?,
             ends: ends(&json["eos_token_id"]),
         };
-        let size = config.width / heads;
-        let fits = config.width.is_multiple_of(heads)
-            && size.is_multiple_of(2)
-            && heads.is_multiple_of(config.kv_heads)
-            && json["head_dim"].as_u64().is_none_or(|n| n == size as u64);
-        if !fits {
+        if !config.size.is_multiple_of(2) || !heads.is_multiple_of(config.kv_heads) {
             return Err(format!("config: sizes do not fit together: {config:?}").into());
         }
         Ok(config)
     }
 
+    /// Features of the query of a token, and of what attention computes for it.
+    fn query(&self) -> usize {
+        self.heads * self.size
+    }
+
     /// Features of the query, key and value of a token.
     fn qkv(&self) -> usize {
-        self.width + 2 * self.kv_heads * self.width / self.heads
+        (self.heads + 2 * self.kv_heads) * self.size
+    }
+
+    /// Where feature `i` of a query or key of one head is in the file.
+    ///
+    /// Rotary positions turn pairs of features. In the file, the partner of a feature
+    /// is half a head away, here it is the next one.
+    fn paired(&self, i: usize) -> usize {
+        i / 2 + i % 2 * (self.size / 2)
     }
 }
 
@@ -226,9 +245,7 @@ impl<'a> Weights<'a> {
     /// One matrix that computes queries, keys and values, as [`Attention`] takes
     /// them.
     ///
-    /// Rotary positions turn pairs of features. In the file, the partner of a feature
-    /// is half a head away, here it is the next one. So the rows of a head for queries
-    /// and keys change places.
+    /// The rows of a head for queries and keys change places, see [`Config::paired`].
     fn qkv<T: Number>(&self, layer: &str, c: &Config) -> Result<Buffer<T>> {
         self.joined(layer, "weight", c, &[c.width])
     }
@@ -238,6 +255,14 @@ impl<'a> Weights<'a> {
         self.joined(layer, "bias", c, &[])
     }
 
+    /// What the norm of queries or keys multiplies the features of each head by.
+    fn head_norm<T: Number>(&self, layer: &str, part: &str, c: &Config) -> Result<Buffer<T>> {
+        let name = format!("{layer}.self_attn.{part}_norm.weight");
+        let values = self.values::<T>(&name, &[c.size])?;
+        let values: Vec<T> = (0..c.size).map(|i| values[c.paired(i)]).collect();
+        Ok(Buffer::from_slice(self.stream, &values)?)
+    }
+
     fn joined<T: Number>(
         &self,
         layer: &str,
@@ -245,7 +270,7 @@ impl<'a> Weights<'a> {
         c: &Config,
         row: &[usize],
     ) -> Result<Buffer<T>> {
-        let size = c.width / c.heads;
+        let size = c.size;
         let len: usize = row.iter().product();
         let mut all = Vec::with_capacity(c.qkv() * len);
         for (part, heads) in [("q", c.heads), ("k", c.kv_heads), ("v", c.kv_heads)] {
@@ -255,7 +280,7 @@ impl<'a> Weights<'a> {
                 for i in 0..size {
                     let row = match part {
                         "v" => i,
-                        _ => i / 2 + i % 2 * (size / 2),
+                        _ => c.paired(i),
                     };
                     let start = (head * size + row) * len;
                     all.extend_from_slice(&values[start..start + len]);
@@ -270,6 +295,8 @@ struct Layer<T> {
     attention_norm: Buffer<T>,
     qkv: Buffer<T>,
     qkv_bias: Option<Buffer<T>>,
+    /// For queries and keys.
+    head_norms: Option<[Buffer<T>; 2]>,
     out: Buffer<T>,
     mlp_norm: Buffer<T>,
     gate: Buffer<T>,
@@ -304,9 +331,12 @@ struct Model<'s, T> {
     /// `[tokens, width]`, the vectors that all layers add to.
     state: Buffer<T>,
     normed: Buffer<T>,
+    /// `[tokens, config.query()]`, and later the vectors to compute scores from.
     mixed: Buffer<T>,
-    /// `[tokens, config.qkv()]`
+    /// `[tokens, config.qkv()]`, before and after the norm of queries and keys, if
+    /// there is one.
     projected: Buffer<T>,
+    normed_qkv: Buffer<T>,
     /// `[tokens, hidden]`
     wide: [Buffer<T>; 3],
     /// `[texts, vocab]`
@@ -367,14 +397,18 @@ impl<'s, T: Number> Model<'s, T> {
                     true => Some(w.qkv_bias(&name, &c)?),
                     false => None,
                 },
-                out: load("self_attn.o_proj", &[c.width, c.width])?,
+                head_norms: match c.normed {
+                    true => Some([w.head_norm(&name, "q", &c)?, w.head_norm(&name, "k", &c)?]),
+                    false => None,
+                },
+                out: load("self_attn.o_proj", &[c.width, c.query()])?,
                 mlp_norm: load("post_attention_layernorm", &[c.width])?,
                 gate: load("mlp.gate_proj", &[c.hidden, c.width])?,
                 up: load("mlp.up_proj", &[c.hidden, c.width])?,
                 down: load("mlp.down_proj", &[c.width, c.hidden])?,
             })
         };
-        let attention = Attention::with_step(s, c.heads, [batch, context, c.width], step)?;
+        let attention = Attention::with_step(s, c.heads, [batch, context, c.query()], step)?;
         let attention = attention.with_kv_heads(c.kv_heads)?;
         let attention = match c.scaling {
             Some(scaling) => attention.with_scaled_rotary(c.rotary, scaling)?,
@@ -402,8 +436,9 @@ impl<'s, T: Number> Model<'s, T> {
             zeros: Buffer::zeroed(s, n)?,
             state: room(c.width)?,
             normed: room(c.width)?,
-            mixed: room(c.width)?,
+            mixed: room(c.width.max(c.query()))?,
             projected: room(c.qkv())?,
+            normed_qkv: room(if c.normed { c.qkv() } else { 0 })?,
             wide: [room(c.hidden)?, room(c.hidden)?, room(c.hidden)?],
             scores: Buffer::zeroed(s, batch * c.vocab)?,
             config: c,
@@ -426,7 +461,7 @@ impl<'s, T: Number> Model<'s, T> {
         tune(blas, &layer.qkv, shape, x, n, keep, &mut self.projected)?;
         tune(blas, &layer.gate, [c.hidden, c.width], x, n, 0.0, gate)?;
         let (x, y) = (&self.mixed, &mut self.state);
-        tune(blas, &layer.out, [c.width, c.width], x, n, 1.0, y)?;
+        tune(blas, &layer.out, [c.width, c.query()], x, n, 1.0, y)?;
         tune(blas, &layer.down, [c.width, c.hidden], active, n, 1.0, y)?;
         tune(blas, head, [c.vocab, c.width], x, n, 0.0, &mut self.scores)
     }
@@ -479,15 +514,28 @@ impl<'s, T: Number> Model<'s, T> {
                 keep = 1.0;
             }
             linear(blas, &layer.qkv, shape, normed, n, keep, y)?;
+            let shape = [texts, tokens, c.qkv()];
+            let mut qkv = &self.projected;
+            if let Some([query, key]) = &layer.head_norms {
+                let norm = HeadNorm {
+                    query: TensorRef::new(query, &[c.size])?,
+                    key: TensorRef::new(key, &[c.size])?,
+                    epsilon: c.epsilon,
+                };
+                let y = TensorMut::new(&mut self.normed_qkv, &shape)?;
+                self.attention
+                    .normalize(nn, norm, TensorRef::new(qkv, &shape)?, y)?;
+                qkv = &self.normed_qkv;
+            }
             self.attention.extend(
                 nn,
                 blas,
                 i,
-                TensorRef::new(&self.projected, &[texts, tokens, c.qkv()])?,
-                TensorMut::new(&mut self.mixed, &[texts, tokens, c.width])?,
+                TensorRef::new(qkv, &shape)?,
+                TensorMut::new(&mut self.mixed, &[texts, tokens, c.query()])?,
                 &mut self.cache,
             )?;
-            let shape = [c.width, c.width];
+            let shape = [c.width, c.query()];
             linear(
                 blas,
                 &layer.out,
@@ -902,11 +950,13 @@ mod tests {
 
     /// Tiny models with random weights. The first has two query heads for each key
     /// head and a separate matrix for the scores. The second has scaled positions and
-    /// comes in several files.
+    /// comes in several files. In the last, the heads have more features together than a
+    /// token.
     fn tiny<T: Number>(eps: f32) {
         tiny_model::<T>("tiny-llama", eps);
         tiny_model::<T>("tiny-llama-scaled", eps);
         tiny_model::<T>("tiny-qwen2", eps);
+        tiny_model::<T>("tiny-qwen3", eps);
     }
 
     fn tiny_model<T: Number>(name: &str, eps: f32) {
@@ -1008,13 +1058,13 @@ mod tests {
         };
         assert!(read("silu", "silu").is_ok());
         for (from, to) in [
-            (r#""llama""#, r#""qwen3""#),
+            (r#""llama""#, r#""qwen3_moe""#),
             (r#""llama""#, r#""qwen2", "use_sliding_window": true"#),
             ("silu", "gelu"),
             (r#""attention_bias": false"#, r#""attention_bias": true"#),
             (r#""mlp_bias": false"#, r#""mlp_bias": true"#),
             (r#""default""#, r#""yarn""#),
-            (r#""head_dim": 12"#, r#""head_dim": 16"#),
+            (r#""head_dim": 12"#, r#""head_dim": 15"#),
             (r#""num_key_value_heads": 2"#, r#""num_key_value_heads": 3"#),
             (r#""hidden_size": 48"#, r#""hidden_size": 0"#),
         ] {
@@ -1022,6 +1072,8 @@ mod tests {
         }
         let biased = |to| read(r#""llama""#, to).unwrap().biased;
         assert!(biased(r#""qwen2""#) && !biased(r#""llama""#));
+        let normed = |to| read(r#""llama""#, to).unwrap().normed;
+        assert!(normed(r#""qwen3""#) && !normed(r#""qwen2""#));
         // Needs its numbers.
         assert!(read(r#""default""#, r#""llama3""#).is_err());
         // As in the files of Llama 3.1, which are older.
@@ -1063,15 +1115,21 @@ mod tests {
     /// The downloads are not part of the repository.
     #[test]
     fn answers_the_same_as_the_original() {
-        chats_like("SmolLM2-360M-Instruct", "chat.json");
+        chats_like("SmolLM2-360M-Instruct", "chat.json", 512);
     }
 
     #[test]
     fn answers_the_same_as_qwen() {
-        chats_like("Qwen2.5-0.5B-Instruct", "chat-qwen2.5.json");
+        chats_like("Qwen2.5-0.5B-Instruct", "chat-qwen2.5.json", 512);
     }
 
-    fn chats_like(model: &str, expected: &str) {
+    /// Thinks before the first answer.
+    #[test]
+    fn answers_the_same_as_qwen3() {
+        chats_like("Qwen3-0.6B", "chat-qwen3.json", 1024);
+    }
+
+    fn chats_like(model: &str, expected: &str, context: usize) {
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
         let dir = models.join(model);
         if !dir.join("model.safetensors").exists() {
@@ -1088,11 +1146,12 @@ mod tests {
                 messages: Vec::new(),
             }
         };
-        let mut chat = new_chat(512);
+        let mut chat = new_chat(context);
         for turn in json(&data(expected))["turns"].as_array().unwrap() {
-            // Where it goes on without reading everything again.
+            // Where it goes on without reading everything again. The format of Qwen3
+            // leaves out what the model thought before, so it has to.
             let seen = chat.writer.seen.clone();
-            assert!(ids(&turn["prompt"]).starts_with(&seen));
+            assert!(ids(&turn["prompt"]).starts_with(&seen) || model.starts_with("Qwen3"));
             let mut shown = String::new();
             let show = |piece: &str| {
                 shown += piece;

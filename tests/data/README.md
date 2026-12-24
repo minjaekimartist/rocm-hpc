@@ -2,10 +2,10 @@
 
 - `tiny-*`: models with random weights, made for these tests, with the scores that Hugging
   Face transformers computes for them.
-- `smollm2-135m.json`, `chat-qwen2.5.json`: tokens and scores that transformers gives for
-  [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) and
-  [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct). The models
-  are not included.
+- `smollm2-135m.json`, `chat-qwen2.5.json`, `chat-qwen3.json`: what transformers writes
+  with [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M),
+  [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) and
+  [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B). The models are not included.
 - `chat.json`: chats in the formats of several templates, as transformers renders them, and
   answers of [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct).
   It contains the chat templates of that model and of

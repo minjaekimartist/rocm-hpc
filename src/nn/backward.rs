@@ -491,6 +491,7 @@ impl Nn<'_> {
             x,
             stats,
             [rows, features],
+            [1, 0, 1],
         )
     }
 
@@ -514,13 +515,17 @@ impl Nn<'_> {
         let one_group = [rows, features, 1, features, 1];
         let (dy, x) = (dy.ptr, x.ptr);
         let stats = self.norm_backward(scale.ptr, epsilon, dy, x, &dx, one_group, false)?;
-        self.feature_grads(&dscale, None, dy, x, stats, [rows, features])
+        self.feature_grads(&dscale, None, dy, x, stats, [rows, features], [1, 0, 1])
     }
 
     /// Sums `dy` of shape `[rows, features]` for each feature into `bias`, if given,
     /// and `dy` times the normalized `x` into `scale`. The caller must have checked
     /// all shapes.
-    fn feature_grads<T: Element>(
+    ///
+    /// Of each `every` rows, only uses `count`, starting with `first`. `rows` is how
+    /// many that are in total.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn feature_grads<T: Element>(
         &mut self,
         scale: &TensorMut<'_, T>,
         bias: Option<&TensorMut<'_, T>>,
@@ -528,6 +533,7 @@ impl Nn<'_> {
         x: *const T,
         stats: *mut c_void,
         [rows, features]: [usize; 2],
+        [every, first, count]: [usize; 3],
     ) -> Result<()> {
         let kernel = self.kernels::<T>()?.feature_grads;
         // SAFETY: the arguments match the kernel in `nn.hip`. It reads
@@ -545,6 +551,9 @@ impl Nn<'_> {
                     stats as u64,
                     rows as u32,
                     features as u32,
+                    every as u32,
+                    first as u32,
+                    count as u32,
                 ),
             )
         }

@@ -5,8 +5,8 @@ use hpc::{
     Buffer, Device, Error, Stream,
     blas::{Blas, Scalar},
     nn::{
-        Attention, AttentionState, Element, KvCache, Mask, Nn, RotaryScaling, TensorMut, TensorRef,
-        bf16, f16,
+        Attention, AttentionState, Element, HeadNorm, KvCache, Mask, Nn, RotaryScaling, TensorMut,
+        TensorRef, bf16, f16,
     },
 };
 
@@ -268,6 +268,116 @@ fn training_with<T: Num>(kind: Kind) {
             6.0 * T::EPS,
         );
     }
+}
+
+/// The norm of queries and keys, and its gradients.
+fn normalizing<T: Num>() {
+    let s = stream();
+    let mut nn = Nn::new(&s).unwrap();
+    let size = WIDTH / HEADS;
+    for kv_heads in [HEADS, 2, 1] {
+        let kind = Kind {
+            base: None,
+            scaling: None,
+            kv_heads,
+        };
+        let a = new_attention::<T>(&s, kind, TOKENS);
+        let features = kind.features();
+        for (texts, tokens) in [(1, 1), (2, 3), (BATCH, TOKENS)] {
+            let what = format!("norm of {texts}x{tokens} with {kv_heads}");
+            // The inputs and the two scales, one after another.
+            let n = texts * tokens * features;
+            let mut all = data::<T>(n, 1);
+            all.extend([data::<T>(size, 2), data::<T>(size, 3)].concat());
+            let norm = |all: &[f64]| -> Vec<f64> {
+                let (x, scales) = all.split_at(n);
+                let row = |(i, x): (usize, &[f64])| {
+                    let scale = match i % (features / size) {
+                        head if head < HEADS => &scales[..size],
+                        head if head < HEADS + kv_heads => &scales[size..],
+                        _ => return x.to_vec(),
+                    };
+                    let mean = x.iter().map(|x| x * x).sum::<f64>() / size as f64;
+                    let y = x.iter().zip(scale);
+                    y.map(|(x, s)| x * s / (mean + 1e-2).sqrt()).collect()
+                };
+                x.chunks(size).enumerate().flat_map(row).collect()
+            };
+            let by = 1.0 / ((texts * tokens) as f64).sqrt();
+            let dy = data::<T>(n, 4).into_iter().map(|d| T::new(d * by).get());
+            let dy: Vec<f64> = dy.collect();
+
+            let shape = [texts, tokens, features];
+            let (gx, gdy) = (upload::<T>(&s, &all[..n]), upload::<T>(&s, &dy));
+            let q = upload::<T>(&s, &all[n..n + size]);
+            let k = upload::<T>(&s, &all[n + size..]);
+            let params = HeadNorm {
+                query: TensorRef::new(&q, &[size]).unwrap(),
+                key: TensorRef::new(&k, &[size]).unwrap(),
+                epsilon: 1e-2,
+            };
+            let x = TensorRef::new(&gx, &shape).unwrap();
+            let mut y = room::<T>(&s, n);
+            let to = TensorMut::new(&mut y, &shape).unwrap();
+            a.normalize(&mut nn, params, x, to).unwrap();
+            verify(&s, &what, &y, &norm(&all), 3.0 * T::EPS);
+
+            let mut dx = room::<T>(&s, n);
+            let (mut dq, mut dk) = (room::<T>(&s, size), room::<T>(&s, size));
+            a.normalize_backward(
+                &mut nn,
+                params,
+                TensorRef::new(&gdy, &shape).unwrap(),
+                x,
+                TensorMut::new(&mut dx, &shape).unwrap(),
+                TensorMut::new(&mut dq, &[size]).unwrap(),
+                TensorMut::new(&mut dk, &[size]).unwrap(),
+            )
+            .unwrap();
+            let mut moved = all.clone();
+            let slope = |i: usize| {
+                let mut loss = |h: f64| {
+                    moved[i] = all[i] + h;
+                    let y = norm(&moved);
+                    moved[i] = all[i];
+                    y.iter().zip(&dy).map(|(y, d)| y * d).sum::<f64>()
+                };
+                (loss(1e-5) - loss(-1e-5)) / 2e-5
+            };
+            let expected: Vec<f64> = (0..all.len()).map(slope).collect();
+            let eps = 6.0 * T::EPS;
+            verify(&s, &format!("{what}, dx"), &dx, &expected[..n], eps);
+            verify(
+                &s,
+                &format!("{what}, dquery"),
+                &dq,
+                &expected[n..n + size],
+                eps,
+            );
+            verify(
+                &s,
+                &format!("{what}, dkey"),
+                &dk,
+                &expected[n + size..],
+                eps,
+            );
+        }
+    }
+}
+
+#[test]
+fn normalizing_f32() {
+    normalizing::<f32>();
+}
+
+#[test]
+fn normalizing_f16() {
+    normalizing::<f16>();
+}
+
+#[test]
+fn normalizing_bf16() {
+    normalizing::<bf16>();
 }
 
 /// Texts grow by different numbers of tokens, end, and make room for others. Each
@@ -606,6 +716,24 @@ fn misuse_is_an_error() {
     invalid(r, "expected up to [2, 4, 32]");
     two.forward(nn, blas, causal, x(&[2, 4, 32]), y!(2, 4, 16), &mut fits)
         .unwrap();
+
+    // Heads of 4 features, of which the queries have 4 and the others 2.
+    let scales = Buffer::<f32>::zeroed(&s, 8).unwrap();
+    let mut norm = |q, k, epsilon, from, to| {
+        let norm = HeadNorm {
+            query: TensorRef::new(&scales, &[q]).unwrap(),
+            key: TensorRef::new(&scales, &[k]).unwrap(),
+            epsilon,
+        };
+        let y = y!(2, 4, to);
+        two.normalize(nn, norm, x(&[2, 4, from]), y)
+    };
+    norm(4, 4, 1e-6, 32, 32).unwrap();
+    invalid(norm(8, 4, 1e-6, 32, 32), "query");
+    invalid(norm(4, 8, 1e-6, 32, 32), "key");
+    invalid(norm(4, 4, 0.0, 32, 32), "epsilon");
+    invalid(norm(4, 4, 1e-6, 16, 16), "qkv");
+    invalid(norm(4, 4, 1e-6, 32, 16), "y");
 
     let elsewhere = stream();
     let mut blas = Blas::new(&elsewhere).unwrap();
