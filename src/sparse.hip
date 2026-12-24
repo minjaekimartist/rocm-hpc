@@ -531,3 +531,56 @@ extern "C" __global__ void conjugate(T* values, unsigned n) {
     values[i].im = -values[i].im;
 #endif
 }
+
+// New values for multigrid, which uses real numbers.
+
+// Infinite where the element is not finite.
+extern "C" __global__ void real_parts(double* to, const T* from, unsigned n) {
+    MY_ROW(i);
+    to[i] = is_finite(from[i]) ? real(from[i]) : __builtin_inf();
+}
+
+// Adds the sizes of the imaginary parts of the diagonal, whose places are `at`.
+extern "C" __global__ void add_damping(double* to, const int* at, const T* from, unsigned n) {
+    MY_ROW(i);
+#ifdef COMPLEX
+    // Keeps what `real_parts` made of others.
+    if (is_finite(from[at[i]])) to[at[i]] += fabs((double)from[at[i]].im);
+#endif
+}
+
+// The largest size of the elements of each block. Those of infinite ones are the largest.
+extern "C" __global__ void largest(unsigned long long* to, const double* values, unsigned n, unsigned per_block) {
+    double most = 0;
+    FOR_MY_ELEMENTS(i) most = max(most, fabs(values[i]));
+    // As integers, positive numbers have the same order.
+    unsigned long long bits;
+    __builtin_memcpy(&bits, &most, sizeof(bits));
+    atomicMax(to + blockIdx.x, bits);
+}
+
+extern "C" __global__ void divide(double* values, double by, unsigned n) {
+    MY_ROW(i);
+    values[i] /= by;
+}
+
+// See `weights` in `multigrid.rs`.
+extern "C" __global__ void row_weights(float* weights, int* bad, const double* values, const int* offsets, unsigned n) {
+    MY_ROW(i);
+    double sum = 0;
+    for (int k = offsets[i]; k < offsets[i + 1]; k++) sum += fabs(values[k]);
+    double weight = sum > 0 ? 4.0 / 3.0 / sum : 0;
+    if (!isfinite(sum) || !isfinite(weight)) *bad = 1;
+    weights[i] = weight;
+}
+
+// Moves elements that are stored row by row to the places that the solvers read.
+extern "C" __global__ void arrange(float* values, int* columns, const unsigned* starts, unsigned stride,
+                                   const double* from, const int* from_columns, const int* offsets, unsigned n) {
+    MY_ROW(i);
+    size_t to = starts[i];
+    for (int k = offsets[i]; k < offsets[i + 1]; k++, to += stride) {
+        values[to] = from[k];
+        columns[to] = from_columns[k];
+    }
+}

@@ -1022,10 +1022,20 @@ fn refreshing_works() {
                 }
                 m.set_values(&old).unwrap();
                 m.refresh().unwrap();
-                assert!(
-                    run(&mut m, solver) == before,
-                    "{case}, {name}, {round}: back again"
-                );
+                let back = run(&mut m, solver);
+                if name == "multigrid" {
+                    // The setup is on the CPU and refreshing on the GPU, which round differently.
+                    let apart = back.1.iter().zip(&before.1).map(|(a, b)| (a - b).abs());
+                    let apart = apart.fold(0.0, f64::max);
+                    assert!(
+                        back.0.abs_diff(before.0) <= 1 && apart < 1e-7,
+                        "{case}, {round}: {} steps instead of {}, {apart:e}",
+                        back.0,
+                        before.0
+                    );
+                } else {
+                    assert!(back == before, "{case}, {name}, {round}: back again");
+                }
             }
             // Up to 3 times the old values, different from place to place.
             let mixed: Vec<f64> = old.iter().zip(&new).map(|(o, n)| o + 0.002 * n).collect();

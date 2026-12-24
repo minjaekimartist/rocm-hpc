@@ -22,6 +22,7 @@ inline unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
 inline float __uint_as_float(unsigned u) { float f; memcpy(&f,&u,4); return f; }
 inline unsigned __float_as_uint(float u) { unsigned f; memcpy(&f,&u,4); return f; }
 inline float cospif(float x){return cosf(x*3.14159265f);} inline float sinpif(float x){return sinf(x*3.14159265f);}
+inline void atomicMax(unsigned long long* p, unsigned long long v){ std::atomic_ref<unsigned long long> a(*p); auto old = a.load(); while (old < v && !a.compare_exchange_weak(old, v)) {} }
 inline void atomicAdd(float* p, float v){ std::atomic_ref<float>(*p).fetch_add(v); }
 // Blocks one after the other: their static memory would be shared otherwise.
 void launch(Dim grid, unsigned size, std::function<void()> f) {

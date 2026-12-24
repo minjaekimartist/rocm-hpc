@@ -303,7 +303,7 @@ impl<'s, T: Field> Sparse<'s, T> {
 
     /// A matrix without elements, or one that gets its arrays later. That needs `complete` at the
     /// end.
-    fn empty(stream: &'s Stream, rows: usize, cols: usize) -> Result<Self> {
+    pub(super) fn empty(stream: &'s Stream, rows: usize, cols: usize) -> Result<Self> {
         let helper = if rows == cols {
             Some(Helper {
                 scale: Buffer::zeroed(stream, rows)?,

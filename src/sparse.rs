@@ -36,6 +36,7 @@ use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 
 #[cfg(feature = "rocsolver")]
 mod eigen;
+mod galerkin;
 mod multigrid;
 mod product;
 mod update;
@@ -104,8 +105,7 @@ enum Better<'s, T> {
     Lu(Box<Factors<'s, T>>),
     Multigrid {
         levels: Vec<Level>,
-        /// What it takes to compute new values. Those of `a` and the weights are not kept.
-        setup: Vec<multigrid::Level>,
+        setup: galerkin::Setup<'s>,
     },
 }
 
@@ -705,6 +705,9 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// again, because it reuses everything that only depends on where elements are. Waits
     /// for the GPU. If you called neither, there is nothing to do.
     ///
+    /// For multigrid, the first call takes longer than later ones, because it prepares them. If
+    /// the GPU does not have enough memory for this, the CPU does the work, which is slower.
+    ///
     /// Multigrid keeps the way in which it combined unknowns for the old values. That is
     /// fine if values change by a few times. If neighbors that were alike now differ by
     /// much more, such as 1000 times, the solvers can need several times as many steps. Call
@@ -719,18 +722,10 @@ impl<'s, T: Field> Sparse<'s, T> {
         match helper.better.take() {
             None => Ok(()),
             Some(Better::Lu(factors)) => self.compute_lu(factors),
-            Some(Better::Multigrid {
-                mut levels,
-                mut setup,
-            }) => {
-                let values = self.multigrid_values()?;
-                if !multigrid::refresh(&mut setup, values) {
+            Some(Better::Multigrid { levels, setup }) => {
+                let Some((levels, setup)) = self.refresh_multigrid(levels, setup)? else {
                     return self.multigrid();
-                }
-                for (level, from) in levels.iter_mut().zip(&mut setup) {
-                    level.set(self.stream, from)?;
-                    from.forget();
-                }
+                };
                 if let Some(helper) = &mut self.helper {
                     helper.better = Some(Better::Multigrid { levels, setup });
                 }
@@ -904,7 +899,8 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// The preparation is on the CPU and can take longer than solving, so keep the matrix
     /// for further solutions. On the GPU, it needs roughly 2 times the
     /// memory of an `f64` matrix, or 3 times that of an `f32` one. It also keeps some main
-    /// memory for [`refresh`](Self::refresh), about 2 to 3 times that of the matrix.
+    /// memory for [`refresh`](Self::refresh), about 2 to 3 times that of the matrix. The first
+    /// refresh moves this to the GPU, where it takes about 4 times that of an `f64` matrix.
     ///
     /// For complex matrices, it only uses the real parts of the elements, and the sizes of the
     /// imaginary parts on the diagonal. That is good if the real parts make a system of the
@@ -937,21 +933,31 @@ impl<'s, T: Field> Sparse<'s, T> {
             levels.push(Level::new(stream, from)?);
             from.forget();
         }
+        let setup = galerkin::Setup::Cpu {
+            levels: setup,
+            try_gpu: true,
+        };
         if let Some(helper) = &mut self.helper {
             helper.better = Some(Better::Multigrid { levels, setup });
         }
         Ok(())
     }
 
+    fn check_diagonal(&mut self) -> Result<()> {
+        let helper = self.helper.as_mut().expect("the matrix is square");
+        match helper.is_positive(self.stream)? {
+            true => Ok(()),
+            false => Err(invalid(
+                "multigrid: all of the diagonal has to be positive".into(),
+            )),
+        }
+    }
+
     /// The current values, if multigrid can use them.
     fn multigrid_values(&mut self) -> Result<Vec<f64>> {
+        self.check_diagonal()?;
         let stream = self.stream;
-        let helper = self.helper.as_mut().expect("the matrix is square");
-        if !helper.is_positive(stream)? {
-            return Err(invalid(
-                "multigrid: all of the diagonal has to be positive".into(),
-            ));
-        }
+        let helper = self.helper.as_ref().expect("the matrix is square");
         let values = stream.read(&self.values)?;
         if !values.iter().all(|v| v.is_finite()) {
             return Err(invalid("multigrid: an element is not finite".into()));
@@ -1512,6 +1518,7 @@ kernels! {
     invert_diagonal gather split
     move_vector put_unit noise
     find_diagonal most_elements conjugate
+    real_parts add_damping largest divide row_weights arrange
 }
 
 /// Like in `sparse.hip`.

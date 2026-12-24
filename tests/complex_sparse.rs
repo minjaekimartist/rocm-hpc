@@ -430,3 +430,34 @@ fn unsuitable_systems_are_errors() {
     let (_, multigrid) = solve(&vec![(0, 0, C::ONE), (1, 1, C::new(1.0, f64::NAN))]);
     assert!(matches!(multigrid, Err(Error::InvalidSystem(_))));
 }
+
+#[test]
+fn refreshing_multigrid_finds_bad_values() {
+    let s = stream();
+    let good = [
+        C::new(2.0, 1.0),
+        C::new(-1.0, 0.0),
+        C::new(-1.0, 0.0),
+        C::new(2.0, 0.0),
+    ];
+    let mut m = Sparse::from_csr(&s, 2, &[0, 2, 4], &[0, 1, 0, 1], &good).unwrap();
+    for (at, bad) in [
+        (0, C::new(2.0, f64::NAN)),
+        (3, C::new(2.0, f64::INFINITY)),
+        (1, C::new(-1.0, f64::NAN)),
+        (2, C::new(f64::NEG_INFINITY, 0.0)),
+    ] {
+        for refreshed in [false, true] {
+            m.set_values(&good).unwrap();
+            m.multigrid().unwrap();
+            if refreshed {
+                m.refresh().unwrap();
+            }
+            let mut values = good;
+            values[at] = bad;
+            m.set_values(&values).unwrap();
+            let end = m.refresh();
+            assert!(matches!(end, Err(Error::InvalidSystem(_))), "{at}: {end:?}");
+        }
+    }
+}

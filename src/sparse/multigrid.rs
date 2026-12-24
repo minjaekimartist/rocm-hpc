@@ -198,8 +198,24 @@ impl Csr {
         (0..self.rows()).map(of).collect()
     }
 
+    /// Offsets, columns and values, with ascending columns in each row.
+    pub fn sorted(&self) -> (Vec<i32>, Vec<i32>, Vec<f64>) {
+        let sorted = Csr::build(self.rows(), self.cols, |rows, to| {
+            let mut row = Vec::new();
+            for r in rows {
+                row.clear();
+                row.extend(self.row(r));
+                row.sort_unstable_by_key(|e| e.0);
+                row.iter().for_each(|&(c, v)| to.push(c, v));
+                to.end_row();
+            }
+        });
+        let offsets = sorted.offsets.iter().map(|&o| o as i32).collect();
+        (offsets, sorted.columns, sorted.values)
+    }
+
     /// `None` if it is singular, or nearly.
-    fn inverse(&self) -> Option<Csr> {
+    pub fn inverse(&self) -> Option<Csr> {
         let n = self.rows();
         // The matrix, and next to it the identity, which becomes the inverse.
         let mut m = vec![vec![0.0; 2 * n]; n];
