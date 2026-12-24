@@ -439,16 +439,18 @@ extern "C" __global__ void attention_softmax_backward(T* dx, const T* dy, const 
     for (unsigned i = t; i < len; i += step) dx[i] = store(load(y[i]) * (load(dy[i]) - mean));
 }
 
-// Element i of `[texts, tokens, parts * heads * size]`, for the two kernels below.
+// Element i of `[texts, tokens, features]`, for the two kernels below. The features
+// are `heads` times `size` for the first part, then `shared` times for each other.
 struct HeadIndex {
     unsigned part, text, matrix, token, feature;
-    __device__ HeadIndex(unsigned i, unsigned parts, unsigned tokens, unsigned heads, unsigned size) {
-        unsigned head = i / size, row = head / heads, all = row / parts;
+    __device__ HeadIndex(unsigned i, unsigned parts, unsigned tokens, unsigned heads, unsigned shared,
+                         unsigned size) {
+        unsigned row = heads + (parts - 1) * shared, head = i / size % row, all = i / size / row;
         feature = i % size;
-        part = row % parts;
         token = all % tokens;
         text = all / tokens;
-        matrix = text * heads + head % heads;
+        part = head < heads ? 0 : 1 + (head - heads) / shared;
+        matrix = part ? text * shared + (head - heads) % shared : text * heads + head;
     }
 };
 
@@ -464,16 +466,17 @@ __device__ float rotate(float x, float other, unsigned feature, unsigned size, d
     return feature % 2 ? x * cosf(angle) + other * sinf(angle) : x * cosf(angle) - other * sinf(angle);
 }
 
-// Turns each part into `[texts * heads, tokens, size]`. All but the first have
+// Turns each part into `[texts * heads, tokens, size]`, with `shared` in place of
+// `heads` for all but the first. All but the first have
 // room for `room` tokens. With `steps`, texts start at their place there, and
 // tokens they do not have are left out. A full text goes on in place of its oldest
 // token. If `base` is not 0, the first two parts get rotary positions.
 extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n, unsigned parts,
-                                       unsigned tokens, unsigned heads, unsigned size,
-                                       unsigned room, const Step* steps, float base) {
+                                       unsigned tokens, unsigned heads, unsigned shared,
+                                       unsigned size, unsigned room, const Step* steps, float base) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    HeadIndex at(i, parts, tokens, heads, size);
+    HeadIndex at(i, parts, tokens, heads, shared, size);
     T* y = at.part == 0 ? a : at.part == 1 ? b : c;
     unsigned rows = tokens, row = at.token, position = at.token;
     if (steps) position += steps[at.text].place;
@@ -493,11 +496,11 @@ extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n,
 // The opposite. With `base`, it turns the first two parts back, which is also what
 // their gradients need.
 extern "C" __global__ void join_heads(T* y, const T* a, const T* b, const T* c, unsigned n,
-                                      unsigned parts, unsigned tokens, unsigned heads, unsigned size,
-                                      float base) {
+                                      unsigned parts, unsigned tokens, unsigned heads,
+                                      unsigned shared, unsigned size, float base) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    HeadIndex at(i, parts, tokens, heads, size);
+    HeadIndex at(i, parts, tokens, heads, shared, size);
     const T* x = at.part == 0 ? a : at.part == 1 ? b : c;
     x += ((size_t)at.matrix * tokens + at.token) * size;
     T value = x[at.feature];

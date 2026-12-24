@@ -131,6 +131,11 @@ impl Config {
         }
         Ok(config)
     }
+
+    /// Features of the query, key and value of a token.
+    fn qkv(&self) -> usize {
+        self.width + 2 * self.kv_heads * self.width / self.heads
+    }
 }
 
 /// The weights in a file, with checked shapes.
@@ -159,21 +164,18 @@ impl Weights<'_> {
     }
 
     /// One matrix that computes queries, keys and values, as [`Attention`] takes
-    /// them. That differs from the file in two ways:
+    /// them.
     ///
-    /// - Rotary positions turn pairs of features. In the file, the partner of a
-    ///   feature is half a head away, here it is the next one. So the rows of a head
-    ///   for queries and keys change places.
-    /// - There are as many heads for keys and values as for queries, so shared ones
-    ///   are repeated.
+    /// Rotary positions turn pairs of features. In the file, the partner of a feature
+    /// is half a head away, here it is the next one. So the rows of a head for queries
+    /// and keys change places.
     fn qkv<T: Number>(&self, layer: &str, c: &Config) -> Result<Buffer<T>> {
         let size = c.width / c.heads;
-        let mut all = Vec::with_capacity(3 * c.width * c.width);
+        let mut all = Vec::with_capacity(c.qkv() * c.width);
         for (part, heads) in [("q", c.heads), ("k", c.kv_heads), ("v", c.kv_heads)] {
             let name = format!("{layer}.self_attn.{part}_proj");
             let values = self.values(&name, &[heads * size, c.width])?;
-            for head in 0..c.heads {
-                let head = head * heads / c.heads;
+            for head in 0..heads {
                 for i in 0..size {
                     let row = match part {
                         "v" => i,
@@ -222,7 +224,7 @@ struct Model<'s, T> {
     state: Buffer<T>,
     normed: Buffer<T>,
     mixed: Buffer<T>,
-    /// `[tokens, 3 * width]`
+    /// `[tokens, config.qkv()]`
     projected: Buffer<T>,
     /// `[tokens, hidden]`
     wide: [Buffer<T>; 3],
@@ -266,7 +268,7 @@ impl<'s, T: Number> Model<'s, T> {
             })
         };
         let attention = Attention::new(s, c.heads, [batch, context, c.width])?;
-        let attention = attention.with_rotary(c.rotary)?;
+        let attention = attention.with_kv_heads(c.kv_heads)?.with_rotary(c.rotary)?;
         let n = batch * context;
         let room = |features: usize| Buffer::zeroed(s, n * features);
         Ok(Model {
@@ -288,7 +290,7 @@ impl<'s, T: Number> Model<'s, T> {
             state: room(c.width)?,
             normed: room(c.width)?,
             mixed: room(c.width)?,
-            projected: room(3 * c.width)?,
+            projected: room(c.qkv())?,
             wide: [room(c.hidden)?, room(c.hidden)?, room(c.hidden)?],
             scores: Buffer::zeroed(s, batch * c.vocab)?,
             config: c,
@@ -330,13 +332,13 @@ impl<'s, T: Number> Model<'s, T> {
                 TensorRef::new(&self.state, &all)?,
                 TensorMut::new(normed, &all)?,
             )?;
-            let shape = [3 * c.width, c.width];
+            let shape = [c.qkv(), c.width];
             linear(blas, &layer.qkv, shape, normed, n, 0.0, &mut self.projected)?;
             self.attention.extend(
                 nn,
                 blas,
                 i,
-                TensorRef::new(&self.projected, &[texts, tokens, 3 * c.width])?,
+                TensorRef::new(&self.projected, &[texts, tokens, c.qkv()])?,
                 TensorMut::new(&mut self.mixed, &[texts, tokens, c.width])?,
                 &mut self.cache,
             )?;

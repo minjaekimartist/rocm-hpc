@@ -60,7 +60,8 @@ pub struct Attention<T> {
 #[derive(Debug)]
 pub struct AttentionState<T> {
     sizes: Sizes,
-    /// `[texts * heads, tokens, width / heads]`, and the same for the others.
+    /// `[texts * heads, tokens, width / heads]`, and the same for the others, but
+    /// with as many heads as they have.
     q: Buffer<T>,
     k: Buffer<T>,
     v: Buffer<T>,
@@ -119,7 +120,7 @@ pub struct KvCache<T> {
 
 #[derive(Debug)]
 struct CacheLayer<T> {
-    /// `[batch * heads, room for tokens, width / heads]`
+    /// `[batch * shared heads, room for tokens, width / heads]`
     k: Buffer<T>,
     v: Buffer<T>,
     /// Whether it still has to do the current step.
@@ -130,6 +131,9 @@ struct CacheLayer<T> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Sizes {
     heads: usize,
+    /// Heads for keys, and for values. Each is for the same number of neighboring
+    /// heads for queries.
+    shared: usize,
     batch: usize,
     tokens: usize,
     width: usize,
@@ -140,6 +144,26 @@ struct Sizes {
 impl Sizes {
     fn features(&self) -> usize {
         self.batch * self.tokens * self.width
+    }
+
+    /// Features of the key of each token, and of the value.
+    fn shared_width(&self) -> usize {
+        self.shared * self.size()
+    }
+
+    fn shared_features(&self) -> usize {
+        self.batch * self.tokens * self.shared_width()
+    }
+
+    /// Features of `parts` next to each other, the first of which is for queries or
+    /// the output.
+    fn joined(&self, parts: usize) -> usize {
+        self.width + (parts - 1) * self.shared_width()
+    }
+
+    /// How many heads for queries use the same key.
+    fn group(&self) -> usize {
+        self.heads / self.shared
     }
 
     fn scores(&self) -> usize {
@@ -156,10 +180,10 @@ impl Sizes {
         let &[texts, tokens, features] = qkv else {
             return invalid(format!("{what}: qkv must have 3 dimensions, not {qkv:?}"));
         };
-        if texts > self.batch || tokens > self.tokens || features != 3 * self.width {
+        if texts > self.batch || tokens > self.tokens || features != self.joined(3) {
             return invalid(format!(
                 "{what}: qkv has shape {qkv:?}, expected up to {:?}",
-                [self.batch, self.tokens, 3 * self.width]
+                [self.batch, self.tokens, self.joined(3)]
             ));
         }
         same(&format!("{what} y"), y, &[texts, tokens, self.width])?;
@@ -182,8 +206,8 @@ impl<T: Element + Scalar<Factor = f32>> AttentionState<T> {
         Ok(AttentionState {
             sizes,
             q: Buffer::zeroed(stream, sizes.features())?,
-            k: Buffer::zeroed(stream, sizes.features())?,
-            v: Buffer::zeroed(stream, sizes.features())?,
+            k: Buffer::zeroed(stream, sizes.shared_features())?,
+            v: Buffer::zeroed(stream, sizes.shared_features())?,
             weights: Buffer::zeroed(stream, sizes.scores())?,
             last: None,
         })
@@ -197,8 +221,8 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
         let sizes = attention.sizes;
         let layer = |_| {
             Ok(CacheLayer {
-                k: Buffer::zeroed(stream, sizes.features())?,
-                v: Buffer::zeroed(stream, sizes.features())?,
+                k: Buffer::zeroed(stream, sizes.shared_features())?,
+                v: Buffer::zeroed(stream, sizes.shared_features())?,
                 waiting: false,
             })
         };
@@ -331,6 +355,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         }
         let sizes = Sizes {
             heads,
+            shared: heads,
             batch,
             tokens,
             width,
@@ -370,8 +395,29 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         Ok(self)
     }
 
+    /// Uses fewer heads for keys and values, each for the same number of neighboring
+    /// heads for queries, as in grouped-query attention. A [`KvCache`] then needs
+    /// less memory. `kv_heads` must divide the number of heads.
+    ///
+    /// The key and value of a token become shorter: `kv_heads * width / heads`
+    /// features each. So `qkv` has `width + 2 * kv_heads * width / heads` instead of
+    /// `3 * width`.
+    ///
+    /// Call this before making an [`AttentionState`] or [`KvCache`].
+    pub fn with_kv_heads(mut self, kv_heads: usize) -> Result<Self> {
+        let heads = self.sizes.heads;
+        if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+            return invalid(format!(
+                "attention: {heads} heads cannot share {kv_heads} for keys and values"
+            ));
+        }
+        self.sizes.shared = kv_heads;
+        Ok(self)
+    }
+
     /// Computes `y`, `[texts, tokens, width]`, from `qkv`, `[texts, tokens, 3 * width]`,
-    /// which has the query, key and value of each token after one another.
+    /// which has the query, key and value of each token after one another. With
+    /// [`with_kv_heads`](Self::with_kv_heads), the last two are shorter.
     ///
     /// `nn` and `blas` must use the same stream. `state` keeps what
     /// [`backward`](Self::backward) needs.
@@ -394,7 +440,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
             q, k, v, weights, ..
         } = state;
         nn.split_heads(&sizes, qkv, [&mut *q, &mut *k, &mut *v], None)?;
-        let counts = [texts * sizes.heads, tokens, tokens];
+        let counts = [texts, tokens, tokens];
         let rows = Rows::Same(mask);
         let mixed = &mut self.mixed;
         attend(nn, blas, rows, &sizes, [q, k, v], counts, weights, mixed)?;
@@ -426,28 +472,28 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
                 state.last
             ));
         }
-        let (size, count) = (sizes.size(), texts * sizes.heads);
-        let features = |x| BatchRef::new(x, size, tokens, count);
-        let (q, k, v) = (
-            features(&state.q)?,
-            features(&state.k)?,
-            features(&state.v)?,
-        );
-        let weights = BatchRef::new(&state.weights, tokens, tokens, count)?;
+        // As in `attend`, with all queries that use the same key in one matrix. So
+        // the products also add up what they contribute to its gradient.
+        let (size, count) = (sizes.size(), texts * sizes.shared);
+        let queries = tokens * sizes.group();
+        let q = BatchRef::new(&state.q, size, queries, count)?;
+        let k = BatchRef::new(&state.k, size, tokens, count)?;
+        let v = BatchRef::new(&state.v, size, tokens, count)?;
+        let weights = BatchRef::new(&state.weights, tokens, queries, count)?;
         let scale = scale(size);
 
         nn.split_heads(&sizes, dy, [&mut self.mixed], None)?;
-        let dmixed = features(&self.mixed)?;
-        let dweights = BatchMut::new(&mut self.scores, tokens, tokens, count)?;
+        let dmixed = BatchRef::new(&self.mixed, size, queries, count)?;
+        let dweights = BatchMut::new(&mut self.scores, tokens, queries, count)?;
         blas.gemm_batched(1.0, v.t(), dmixed, 0.0, dweights)?;
         let dv = BatchMut::new(&mut self.v, size, tokens, count)?;
         blas.gemm_batched(1.0, dmixed, weights.t(), 0.0, dv)?;
-        let shape = [count, tokens, tokens];
+        let shape = [texts * sizes.heads, tokens, tokens];
         let y = TensorRef::new(&state.weights, &shape)?;
         let d = TensorMut::new(&mut self.scores, &shape)?;
         nn.softmax_backward_in_place(y, d)?;
-        let dscores = BatchRef::new(&self.scores, tokens, tokens, count)?;
-        let dq = BatchMut::new(&mut self.q, size, tokens, count)?;
+        let dscores = BatchRef::new(&self.scores, tokens, queries, count)?;
+        let dq = BatchMut::new(&mut self.q, size, queries, count)?;
         blas.gemm_batched(scale, k, dscores, 0.0, dq)?;
         let dk = BatchMut::new(&mut self.k, size, tokens, count)?;
         blas.gemm_batched(scale, q, dscores.t(), 0.0, dk)?;
@@ -458,7 +504,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
     /// new tokens to the cache, and computes the output `y` for only those. They see
     /// themselves and all earlier tokens of their text.
     ///
-    /// `qkv` has the shape `[texts, tokens, 3 * width]`, where `tokens` is the most
+    /// `qkv` is like for [`forward`](Self::forward), `[texts, tokens, 3 * width]`, where `tokens` is the most
     /// that any text adds. Texts with fewer have theirs first, and get an output of 0
     /// for the rest.
     ///
@@ -497,7 +543,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
         }
         let (q, steps) = (&mut self.q, &cache.steps);
         nn.split_heads(&sizes, qkv, [&mut *q, &mut *k, &mut *v], Some(steps))?;
-        let counts = [texts * sizes.heads, tokens, all];
+        let counts = [texts, tokens, all];
         let (weights, mixed) = (&mut self.scores, &mut self.mixed);
         let rows = Rows::PerText(steps);
         attend(nn, blas, rows, &sizes, [q, k, v], counts, weights, mixed)?;
@@ -537,29 +583,31 @@ fn attend<T: Element + Scalar<Factor = f32>>(
     rows: Rows<'_>,
     sizes: &Sizes,
     [q, k, v]: [&Buffer<T>; 3],
-    [count, queries, keys]: [usize; 3],
+    [texts, queries, keys]: [usize; 3],
     weights: &mut Buffer<T>,
     mixed: &mut Buffer<T>,
 ) -> Result<()> {
     // `blas` is column-major, so a head has one column per token, and the weights
-    // one per query.
-    let size = sizes.size();
+    // one per query. Heads that use the same key are next to each other, so their
+    // queries are the columns of one matrix.
+    let (size, count) = (sizes.size(), texts * sizes.shared);
+    let columns = queries * sizes.group();
     let stride = match rows {
         Rows::Same(_) => keys * size,
         Rows::PerText(_) => sizes.tokens * size,
     };
-    let q = BatchRef::new(q, size, queries, count)?;
+    let q = BatchRef::new(q, size, columns, count)?;
     let k = BatchRef::with_layout(k, 0, size, keys, size, stride, count)?;
     let v = BatchRef::with_layout(v, 0, size, keys, size, stride, count)?;
-    let scores = BatchMut::new(weights, keys, queries, count)?;
+    let scores = BatchMut::new(weights, keys, columns, count)?;
     blas.gemm_batched(scale(size), k.t(), q, 0.0, scores)?;
-    let scores = TensorMut::new(weights, &[count, queries, keys])?;
+    let scores = TensorMut::new(weights, &[texts * sizes.heads, queries, keys])?;
     match rows {
         Rows::Same(mask) => nn.softmax_in_place(mask, scores)?,
         Rows::PerText(steps) => nn.softmax_per_text(sizes, scores, steps)?,
     }
-    let weights = BatchRef::new(weights, keys, queries, count)?;
-    let mixed = BatchMut::new(mixed, size, queries, count)?;
+    let weights = BatchRef::new(weights, keys, columns, count)?;
+    let mixed = BatchMut::new(mixed, size, columns, count)?;
     blas.gemm_batched(1.0, v, weights, 0.0, mixed)
 }
 
@@ -572,8 +620,9 @@ fn same_stream(nn: &Nn<'_>, blas: &Blas<'_>) -> Result<()> {
 }
 
 impl Nn<'_> {
-    /// Moves each part of `x`, `[texts, tokens, parts * width]`, to a buffer of its
-    /// own as `[texts * heads, tokens, width / heads]`.
+    /// Moves each part of `x`, `[texts, tokens, features]`, to a buffer of its own as
+    /// `[texts * heads, tokens, width / heads]`. All but the first have the heads for
+    /// keys and values.
     ///
     /// With `steps`, from a [`KvCache`], all but the first have room for all tokens,
     /// each text starts at its place, and tokens it does not have are left out.
@@ -594,11 +643,14 @@ impl Nn<'_> {
         } else {
             tokens
         };
-        assert!(features == PARTS * sizes.width);
+        assert!(features == sizes.joined(PARTS));
         assert!(steps.is_none_or(|s| 2 * texts <= s.len()));
-        let rows = |i| if i == 0 { tokens } else { room };
         for (i, to) in to.iter().enumerate() {
-            assert!(texts * rows(i) * sizes.width <= to.len());
+            let each = match i {
+                0 => tokens * sizes.width,
+                _ => room * sizes.shared_width(),
+            };
+            assert!(texts * each <= to.len());
         }
         if let Some(steps) = steps {
             self.uses(&[steps.memory()])?;
@@ -626,6 +678,7 @@ impl Nn<'_> {
                     PARTS as u32,
                     tokens as u32,
                     sizes.heads as u32,
+                    sizes.shared as u32,
                     sizes.size() as u32,
                     room as u32,
                     steps.map_or(0, |s| s.raw() as u64),
@@ -635,15 +688,15 @@ impl Nn<'_> {
         }
     }
 
-    /// Sets the texts that start in this step to 0 in `x`, `[batch * heads, tokens,
-    /// width / heads]`.
+    /// Sets the texts that start in this step to 0 in `x`, `[batch * shared heads,
+    /// tokens, width / heads]`.
     fn clear_starting<T: Element>(
         &mut self,
         sizes: &Sizes,
         x: &mut Buffer<T>,
         steps: &Buffer<u32>,
     ) -> Result<()> {
-        let count = sizes.features();
+        let count = sizes.shared_features();
         assert!(count <= x.len() && 2 * sizes.batch <= steps.len());
         self.uses(&[x.memory(), steps.memory()])?;
         let kernel = self.kernels::<T>()?.clear_starting;
@@ -656,7 +709,7 @@ impl Nn<'_> {
                 (
                     x.raw() as u64,
                     count as u32,
-                    (sizes.tokens * sizes.width) as u32,
+                    (sizes.tokens * sizes.shared_width()) as u32,
                     steps.raw() as u64,
                 ),
             )
@@ -701,12 +754,19 @@ impl Nn<'_> {
         from: [&Buffer<T>; PARTS],
         y: TensorMut<'_, T>,
     ) -> Result<()> {
-        let &[_, tokens, features] = y.shape() else {
+        let &[texts, tokens, features] = y.shape() else {
             unreachable!("checked by the caller")
         };
         let count = y.shape.count();
-        assert!(features == PARTS * sizes.width);
-        assert!(from.iter().all(|b| count / PARTS <= b.len()));
+        assert!(features == sizes.joined(PARTS));
+        for (i, from) in from.iter().enumerate() {
+            let width = if i == 0 {
+                sizes.width
+            } else {
+                sizes.shared_width()
+            };
+            assert!(texts * tokens * width <= from.len());
+        }
         self.uses(&[y.memory])?;
         self.uses(&from.map(|b| b.memory()))?;
         let kernel = self.kernels::<T>()?.join_heads;
@@ -727,6 +787,7 @@ impl Nn<'_> {
                     PARTS as u32,
                     tokens as u32,
                     sizes.heads as u32,
+                    sizes.shared as u32,
                     sizes.size() as u32,
                     base,
                 ),
