@@ -522,6 +522,8 @@ pub(super) mod sealed {
         /// Brings the squares of the smallest numbers, and with its inverse those of the
         /// largest, to where they neither underflow nor overflow.
         const LARGE_SCALE: f64;
+        /// 2 to the power of this, and its inverse, are normal numbers.
+        const LARGEST_POWER: f64;
         fn from_double(x: f64) -> Self;
         fn to_double(self) -> f64;
     }
@@ -529,6 +531,7 @@ pub(super) mod sealed {
         const ROUNDING: f64 = f32::EPSILON as f64;
         const SMALL_LENGTH: f64 = 1.0 / (1u64 << 50) as f64;
         const LARGE_SCALE: f64 = (1u128 << 80) as f64;
+        const LARGEST_POWER: f64 = 126.0;
         fn from_double(x: f64) -> Self {
             x as f32
         }
@@ -541,6 +544,7 @@ pub(super) mod sealed {
         // 2 to the power of -400 and 600.
         const SMALL_LENGTH: f64 = f64::from_bits((1023 - 400) << 52);
         const LARGE_SCALE: f64 = f64::from_bits((1023 + 600) << 52);
+        const LARGEST_POWER: f64 = 1022.0;
         fn from_double(x: f64) -> Self {
             x
         }

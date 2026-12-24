@@ -961,3 +961,75 @@ fn svd_of_falling_columns() {
     check_svd::<f32>(&s, &mut blas, "falling", &a);
     check_svd::<f64>(&s, &mut blas, "falling", &a);
 }
+
+/// Every column has to be at a right angle to what is left, however small it is.
+fn least_squares_of_sizes<T: Num>(sizes: &[f64]) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (m, n) in [(30, 30), (60, 20), (300, 100)] {
+        let base = Mat::random::<T>(m, n, 5);
+        let mixed = |c: usize| sizes[c * 7 % sizes.len()];
+        let mut cases = vec![base.clone().map(|_, c, x| x * mixed(c))];
+        cases.extend(sizes.iter().map(|by| base.clone().map(|_, _, x| x * by)));
+        for (i, a) in cases.into_iter().enumerate() {
+            let a = a.map(|_, _, x| T::new(x).get());
+            let b = Mat::random::<T>(m, 2, 6);
+            let (mut ga, mut x) = (Gpu::<T>::new(&s, &a), Gpu::<T>::new(&s, &b));
+            least_squares(&mut blas, ga.view(), x.view()).unwrap();
+            let x = x.read(&s);
+            // With columns of about the same size, so that no error hides behind others.
+            let length = |c: usize| a.x[c * m..][..m].iter().fold(0.0, |l: f64, x| l.hypot(*x));
+            let even = a.clone().map(|_, c, v| v / length(c));
+            let y = Mat {
+                rows: n,
+                cols: 2,
+                x: vec![0.0; n * 2],
+            };
+            let y = y.map(|r, c, _| x.at(r, c) * length(r));
+            let left = even.t().times(&even.times(&y).minus(&b)).largest();
+            let limit = 20.0 * <T as Num>::EPS * m as f64 * (1.0 + y.largest());
+            assert!(left <= limit, "{m}x{n} case {i}: {left}, more than {limit}");
+        }
+    }
+}
+
+#[test]
+fn least_squares_of_any_size() {
+    least_squares_of_sizes::<f32>(&[1.0, 1e-18, 1e-21, 1e-24, 1e-30, 1e19, 1e25]);
+    least_squares_of_sizes::<f64>(&[1.0, 1e-150, 1e-160, 1e-200, 1e155, 1e200]);
+}
+
+/// Eigenvalues grow with the matrix, also where squares underflow or overflow.
+fn eigen_of_sizes<T: Num>(sizes: &[f64]) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let r = Mat::random::<T>(70, 70, 9);
+    let mut solve = |by: f64| {
+        let a = r.clone().map(|i, j, _| r.at(i.max(j), i.min(j)) * by);
+        let mut v = Gpu::<T>::new(&s, &a);
+        let values = s.read(&eigenvectors(&mut blas, v.view()).unwrap()).unwrap();
+        let v = v.read(&s);
+        let error = v
+            .t()
+            .times(&v)
+            .map(|r, c, x| if r == c { x - 1.0 } else { x })
+            .largest();
+        assert!(
+            error <= 200.0 * <T as Num>::EPS,
+            "{by}: not orthogonal: {error}"
+        );
+        values.into_iter().map(|x| x.get() / by).collect::<Vec<_>>()
+    };
+    let right = solve(1.0);
+    for &by in sizes {
+        for (x, y) in solve(by).iter().zip(&right) {
+            assert!((x - y).abs() <= 1e3 * <T as Num>::EPS, "{by}: {x}, not {y}");
+        }
+    }
+}
+
+#[test]
+fn eigenvalues_of_any_size() {
+    eigen_of_sizes::<f32>(&[1e-30, 1e-21, 1e-18, 1e18, 1e25, 1e35]);
+    eigen_of_sizes::<f64>(&[1e-280, 1e-200, 1e-155, 1e155, 1e200, 1e280]);
+}

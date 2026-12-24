@@ -170,8 +170,8 @@ impl<'a, T: Real> Cholesky<'a, T> {
 /// distance. Overwrites `a`, and `b` also if there is an error.
 ///
 /// Returns [`Error::Singular`] if a column of `a` is exactly a combination of others,
-/// so that there are many solutions. Rounding errors can hide that. [`Svd::solve`] is
-/// slower, and handles both.
+/// so that there are many solutions. Rounding errors can hide that, and the solution
+/// is then huge, infinite or NaN. [`Svd::solve`] is slower, and handles both. Columns may be of very different sizes.
 pub fn least_squares<T: Real>(
     blas: &mut Blas<'_>,
     a: MatMut<'_, T>,
@@ -187,17 +187,62 @@ pub fn least_squares<T: Real>(
     let [m, n, count, lda, ldb] = [int(rows)?, int(cols)?, int(count)?, int(a.ld)?, int(b.ld)?];
     a.memory.use_on(blas.stream())?;
     b.memory.use_on(blas.stream())?;
+    if n == 0 || count == 0 {
+        return Ok(());
+    }
+    // Columns of length 1 instead, because rocSOLVER goes wrong when the squares of
+    // small ones underflow. With a * scales * y = b, the solution is x = scales * y.
+    let scales = noise::column_scales(blas, a.view())?;
+    let scales = Buffer::from_slice(blas.stream(), &scales)?;
+    let (left, right) = (
+        rb::rocblas_side::rocblas_side_left,
+        rb::rocblas_side::rocblas_side_right,
+    );
+    call(blas, "rocblas_dgmm", |handle| {
+        // SAFETY: `a` is a valid m x n matrix, with a scale for each column. It may work
+        // in place.
+        unsafe {
+            T::dgmm(
+                handle,
+                right,
+                m,
+                n,
+                a.ptr,
+                lda,
+                scales.as_ptr(),
+                1,
+                a.ptr,
+                lda,
+            )
+        }
+    })?;
     let info = factor(blas, "rocsolver_gels", n.min(count), |handle, info| {
         // SAFETY: both are valid matrices of these sizes on this device. They are
         // borrowed mutably, so they do not overlap.
         unsafe { T::gels(handle, m, n, count, a.ptr, lda, b.ptr, ldb, info) }
     })?;
-    match info {
-        0 => Ok(()),
-        column => Err(Error::Singular {
-            column: column as usize - 1,
-        }),
+    if info != 0 {
+        return Err(Error::Singular {
+            column: info as usize - 1,
+        });
     }
+    call(blas, "rocblas_dgmm", |handle| {
+        // SAFETY: the solution is in the first n rows of `b`.
+        unsafe {
+            T::dgmm(
+                handle,
+                left,
+                n,
+                count,
+                b.ptr,
+                ldb,
+                scales.as_ptr(),
+                1,
+                b.ptr,
+                ldb,
+            )
+        }
+    })
 }
 
 /// The eigenvalues of a symmetric matrix, in ascending order. This waits for the GPU.

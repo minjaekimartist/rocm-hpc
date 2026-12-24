@@ -35,6 +35,11 @@ fn numbers(count: usize, seed: u64) -> impl Iterator<Item = f64> {
     })
 }
 
+/// The length of a vector, without squares that could underflow or overflow.
+fn length(x: impl Iterator<Item = f64>) -> f64 {
+    x.fold(0.0, f64::hypot)
+}
+
 /// How many random vectors to try a matrix with. A single one can happen to be at right
 /// angles to all that matters.
 const TRIES: usize = 8;
@@ -88,8 +93,7 @@ impl<'a, T: Real> Input<'a, T> {
             .map(|x| x.to_double())
             .collect();
         // For random signs, the length of a product is close to that of the matrix.
-        let squares = product.iter().map(|x| x * x).sum::<f64>();
-        let length = (squares / TRIES as f64).sqrt();
+        let length = length(product.iter().copied()) / (TRIES as f64).sqrt();
         let size = length.log2().round().exp2();
         let inverse = T::from_double(1.0 / size).to_double();
         let usable = size > 0.0 && size.is_finite() && inverse.is_finite() && inverse > 0.0;
@@ -158,4 +162,30 @@ impl<'a, T: Real> Input<'a, T> {
         let rebuilt = distance(&times(vectors, &scaled)?, &self.product, 1.0 / size);
         Ok(turned <= limit * (self.a.rows as f64).sqrt() && rebuilt <= limit)
     }
+}
+
+/// Powers of 2 that bring each column of `a` to a length of about 1. Multiplying by them
+/// loses no digits.
+pub(super) fn column_scales<T: Real>(blas: &mut Blas<'_>, a: MatRef<'_, T>) -> Result<Vec<T>> {
+    let ((m, n), stream) = (a.shape(), blas.stream());
+    // The products with random vectors show the length without squares, which could
+    // underflow or overflow.
+    let random = matrix::<T>(blas, m, TRIES, 1.0 / (m as f64).sqrt(), 99)?;
+    let mut products = Buffer::zeroed(stream, n * TRIES)?;
+    let (one, zero) = (T::from_double(1.0), T::from_double(0.0));
+    let to = MatMut::new(&mut products, n, TRIES)?;
+    blas.gemm(one, a.t(), MatRef::new(&random, m, TRIES)?, zero, to)?;
+    let products = stream.read(&products)?;
+    let scale = |column: usize| {
+        let of_column = products[column..].iter().step_by(n);
+        // The random numbers are uniform, with squares of 1/3 on average.
+        let length =
+            length(of_column.map(|x| x.to_double())) * (3.0 * m as f64 / TRIES as f64).sqrt();
+        if length == 0.0 || !length.is_finite() {
+            return one;
+        }
+        let power = -length.log2().round();
+        T::from_double(power.clamp(-T::LARGEST_POWER, T::LARGEST_POWER).exp2())
+    };
+    Ok((0..n).map(scale).collect())
 }
