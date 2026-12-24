@@ -321,6 +321,87 @@ fn triangular<T: Num>() {
     }
 }
 
+/// One system with a large matrix, whose elements are far from 1.
+fn one_system<T: Num>(scales: &[f64]) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [256, 257, 512, 700, 1100] {
+        // Small next to the diagonal, or solutions would grow without limit.
+        let small = 1.0 / (n as f64).sqrt();
+        let a: Vec<C> = wide(&data::<T>(n * n, 1));
+        let a = |r: usize, c: usize| a[r + c * n] * small + if r == c { 2.0 } else { 0.0 };
+        let b = wide(&data::<T>(n, 2));
+        let triangles = [
+            Triangle::Lower,
+            Triangle::UnitLower,
+            Triangle::Upper,
+            Triangle::UnitUpper,
+        ];
+        for (triangle, op) in triangles
+            .into_iter()
+            .flat_map(|t| ["", "t", "h"].map(|op| (t, op)))
+        {
+            let unit = matches!(triangle, Triangle::UnitLower | Triangle::UnitUpper);
+            let lower = matches!(triangle, Triangle::Lower | Triangle::UnitLower);
+            for &by in scales {
+                // With ones on the diagonal, the others must stay small.
+                let by = if unit { 1.0 } else { by };
+                let stored = |r: usize, c: usize| match r.cmp(&c) {
+                    std::cmp::Ordering::Equal if unit => C::new(f64::NAN, 0.0),
+                    std::cmp::Ordering::Less if lower => C::new(f64::NAN, 0.0),
+                    std::cmp::Ordering::Greater if !lower => C::new(f64::NAN, 0.0),
+                    _ => a(r, c) * by,
+                };
+                let ga: Vec<T> = (0..n * n).map(|i| T::new(stored(i % n, i / n))).collect();
+                let ga = Buffer::from_slice(&s, &ga).unwrap();
+                let gb: Vec<T> = b.iter().map(|&x| T::new(x * by)).collect();
+                let mut gb = Buffer::from_slice(&s, &gb).unwrap();
+                let va = MatRef::new(&ga, n, n).unwrap();
+                let va = match op {
+                    "t" => va.t(),
+                    "h" => va.h(),
+                    _ => va,
+                };
+                let vb = MatMut::new(&mut gb, n, 1).unwrap();
+                blas.trsm(Side::Left, triangle, T::new(C::new(-2.0, 1.0)), va, vb)
+                    .unwrap();
+                let x = wide(&s.read(&gb).unwrap());
+                let mut left = vec![C::ZERO; n];
+                for (r, c) in (0..n).flat_map(|c| (0..n).map(move |r| (r, c))) {
+                    let used = if lower { r > c } else { r < c };
+                    let e = match () {
+                        _ if r == c && unit => C::ONE,
+                        _ if r == c || used => a(r, c),
+                        _ => continue,
+                    };
+                    match op {
+                        "t" => left[c] += e * x[r],
+                        "h" => left[c] += e.conj() * x[r],
+                        _ => left[r] += e * x[c],
+                    }
+                }
+                for (left, b) in left.iter().zip(&b) {
+                    let error = (left - b * C::new(-2.0, 1.0)).norm();
+                    assert!(
+                        error < 100.0 * T::EPS,
+                        "{n} {triangle:?} {op} by {by:e}: {error:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_system_single() {
+    one_system::<Complex<f32>>(&[1.0, 1e-28, 1e30]);
+}
+
+#[test]
+fn one_system_double() {
+    one_system::<C>(&[1.0, 1e-290, 1e290]);
+}
+
 macro_rules! both {
     ($($name:ident: $f:ident;)*) => {$(
         mod $name {

@@ -600,6 +600,23 @@ fn large<T: Num>() {
         let lu = Lu::new(&mut blas, view(&mut ga, n, n)).unwrap();
         lu.solve(&mut blas, view(&mut gb, n, 2)).unwrap();
         solves::<T>("lu", &a, &Mat::from_gpu(&s, n, 2, &gb), &b);
+        // One system, with small elements.
+        let by = 1e-28;
+        let (a, b) = (a.map(|_, _, x| x * by), Mat::random(n, 1, 9));
+        let mut ga = a.to_gpu::<T>(&s);
+        let lu = Lu::new(&mut blas, view(&mut ga, n, n)).unwrap();
+        for op in ["", "t", "h"] {
+            let mut x = b.map(|_, _, x| x * by).to_gpu::<T>(&s);
+            let to = view(&mut x, n, 1);
+            let (a, r) = match op {
+                "" => (a.clone(), lu.solve(&mut blas, to)),
+                "t" => (a.t(), lu.solve_transposed(&mut blas, to)),
+                _ => (a.h(), lu.solve_conjugate_transposed(&mut blas, to)),
+            };
+            r.unwrap();
+            let a = a.map(|_, _, x| x / by);
+            solves::<T>(&format!("one {op}"), &a, &Mat::from_gpu(&s, n, 1, &x), &b);
+        }
     }
 }
 

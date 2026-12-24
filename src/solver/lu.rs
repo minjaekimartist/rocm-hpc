@@ -40,6 +40,7 @@ pub(crate) struct Kernels {
     tall_step: Kernel,
     tall_finish: Kernel,
     exchange: Kernel,
+    check_diagonal: Kernel,
 }
 
 impl Kernels {
@@ -66,12 +67,14 @@ impl Kernels {
             tall_step: module.kernel("tall_step")?,
             tall_finish: module.kernel("tall_finish")?,
             exchange: module.kernel("exchange")?,
+            check_diagonal: module.kernel("check_diagonal")?,
         })
     }
 }
 
 /// Factors all of them in place, and waits. Returns the pivots, counted from 1, and for each
-/// matrix 0 or the first column without one.
+/// matrix 0 or the first column without one. For a single matrix, one more element is 0 if the
+/// diagonal of `u` is ordinary, as [`substitute`] needs it.
 ///
 /// # Safety
 /// The matrices must be valid, on the device of `blas`, ready for its stream, and not overlap.
@@ -83,11 +86,11 @@ pub(super) unsafe fn factor<T: Field>(
     let stream = blas.stream();
     let mut pivots = Buffer::<i32>::zeroed(stream, len)?;
     if len == 0 {
-        return Ok((pivots, vec![0; all.count]));
+        return Ok((pivots, vec![0; all.count + 1]));
     }
     let (n, ld, count) = (int(all.n)?, int(all.ld)?, int(all.count)?);
     let stride = all.stride as i64;
-    let mut info = Buffer::<i32>::zeroed(stream, all.count)?;
+    let mut info = Buffer::<i32>::zeroed(stream, all.count + 1)?;
     let (p, i) = (pivots.as_mut_ptr(), info.as_mut_ptr());
     if all.n <= SMALL {
         // SAFETY: guaranteed by the caller, and there is a pivot for each column of each.
@@ -128,6 +131,17 @@ pub(super) unsafe fn factor<T: Field>(
         };
         // SAFETY: guaranteed by the caller, and the buffers have room for all matrices.
         unsafe { lu.factor(0, all.n)? };
+        if all.count == 1 {
+            let args = (all.a as u64, ld, n, i.wrapping_add(1) as u64);
+            // SAFETY: the kernel only reads the diagonal, and `info` has one more element.
+            unsafe {
+                stream.launch(
+                    &lu.kernels.check_diagonal,
+                    Grid::covering(n as u32, 256),
+                    args,
+                )?
+            };
+        }
     }
     let info = stream.read(&info)?;
     Ok((pivots, info.into_iter().map(|i| i as usize).collect()))

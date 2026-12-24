@@ -27,6 +27,8 @@ use std::{
 pub(crate) mod functions;
 mod pieces;
 mod vector;
+#[cfg(feature = "rocsolver")]
+pub(crate) use vector::substitute;
 pub use vector::{Float, Side, Triangle, VecMut, VecRef};
 
 /// A read-only matrix stored **column by column** in a [`Buffer`].

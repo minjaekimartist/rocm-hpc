@@ -1372,3 +1372,41 @@ fn lu_is_right_on_a_busy_gpu() {
         }
     });
 }
+
+/// One right-hand side, for matrices whose elements are far from 1.
+fn lu_of_one_system<T: Num>(scales: &[f64]) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [1, 60, 256, 257, 513, 900] {
+        let (a, b) = (Mat::random::<T>(n, n, 3), Mat::random::<T>(n, 1, 4));
+        for &by in scales {
+            let what = format!("{n} by {by:e}");
+            let mut ga = Gpu::<T>::new(&s, &a.clone().map(|_, _, x| x * by));
+            let lu = Lu::new(&mut blas, ga.view()).unwrap();
+            let gb = b.clone().map(|_, _, x| x * by);
+            let mut x = Gpu::<T>::new(&s, &gb);
+            lu.solve(&mut blas, x.view()).unwrap();
+            solves::<T>(&what, &a, &x.read(&s), &b);
+            let mut x = Gpu::<T>::new(&s, &gb);
+            lu.solve_transposed(&mut blas, x.view()).unwrap();
+            solves::<T>(&what, &a.t(), &x.read(&s), &b);
+            // A batch of one.
+            let mut ga = GpuBatch::<T>::new(&s, &[a.clone().map(|_, _, x| x * by)]);
+            let mut x = GpuBatch::<T>::new(&s, &[gb]);
+            let lu = LuBatch::new(&mut blas, ga.view()).unwrap();
+            assert!(lu.failed().is_empty(), "{what}");
+            lu.solve(&mut blas, x.view()).unwrap();
+            solves::<T>(&what, &a, &x.read(&s)[0], &b);
+        }
+    }
+}
+
+#[test]
+fn lu_of_one_system_f32() {
+    lu_of_one_system::<f32>(&[1.0, 1e-28, 1e30]);
+}
+
+#[test]
+fn lu_of_one_system_f64() {
+    lu_of_one_system::<f64>(&[1.0, 1e-290, 1e290]);
+}

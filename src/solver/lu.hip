@@ -53,6 +53,16 @@ struct Move {
     int from, fill, width;
 };
 
+// Sets `extreme` if an element of the diagonal of `a` is so far from 1 that a product of two could be
+// out of range.
+extern "C" __global__ void check_diagonal(const T* a, int ld, int n, int* extreme) {
+    const Long i = (Long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const REAL large = sizeof(REAL) == 8 ? (REAL)0x1p+500 : (REAL)0x1p+50;
+    const REAL size = size_of(a[i + i * ld]);
+    if (!(size < large && size > 1 / large)) *extreme = 1;
+}
+
 // The threads that search for a pivot.
 #define SEARCHERS 32
 

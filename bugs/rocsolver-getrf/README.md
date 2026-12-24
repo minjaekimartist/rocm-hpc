@@ -1,7 +1,10 @@
 # rocsolver_getrf reports matrices as singular that are not
 
+**Reported to AMD** as ROCm/rocm-libraries#18421.
+
 **Affected:** `rocsolver_<t>getrf` and its batched versions, when they use `getf2_panel_kernel`. Found with
-ROCm 7.1.0. The code is the same in 7.0.0, 7.2.4, and the `therock-7.13` and `therock-10.2` tags.
+ROCm 7.1.0. The code is the same in 7.0.0, 7.2.4, the `therock-7.13` and `therock-10.2` tags, and in `develop`
+on 2026-12-24 (e8ae9ecedf). We only ran 7.1.0.
 
 **Effect:** the kernel does not always pick the largest pivot. For matrices with many zeros, it can pick a
 zero and report the matrix as singular (`info > 0`). For others, elements of L are larger than 1, so results
@@ -29,7 +32,8 @@ Matrices reported as singular, of 100:
 | 200 | 83 | 0 |
 | 400 | 88 | 0 |
 
-The 64-bit version does not use this kernel.
+The 64-bit version does not use this kernel. ROCm/rocm-libraries#15967 would change that, so it would then give
+wrong pivots too.
 
 ## Cause
 

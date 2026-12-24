@@ -45,7 +45,7 @@ impl<'a, T: Field> LuBatch<'a, T> {
         a.first.memory.use_on(blas.stream())?;
         // SAFETY: `a` has valid matrices of this size on this device that do not overlap.
         let (pivots, info) = unsafe { lu::factor(blas, &Matrices::all(&a))? };
-        let failed = (0..info.len()).filter(|&i| info[i] != 0).collect();
+        let failed = (0..a.count).filter(|&i| info[i] != 0).collect();
         Ok(LuBatch {
             factors: a,
             pivots,

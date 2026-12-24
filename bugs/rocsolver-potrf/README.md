@@ -4,6 +4,8 @@
 ROCm 7.1.0. The code is the same in all releases from 7.0.0 to 7.2.4, and in the `therock` tags up to 7.12.
 From 7.13 on, the function has been replaced by one without this problem.
 
+**Already known to AMD:** ROCm/TheRock#9292 describes the same problem. We added these results there. ROCm/rocm-libraries#17754 would fix it in 7.2.
+
 **Effect:** wrong factors, usually with `info = 0`, so nothing shows that they are wrong.
 
 ## Cause

@@ -4,7 +4,7 @@ use super::*;
 
 /// Element types of vectors, and of triangular systems: `f32`, `f64`, and [`Complex`]
 /// numbers of them.
-pub trait Float: Scalar<Factor = Self> + sealed::Vectors {
+pub trait Float: Scalar<Factor = Self> + sealed::Vectors + std::ops::Neg<Output = Self> {
     /// Type of lengths: `f32` or `f64`.
     type Real: Float<Real = Self::Real>;
 }
@@ -366,6 +366,8 @@ impl Blas<'_> {
                 Side::Right => Error::ShapeMismatch { a: b, b: a, c: b },
             });
         }
+        let one_system = matches!(side, Side::Left) && b.cols == 1;
+        let unit = matches!(triangle, Triangle::UnitLower | Triangle::UnitUpper);
         let side = match side {
             Side::Left => rb::rocblas_side::rocblas_side_left,
             Side::Right => rb::rocblas_side::rocblas_side_right,
@@ -380,12 +382,117 @@ impl Blas<'_> {
         };
         let op = a.op()?;
         let [m, n, lda, ldb] = [b.rows, b.cols, a.ld, b.ld].map(|v| v as i64);
+        let bytes = bytemuck::bytes_of(&alpha);
+        if one_system && !unit && b.rows > safe::<T>() && bytes.iter().any(|&b| b != 0) {
+            let one = T::ONE.expect("exists for these types");
+            // SAFETY: see `axpy`. The triangle is on the left, so `a` has `m` rows.
+            return self.call("rocblas_trsv", &[a.memory, b.memory], |h| unsafe {
+                if bytes != bytemuck::bytes_of(&one) {
+                    let status = T::scal(h, m, &alpha, b.ptr, 1);
+                    if status != rb::rocblas_status::rocblas_status_success {
+                        return status;
+                    }
+                }
+                substitute(h, part, op, diagonal, b.rows, a.ptr, a.ld, b.ptr, false)
+            });
+        }
         // SAFETY: see `axpy`.
         self.call("rocblas_trsm", &[a.memory, b.memory], |h| unsafe {
             T::trsm(
                 h, side, part, op, diagonal, m, n, &alpha, a.ptr, lda, b.ptr, ldb,
             )
         })
+    }
+}
+
+/// The largest triangle that `rocblas_trsv` always solves right. See [`substitute`].
+fn safe<T>() -> usize {
+    if size_of::<T>() > 8 { 128 } else { 256 }
+}
+
+/// Queues solving `op(a) * y = x` for one vector, in place of `x`.
+///
+/// `rocblas_trsv` of ROCm 7.1 multiplies elements of the diagonal with each other, from 328 rows
+/// on, or 168 for `Complex<f64>`. If they are far from 1, that is too large or too small for the
+/// type, and the result is infinite or just wrong: beyond 1e19 or 1e-19 in `f32`, and 1e154 or
+/// 1e-154 in `f64`. `rocblas_trsm` uses it for a single column. So unless the diagonal is known to
+/// be `ordinary`, this only solves with small triangles, and multiplies with the rest. That
+/// takes longer.
+///
+/// # Safety
+/// As for `rocblas_trsv`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn substitute<T: Float>(
+    h: rb::rocblas_handle,
+    part: rb::rocblas_fill,
+    op: rb::rocblas_operation,
+    diagonal: rb::rocblas_diagonal,
+    n: usize,
+    a: *const T,
+    ld: usize,
+    x: *mut T,
+    ordinary: bool,
+) -> rb::rocblas_status {
+    if ordinary || n <= safe::<T>() {
+        // SAFETY: guaranteed by the caller.
+        return unsafe { T::trsv(h, part, op, diagonal, n as i64, a, ld as i64, x, 1) };
+    }
+    let k = n.div_ceil(2 * safe::<T>()) * safe::<T>();
+    let lower = part == rb::rocblas_fill::rocblas_fill_lower;
+    let plain = op == rb::rocblas_operation::rocblas_operation_none;
+    let one = T::ONE.expect("exists for these types");
+    let minus = -one;
+    let ends = [(0, k), (k, n - k)];
+    // The elements off the diagonal, next to the first part or above the second.
+    let (rows, cols, corner) = if lower {
+        (n - k, k, k)
+    } else {
+        (k, n - k, k * ld)
+    };
+    let (first, second) = if lower == plain {
+        (ends[0], ends[1])
+    } else {
+        (ends[1], ends[0])
+    };
+    // SAFETY: guaranteed by the caller, and all parts are inside of `a` and `x`.
+    unsafe {
+        let solve = |(at, len): (usize, usize)| {
+            substitute(
+                h,
+                part,
+                op,
+                diagonal,
+                len,
+                a.add(at + at * ld),
+                ld,
+                x.add(at),
+                false,
+            )
+        };
+        let status = solve(first);
+        if status != rb::rocblas_status::rocblas_status_success {
+            return status;
+        }
+        let (from, to) = (x.add(first.0).cast_const(), x.add(second.0));
+        let (rows, cols, ld) = (rows as i64, cols as i64, ld as i64);
+        let status = T::gemv(
+            h,
+            op,
+            rows,
+            cols,
+            &minus,
+            a.add(corner),
+            ld,
+            from,
+            1,
+            &one,
+            to,
+            1,
+        );
+        if status != rb::rocblas_status::rocblas_status_success {
+            return status;
+        }
+        solve(second)
     }
 }
 
@@ -410,5 +517,8 @@ mod sealed {
              diagonal: rb::rocblas_diagonal, m: i64, n: i64, alpha: *const Self,
              a: *const Self, lda: i64, b: *mut Self, ldb: i64)
             = rb::rocblas_strsm_64, rb::rocblas_dtrsm_64, rb::rocblas_ctrsm_64, rb::rocblas_ztrsm_64;
+        trsv(part: rb::rocblas_fill, op: rb::rocblas_operation, diagonal: rb::rocblas_diagonal,
+             n: i64, a: *const Self, lda: i64, x: *mut Self, dx: i64)
+            = rb::rocblas_strsv_64, rb::rocblas_dtrsv_64, rb::rocblas_ctrsv_64, rb::rocblas_ztrsv_64;
     }
 }

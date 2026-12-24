@@ -29,7 +29,7 @@
 
 use crate::{
     Buffer,
-    blas::{BatchMut, Blas, Complex, Float, MatMut},
+    blas::{BatchMut, Blas, Complex, Float, MatMut, substitute},
     error::{Error, Result, check_blas},
     sys::{rocblas as rb, rocsolver::rocblas_evect},
 };
@@ -71,6 +71,8 @@ impl Real for f64 {}
 pub struct Lu<'a, T> {
     factors: MatMut<'a, T>,
     pivots: Buffer<i32>,
+    /// Whether `substitute` may take the fast way for the upper triangle.
+    ordinary: bool,
 }
 
 impl<'a, T: Field> Lu<'a, T> {
@@ -85,7 +87,11 @@ impl<'a, T: Field> Lu<'a, T> {
         // SAFETY: `a` is a valid matrix of this size on this device.
         let (pivots, info) = unsafe { lu::factor(blas, &Matrices::one(&a)?)? };
         match info[0] {
-            0 => Ok(Lu { factors: a, pivots }),
+            0 => Ok(Lu {
+                factors: a,
+                pivots,
+                ordinary: info[1] == 0,
+            }),
             column => Err(Error::Singular { column: column - 1 }),
         }
     }
@@ -122,11 +128,61 @@ impl<'a, T: Field> Lu<'a, T> {
             memory.use_on(blas.stream())?;
         }
         let pivots = self.pivots.raw().cast_const();
+        if count == 1 {
+            // Not `getrs`, see `substitute`.
+            return call(blas, "rocsolver_laswp", |handle| {
+                // SAFETY: as below. There are `n` pivots.
+                unsafe { self.solve_one(handle, op, n, b.ptr, ldb) }
+            });
+        }
         call(blas, "rocsolver_getrs", |handle| {
             // SAFETY: the factors and pivots are from `getrf`, which only `new` can
             // write here. `b` has as many rows, and all are on this device.
             unsafe { T::getrs(handle, op, n, count, a.ptr, lda, pivots, b.ptr, ldb) }
         })
+    }
+
+    /// Queues solving a system for one vector `x`, with `n` > 0 elements.
+    ///
+    /// # Safety
+    /// As for `rocsolver_getrs`.
+    unsafe fn solve_one(
+        &self,
+        handle: rb::rocblas_handle,
+        op: rb::rocblas_operation,
+        n: i32,
+        x: *mut T,
+        ldx: i32,
+    ) -> rb::rocblas_status {
+        let (a, pivots) = (&self.factors, self.pivots.raw().cast_const());
+        let l = (LOWER, rb::rocblas_diagonal::rocblas_diagonal_unit, true);
+        let u = (
+            rb::rocblas_fill::rocblas_fill_upper,
+            rb::rocblas_diagonal::rocblas_diagonal_non_unit,
+            self.ordinary,
+        );
+        // a = p * l * u, and its transpose is uᵀ * lᵀ * pᵀ.
+        let plain = op == rb::rocblas_operation::rocblas_operation_none;
+        let steps = if plain { [l, u] } else { [u, l] };
+        // SAFETY: guaranteed by the caller. A step of -1 exchanges the rows back.
+        unsafe {
+            let exchange = |step| T::laswp(handle, 1, x, ldx, 1, n, pivots, step);
+            let mut status = rb::rocblas_status::rocblas_status_success;
+            if plain {
+                status = exchange(1);
+            }
+            for (part, diagonal, ordinary) in steps {
+                if status == rb::rocblas_status::rocblas_status_success {
+                    status = substitute(
+                        handle, part, op, diagonal, n as usize, a.ptr, a.ld, x, ordinary,
+                    );
+                }
+            }
+            if !plain && status == rb::rocblas_status::rocblas_status_success {
+                status = exchange(-1);
+            }
+            status
+        }
     }
 }
 
@@ -431,6 +487,9 @@ mod sealed {
               p: *const i32, b: *mut Self, ldb: i32)
             = rs::rocsolver_sgetrs, rs::rocsolver_dgetrs, rs::rocsolver_cgetrs,
               rs::rocsolver_zgetrs;
+        laswp(n: i32, a: *mut Self, lda: i32, first: i32, last: i32, p: *const i32, dp: i32)
+            = rs::rocsolver_slaswp, rs::rocsolver_dlaswp, rs::rocsolver_claswp,
+              rs::rocsolver_zlaswp;
         potrs(part: rb::rocblas_fill, n: i32, count: i32, a: *mut Self, lda: i32,
               b: *mut Self, ldb: i32)
             = rs::rocsolver_spotrs, rs::rocsolver_dpotrs, rs::rocsolver_cpotrs,
