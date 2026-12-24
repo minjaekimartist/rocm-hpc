@@ -20,12 +20,14 @@ mod attention;
 mod backward;
 mod checkpoint;
 mod sequence;
+mod tensor_file;
 mod train;
 #[cfg(feature = "rocblas")]
 pub use attention::{Attention, AttentionState, KvCache, RotaryScaling};
 pub use backward::{BatchNormTrain, ConvGrads, NormGrads};
 pub use checkpoint::Checkpoint;
 pub use sequence::Mask;
+pub use tensor_file::TensorFile;
 pub use train::{Adam, GradMut, IGNORE, Param, Sgd};
 
 /// Tensor element types: `f32`, [`f16`](struct@f16) and [`bf16`].

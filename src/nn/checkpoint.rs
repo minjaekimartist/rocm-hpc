@@ -1,7 +1,7 @@
 //! Saving and resuming training.
 
 use super::{train::State, *};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::{Dtype, tensor::TensorView};
 use std::{
     collections::BTreeMap,
     fmt::Display,
@@ -17,7 +17,8 @@ use std::{
 /// precision, so a [`Param`] of one type can be loaded into one of another.
 ///
 /// Published models in this format work as well. See
-/// [`values`](Self::values) and [`shape`](Self::shape).
+/// [`values`](Self::values) and [`shape`](Self::shape). For large ones, [`TensorFile`]
+/// needs less memory.
 ///
 /// ```no_run
 /// # use hpc::{*, nn::*};
@@ -194,46 +195,32 @@ impl Checkpoint {
     /// Reads a file that [`write`](Self::write) or another tool made. Values can be
     /// `f32`, `f16` or `bf16`.
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let error = |e: &dyn Display| Error::Checkpoint(format!("{}: {e}", path.display()));
-        let bytes = fs::read(path).map_err(|e| error(&e))?;
-        let (_, header) = SafeTensors::read_metadata(&bytes).map_err(|e| error(&e))?;
-        let file = SafeTensors::deserialize(&bytes).map_err(|e| error(&e))?;
+        let file = TensorFile::open(path)?;
         let mut checkpoint = Checkpoint {
-            settings: header.metadata().clone().unwrap_or_default(),
+            settings: file.settings(),
             ..Default::default()
         };
-        for (name, tensor) in file.iter() {
-            // The data may not be aligned.
-            let data = tensor.data();
-            let values = match (tensor.dtype(), name.strip_suffix(STEPS)) {
-                (Dtype::F32, _) => bytemuck::pod_collect_to_vec(data),
-                (Dtype::F16, _) => widen::<f16>(data),
-                (Dtype::BF16, _) => widen::<bf16>(data),
-                (Dtype::I32, Some(param)) if data.len() == 4 => {
-                    let steps = bytemuck::pod_read_unaligned(data);
-                    // Adam divides by zero if there were none.
-                    if steps < 1 {
-                        return Err(error(&format!("`{name}` is {steps}")));
-                    }
-                    checkpoint.steps.insert(param.into(), steps);
-                    continue;
+        for name in file.names() {
+            let info = file.info(&name)?;
+            if let (Dtype::I32, [1], Some(param)) =
+                (info.dtype, &info.shape[..], name.strip_suffix(STEPS))
+            {
+                let steps = file.read_i32(info)?;
+                // Adam divides by zero if there were none.
+                if steps < 1 {
+                    return Err(file.error(&format!("`{name}` is {steps}")));
                 }
-                (ty, _) => return Err(error(&format!("`{name}` has unexpected type {ty:?}"))),
-            };
-            if tensor.shape() != [values.len()] {
-                let shape = tensor.shape().to_vec();
-                checkpoint.shapes.insert(name.into(), shape);
+                checkpoint.steps.insert(param.into(), steps);
+                continue;
             }
-            checkpoint.values.insert(name.into(), values);
+            let values = file.read(&name)?;
+            if info.shape != [values.len()] {
+                checkpoint.shapes.insert(name.clone(), info.shape.clone());
+            }
+            checkpoint.values.insert(name, values);
         }
         Ok(checkpoint)
     }
-}
-
-fn widen<T: Element>(data: &[u8]) -> Vec<f32> {
-    let values: Vec<T> = bytemuck::pod_collect_to_vec(data);
-    values.into_iter().map(T::to_f32).collect()
 }
 
 fn fail<R>(reason: String) -> Result<R> {

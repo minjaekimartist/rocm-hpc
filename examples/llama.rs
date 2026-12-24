@@ -32,7 +32,7 @@
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    Activation, Attention, Checkpoint, Element, KvCache, Nn, RotaryScaling, TensorMut, TensorRef,
+    Activation, Attention, Element, KvCache, Nn, RotaryScaling, TensorFile, TensorMut, TensorRef,
     bf16, f16,
 };
 use hpc::{Buffer, Device, Stream};
@@ -61,27 +61,10 @@ const ANSWER: usize = 512;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The types all parts need.
-trait Number: Element + Scalar<Factor = f32> + Into<f32> {
-    fn new(x: f32) -> Self;
-}
-
-impl Number for f32 {
-    fn new(x: f32) -> Self {
-        x
-    }
-}
-
-impl Number for f16 {
-    fn new(x: f32) -> Self {
-        f16::from_f32(x)
-    }
-}
-
-impl Number for bf16 {
-    fn new(x: f32) -> Self {
-        bf16::from_f32(x)
-    }
-}
+trait Number: Element + Scalar<Factor = f32> + Into<f32> {}
+impl Number for f32 {}
+impl Number for f16 {}
+impl Number for bf16 {}
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -190,14 +173,15 @@ impl Config {
     }
 }
 
-/// The weights in one or several files, with checked shapes.
+/// The weights in one or several files, with checked shapes. Only reads those that are
+/// asked for, to need little main memory.
 struct Weights<'a> {
     stream: &'a Stream,
-    files: Vec<Checkpoint>,
+    files: Vec<TensorFile>,
 }
 
 impl<'a> Weights<'a> {
-    fn read(stream: &'a Stream, dir: &Path) -> Result<Self> {
+    fn open(stream: &'a Stream, dir: &Path) -> Result<Self> {
         let index = dir.join("model.safetensors.index.json");
         let mut names = BTreeSet::from(["model.safetensors".to_string()]);
         if index.exists() {
@@ -207,29 +191,24 @@ impl<'a> Weights<'a> {
                 .into_values()
                 .collect();
         }
-        let read = |name| Checkpoint::read(dir.join(name));
-        let files = names.iter().map(read).collect::<hpc::Result<_>>()?;
+        let open = |name| TensorFile::open(dir.join(name));
+        let files = names.iter().map(open).collect::<hpc::Result<_>>()?;
         Ok(Weights { stream, files })
     }
 
-    fn values(&self, name: &str, shape: &[usize]) -> Result<&[f32]> {
+    fn values<T: Number>(&self, name: &str, shape: &[usize]) -> Result<Vec<T>> {
         let name = format!("{name}.weight");
-        let file = self.files.iter().find(|f| f.values(&name).is_ok());
+        let file = self.files.iter().find(|f| f.shape(&name).is_ok());
         let file = file.ok_or(format!("there is no `{name}`"))?;
         let found = file.shape(&name)?;
         if found != shape {
             return Err(format!("`{name}` has shape {found:?}, expected {shape:?}").into());
         }
-        Ok(file.values(&name)?)
+        Ok(file.read(&name)?)
     }
 
     fn load<T: Number>(&self, name: &str, shape: &[usize]) -> Result<Buffer<T>> {
-        self.upload(self.values(name, shape)?)
-    }
-
-    fn upload<T: Number>(&self, values: &[f32]) -> Result<Buffer<T>> {
-        let values: Vec<T> = values.iter().map(|&x| T::new(x)).collect();
-        Ok(Buffer::from_slice(self.stream, &values)?)
+        Ok(Buffer::from_slice(self.stream, &self.values(name, shape)?)?)
     }
 
     /// One matrix that computes queries, keys and values, as [`Attention`] takes
@@ -243,7 +222,7 @@ impl<'a> Weights<'a> {
         let mut all = Vec::with_capacity(c.qkv() * c.width);
         for (part, heads) in [("q", c.heads), ("k", c.kv_heads), ("v", c.kv_heads)] {
             let name = format!("{layer}.self_attn.{part}_proj");
-            let values = self.values(&name, &[heads * size, c.width])?;
+            let values = self.values::<T>(&name, &[heads * size, c.width])?;
             for head in 0..heads {
                 for i in 0..size {
                     let row = match part {
@@ -255,7 +234,7 @@ impl<'a> Weights<'a> {
                 }
             }
         }
-        self.upload(&all)
+        Ok(Buffer::from_slice(self.stream, &all)?)
     }
 }
 
@@ -328,7 +307,7 @@ impl<'s, T: Number> Model<'s, T> {
             let json: Value = serde_json::from_slice(&json)?;
             c.ends.extend(ends(&json["eos_token_id"]));
         }
-        let w = Weights::read(s, dir)?;
+        let w = Weights::open(s, dir)?;
         let context = context.min(c.longest);
         let step = context.min(step);
         let layer = |i| -> Result<_> {

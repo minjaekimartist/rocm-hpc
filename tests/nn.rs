@@ -725,6 +725,7 @@ mod backward {
     use super::*;
     use hpc::nn::{
         Adam, BatchNormTrain, Checkpoint, ConvGrads, GradMut, IGNORE, Mask, NormGrads, Param, Sgd,
+        TensorFile,
     };
 
     /// The gradient of `sum(dy * f(x))` with respect to `x`.
@@ -2187,11 +2188,42 @@ mod backward {
         assert_eq!(c.shape("b").unwrap(), [2]);
         assert_eq!(c.shape("c").unwrap(), [1, 1]);
         assert!(c.shape("d").is_err());
+
+        // One at a time, in any type.
+        let one = TensorFile::open(&file.0).unwrap();
+        assert_eq!(one.names(), ["a", "b", "c"]);
+        assert_eq!(one.shape("a").unwrap(), [2, 3]);
+        assert_eq!(one.read::<bf16>("a").unwrap(), a);
+        assert_eq!(one.read::<f32>("a").unwrap(), a.map(bf16::to_f32));
+        let rounded = a.map(|x| f16::from_f32(x.to_f32())); // 1e30 is infinite
+        assert_eq!(one.read::<f16>("a").unwrap(), rounded);
+        assert_eq!(one.read::<f16>("b").unwrap(), b);
+        assert_eq!(one.read::<bf16>("c").unwrap(), [bf16::from_f32(7.5)]);
+        assert!(one.shape("d").is_err() && one.read::<f32>("d").is_err());
         // They keep their shapes.
         c.insert("d", vec![1.0; 4]).unwrap();
         assert_eq!(c.shape("d").unwrap(), [4]);
+        // More than what is converted at once.
+        let long: Vec<f32> = (0..200_001).map(|i| i as f32 * 0.37 - 3e4).collect();
+        c.insert("long", long.clone()).unwrap();
         c.write(&file.0).unwrap();
         assert_eq!(Checkpoint::read(&file.0).unwrap(), c);
+        let one = TensorFile::open(&file.0).unwrap();
+        assert_eq!(one.read::<f32>("long").unwrap(), long);
+        let rounded: Vec<f16> = long.iter().map(|&x| f16::from_f32(x)).collect();
+        assert_eq!(one.read::<f16>("long").unwrap(), rounded);
+
+        // Whole numbers are not weights.
+        let header = r#"{"n":{"dtype":"I32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.bytes().chain([1, 0, 0, 0]));
+        std::fs::write(&file.0, &bytes).unwrap();
+        assert!(TensorFile::open(&file.0).unwrap().read::<f32>("n").is_err());
+        assert!(Checkpoint::read(&file.0).is_err());
+        // A length that no file has.
+        bytes[..8].fill(0xff);
+        std::fs::write(&file.0, &bytes).unwrap();
+        assert!(TensorFile::open(&file.0).is_err());
     }
 
     #[test]
