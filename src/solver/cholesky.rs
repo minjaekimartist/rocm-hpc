@@ -1,14 +1,16 @@
 //! The Cholesky factorization of matrices of any size.
 //!
-//! With ROCm 7.1 on an MI100, `rocsolver_potrf` sometimes gives wrong factors when something
-//! else uses the GPU at the same time, and often without an error. That can be another thread
-//! or another program. It happened in up to 6 % of calls, for single matrices of more than 128
-//! rows and batches of 100 or more, but never for blocks of up to 64. So this uses it only
-//! for these, and combines them with rocBLAS.
+//! `rocsolver_potrf` can give wrong factors when another thread or program uses the GPU, mostly
+//! without an error. Up to at least ROCm 7.2.4, its kernel misses a barrier: threads that arrive
+//! late take the square root of a diagonal element twice. Only the elements from 65 rows below
+//! the diagonal on are computed by threads that can be late, so blocks of up to 64 are safe.
+//! This uses it only for these, and combines them with rocBLAS.
+//!
+//! `bugs/rocsolver-potrf` has the details, and a program that shows it.
 
 use super::*;
 
-/// The largest size to use rocSOLVER for.
+/// The largest size to use rocSOLVER for. More is not safe, see above.
 const BLOCK: usize = 64;
 
 /// One or more matrices of the same size. Only their lower triangles count.
