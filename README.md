@@ -47,7 +47,7 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 | Feature | Module | Contents |
 |---|---|---|
 | always | `hpc` | Devices, buffers, streams, events, a memory pool, pinned host memory with background copies, kernels compiled at runtime |
-| `rocblas` | `hpc::blas` | Matrix products in `f64`, `f32`, `f16` and `bf16`, also batched, and a search for the fastest kernel |
+| `rocblas` | `hpc::blas` | Matrix products in `f64`, `f32`, `f16` and `bf16`, also batched, and a search for the fastest kernel; dot products, norms, sums, matrix-vector products and triangular systems in `f64` and `f32` |
 | `rocsolver` | `hpc::solver` | Linear systems, least squares and symmetric eigenvalues in `f64` and `f32`. Includes `rocblas` |
 | `hipfft` | `hpc::fft` | Fourier transforms of complex and real numbers in 1 to 3 dimensions, also batched, in `f64` and `f32` |
 | `hipsparse` | `hpc::sparse` | Products of sparse matrices and vectors, and solvers for symmetric (conjugate gradients) and other systems (BiCGSTAB), optionally with multigrid or incomplete LU; values can change in place, in `f64` and `f32` |

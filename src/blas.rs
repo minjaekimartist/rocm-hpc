@@ -1,7 +1,7 @@
 //! Dense linear algebra through rocBLAS.
 //!
 //! Matrices can hold `f32`, `f64`, or the half-precision types [`f16`](struct@f16) and
-//! [`bf16`].
+//! [`bf16`]. Operations on vectors and with triangular matrices work in `f32` and `f64`.
 
 use crate::{
     Buffer, Stream,
@@ -20,6 +20,9 @@ use std::{
     ptr::null_mut,
     time::{Duration, Instant},
 };
+
+mod vector;
+pub use vector::{Float, Side, Triangle, VecMut, VecRef};
 
 /// A read-only matrix stored **column by column** in a [`Buffer`].
 #[derive(Debug, Clone, Copy)]
