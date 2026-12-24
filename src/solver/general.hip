@@ -289,8 +289,8 @@ extern "C" __global__ void finish_vectors(const T* x, int ldx, int n, const int*
     __shared__ double part[256];
     const int thread = threadIdx.x, column = blockIdx.x;
     const T* x0 = x + (Long)column * ldx;
-    double sign = 1;
 #ifndef COMPLEX
+    double sign = 1;
     const REAL im = values[column].im;
     if (im < 0) x0 -= ldx, sign = -1;
 #endif

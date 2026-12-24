@@ -31,8 +31,10 @@ fn main() -> hpc::Result<()> {
 
 - Linux with [ROCm](https://rocm.docs.amd.com) 7.1. The build warns about other
   versions. If ROCm is not in `/opt/rocm`, set `ROCM_PATH`.
-- An AMD GPU that ROCm supports. **So far, everything has only been tested on an
-  Instinct MI100.**
+- An AMD GPU that ROCm supports. **So far, everything has only been run on an Instinct
+  MI100.** The library's own kernels also compile for the MI200, MI300 and MI350 series
+  and for Radeon RX 6000 to 9000, and nothing in them depends on how many threads a GPU
+  runs in lockstep. AMD's libraries do not support all of these equally well.
 - Rust 1.88 or newer. The examples and tests use other crates that need at least 1.90.
 
 The crate is not on crates.io. Use it from a copy of this repository:
@@ -170,7 +172,10 @@ The tests need a GPU:
 cargo test --all-features
 ```
 
-They also run the code in this file. Tests with published models are skipped if those are
+`cargo test --test portable` needs no GPU. It compiles the library's kernels for other types
+of GPU, and runs them on the CPU to find missing synchronization.
+
+The others also run the code in this file. Tests with published models are skipped if those are
 not in `models/`.
 
 The bindings in `crates/rocm-sys/src/bindings` are generated. For another version of ROCm,
