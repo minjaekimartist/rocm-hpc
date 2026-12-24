@@ -103,7 +103,7 @@ pub enum Error {
     /// A matrix is not positive definite. The part with the first `size` rows and
     /// columns is the smallest that is not.
     NotPositiveDefinite { size: usize },
-    /// The search for eigenvalues did not succeed.
+    /// The search for eigenvalues or singular values did not succeed.
     NoConvergence,
     /// The kernel source does not compile.
     Compile { log: String },
@@ -245,7 +245,9 @@ impl fmt::Display for Error {
                 f,
                 "the matrix is not positive definite, already in its first {size} rows and columns"
             ),
-            Error::NoConvergence => f.write_str("the eigenvalues did not converge"),
+            Error::NoConvergence => {
+                f.write_str("the eigenvalues or singular values did not converge")
+            }
             Error::Compile { log } => write!(f, "kernel does not compile:\n{log}"),
             Error::KernelNotFound(name) => write!(
                 f,

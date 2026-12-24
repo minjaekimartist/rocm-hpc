@@ -6,7 +6,8 @@ use hpc::{
     Buffer, Device, Error, Stream,
     blas::{BatchMut, Blas, MatMut, MatRef},
     solver::{
-        Cholesky, CholeskyBatch, Lu, LuBatch, Real, eigenvalues, eigenvectors, least_squares,
+        Cholesky, CholeskyBatch, Lu, LuBatch, Real, Svd, eigenvalues, eigenvectors, least_squares,
+        singular_values,
     },
 };
 
@@ -606,4 +607,357 @@ fn wrong_batches_are_errors() {
             .solve(&mut blas, BatchMut::new(&mut b, n, 1, count).unwrap())
             .unwrap();
     }
+}
+
+/// Checks all that defines the decomposition of `a`, and returns the values.
+#[track_caller]
+fn check_svd<T: Num>(s: &Stream, blas: &mut Blas, what: &str, a: &Mat) -> Vec<f64> {
+    let a = &a.clone().map(|_, _, x| T::new(x).get());
+    let mut ga = Gpu::<T>::new(s, a);
+    let (m, n, k) = (a.rows, a.cols, a.rows.min(a.cols));
+    let _ = ga.view();
+    let view = MatRef::with_layout(&ga.buffer, OFFSET, m, n, m + EXTRA).unwrap();
+    let svd = Svd::new(blas, view).unwrap();
+    let get = |b: &Buffer<T>, rows| Mat {
+        rows,
+        cols: k,
+        x: s.read(b).unwrap().into_iter().map(T::get).collect(),
+    };
+    let (u, v) = (get(&svd.u, m), get(&svd.v, n));
+    let values: Vec<f64> = svd.values.iter().map(|x| x.get()).collect();
+    assert_eq!(values.len(), k);
+    assert!(
+        values.iter().all(|&x| x >= 0.0) && values.is_sorted_by(|a, b| a >= b),
+        "{what}"
+    );
+    let limit = 20.0 * T::EPS * (k as f64).sqrt();
+    for (name, q) in [("u", &u), ("v", &v)] {
+        let error = q
+            .t()
+            .times(q)
+            .map(|r, c, x| if r == c { x - 1.0 } else { x })
+            .largest();
+        assert!(error <= limit, "{what}: {name} is not orthogonal: {error}");
+    }
+    let error = u
+        .map(|_, c, x| x * values[c])
+        .times(&v.t())
+        .minus(a)
+        .largest();
+    assert!(
+        error <= limit * values[0],
+        "{what}: off by {error}, of {}",
+        values[0]
+    );
+    // Only the values, and of the transpose.
+    let only = singular_values(blas, view.t()).unwrap();
+    for (x, y) in only.iter().zip(&values) {
+        assert!(
+            (x.get() - y).abs() <= limit * values[0],
+            "{what}: {x:?} {y}"
+        );
+    }
+    let after = ga.read(s);
+    assert!(after.minus(a).largest() == 0.0, "changed `a`");
+    values
+}
+
+/// A matrix with these singular values.
+fn with_values<T: Num>(rows: usize, cols: usize, values: &[f64]) -> Mat {
+    let reflect = |mut m: Mat, seed| {
+        let v = Mat::random::<f64>(m.rows, 1, seed).x;
+        let l: f64 = v.iter().map(|x| x * x).sum();
+        for column in m.x.chunks_mut(m.rows) {
+            let by = 2.0 / l * column.iter().zip(&v).map(|(a, b)| a * b).sum::<f64>();
+            column.iter_mut().zip(&v).for_each(|(a, b)| *a -= by * b);
+        }
+        m
+    };
+    let zero = Mat {
+        rows,
+        cols,
+        x: vec![0.0; rows * cols],
+    };
+    let d = zero.map(|r, c, _| if r == c { values[r] } else { 0.0 });
+    let m = reflect(reflect(d, 3).t(), 4).t();
+    m.map(|_, _, x| T::new(x).get())
+}
+
+fn svd<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (m, n) in [
+        (1, 1),
+        (2, 2),
+        (7, 7),
+        (150, 150),
+        (333, 333),
+        (5, 1),
+        (1, 6),
+        (90, 40),
+        (31, 200),
+        (300, 299),
+    ] {
+        check_svd::<T>(
+            &s,
+            &mut blas,
+            &format!("random {m}x{n}"),
+            &Mat::random::<T>(m, n, 5),
+        );
+        // From 1 to below the rounding errors, and many equal ones.
+        let k = m.min(n);
+        let falling = |i| T::EPS.powf(1.2 * i as f64 / k as f64);
+        let steps = |i| if i < k / 2 { 3.0 } else { 1e-3 };
+        for (name, all) in [
+            ("falling", (0..k).map(falling).collect::<Vec<_>>()),
+            ("steps", (0..k).map(steps).collect()),
+        ] {
+            let got = check_svd::<T>(
+                &s,
+                &mut blas,
+                &format!("{name} {m}x{n}"),
+                &with_values::<T>(m, n, &all),
+            );
+            for (x, y) in got.iter().zip(&all) {
+                assert!(
+                    (x - y).abs() <= 40.0 * T::EPS * all[0] * (k as f64).sqrt(),
+                    "{name} {m}x{n}: {x}, not {y}"
+                );
+            }
+        }
+    }
+}
+
+fn svd_without_full_rank<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (m, n) in [(1, 1), (6, 6), (60, 60), (80, 30), (30, 80), (200, 200)] {
+        let zero = Mat {
+            rows: m,
+            cols: n,
+            x: vec![0.0; m * n],
+        };
+        let values = check_svd::<T>(&s, &mut blas, "zeros", &zero);
+        assert!(values.iter().all(|&x| x == 0.0));
+        let one = zero
+            .clone()
+            .map(|r, c, _| if (r, c) == (m - 1, 0) { -2.0 } else { 0.0 });
+        check_svd::<T>(&s, &mut blas, "one element", &one);
+        check_svd::<T>(&s, &mut blas, "all equal", &zero.clone().map(|_, _, _| 3.0));
+        // Ones next to the diagonal: singular, although every step looks harmless.
+        let shift = zero
+            .clone()
+            .map(|r, c, _| if c == r + 1 { 1.0 } else { 0.0 });
+        check_svd::<T>(&s, &mut blas, "shift", &shift);
+        // Falls far below the rounding errors, without any that would hide it.
+        let tiny = zero.clone().map(|r, c, _| {
+            if r == c {
+                0.1f64.powi(r as i32 % 30)
+            } else {
+                0.0
+            }
+        });
+        check_svd::<T>(&s, &mut blas, "diagonal", &tiny);
+        let half = Mat::random::<T>(m, n, 8).map(|_, c, x| if c % 2 == 0 { x } else { 0.0 });
+        check_svd::<T>(&s, &mut blas, "empty columns", &half);
+    }
+}
+
+fn svd_of_extremes<T: Num>(by: f64) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let a = Mat::random::<T>(40, 25, 5);
+    let normal = check_svd::<T>(&s, &mut blas, "normal", &a);
+    for by in [by, 1.0 / by] {
+        let a = a.clone().map(|_, _, x| x * by);
+        let got = check_svd::<T>(&s, &mut blas, "extreme", &a);
+        for (x, y) in got.iter().zip(&normal) {
+            assert!(
+                (x / by - y).abs() <= 1e3 * T::EPS * normal[0],
+                "{by}: {x} {y}"
+            );
+        }
+    }
+    for bad in [f64::NAN, f64::INFINITY] {
+        for (m, n) in [(9, 9), (9, 5), (5, 9)] {
+            let a = Mat::random::<T>(m, n, 5).map(|r, c, x| if (r, c) == (3, 2) { bad } else { x });
+            let mut ga = Gpu::<T>::new(&s, &a);
+            let _ = ga.view();
+            let view = MatRef::with_layout(&ga.buffer, OFFSET, m, n, m + EXTRA).unwrap();
+            assert!(matches!(
+                Svd::new(&mut blas, view),
+                Err(Error::NoConvergence)
+            ));
+        }
+    }
+}
+
+fn svd_solves<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (m, n, rank) in [
+        (50, 20, 20),
+        (50, 20, 7),
+        (20, 50, 20),
+        (20, 50, 3),
+        (30, 30, 29),
+        (8, 8, 0),
+    ] {
+        let values: Vec<f64> = (0..m.min(n))
+            .map(|i| if i < rank { 2.0 - i as f64 / 40.0 } else { 0.0 })
+            .collect();
+        let a = with_values::<T>(m, n, &values);
+        let mut ga = Gpu::<T>::new(&s, &a);
+        let _ = ga.view();
+        let view = MatRef::with_layout(&ga.buffer, OFFSET, m, n, m + EXTRA).unwrap();
+        let svd = Svd::new(&mut blas, view).unwrap();
+        assert_eq!(svd.rank(1e-4), rank);
+        let b = Mat::random::<T>(m, 3, 6);
+        let gb = Gpu::<T>::new(&s, &b);
+        let mut x = Gpu::<T>::new(&s, &Mat::random::<T>(n, 3, 7));
+        let gb = MatRef::with_layout(&gb.buffer, OFFSET, m, 3, m + EXTRA).unwrap();
+        svd.solve(&mut blas, 1e-4, gb, x.view()).unwrap();
+        let x = x.read(&s);
+        // What is left is at right angles to all columns of `a`.
+        let left = a.t().times(&a.times(&x).minus(&b)).largest();
+        assert!(left <= 1e3 * T::EPS, "{m}x{n} {rank}: {left}");
+        // The shortest solution has no part that `a` maps to 0.
+        let v = Mat {
+            rows: n,
+            cols: m.min(n),
+            x: s.read(&svd.v).unwrap().into_iter().map(T::get).collect(),
+        };
+        let inside = v.clone().map(|_, c, x| if c < rank { x } else { 0.0 });
+        let error = inside.times(&v.t().times(&x)).minus(&x).largest();
+        assert!(error <= 1e3 * T::EPS, "{m}x{n} {rank}: {error}");
+    }
+}
+
+#[test]
+fn svd_f32() {
+    svd::<f32>();
+}
+
+#[test]
+fn svd_f64() {
+    svd::<f64>();
+}
+
+#[test]
+fn svd_of_hard_cases() {
+    svd_without_full_rank::<f32>();
+    svd_without_full_rank::<f64>();
+    for by in [1e10, 1e18, 1e20, 1e36] {
+        svd_of_extremes::<f32>(by);
+    }
+    svd_of_extremes::<f64>(1e300);
+}
+
+#[test]
+fn svd_solves_anything() {
+    svd_solves::<f32>();
+    svd_solves::<f64>();
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let a = Buffer::<f64>::zeroed(&s, 12).unwrap();
+    let mut x = Buffer::<f64>::from_slice(&s, &[5.0; 4]).unwrap();
+    // Wrong sizes, and nothing to do.
+    let svd = Svd::new(&mut blas, MatRef::new(&a, 4, 3).unwrap()).unwrap();
+    for (rows, cols, count) in [(3, 3, 1), (4, 4, 1)] {
+        let b = MatRef::new(&a, rows, 1).unwrap();
+        let x = MatMut::new(&mut x, cols, count).unwrap();
+        assert!(matches!(
+            svd.solve(&mut blas, 0.0, b, x),
+            Err(Error::InvalidSystem(_))
+        ));
+    }
+    for (rows, cols) in [(0, 4), (4, 0), (0, 0)] {
+        let svd = Svd::new(&mut blas, MatRef::new(&a, rows, cols).unwrap()).unwrap();
+        assert!(svd.values.is_empty() && svd.rank(0.0) == 0);
+        let (b, x) = (
+            MatRef::new(&a, rows, 1).unwrap(),
+            MatMut::new(&mut x, cols, 1).unwrap(),
+        );
+        svd.solve(&mut blas, 0.0, b, x).unwrap();
+    }
+    assert_eq!(s.read(&x).unwrap(), [0.0; 4]);
+}
+
+/// Leftovers of these fall far below the rounding errors, where rocSOLVER alone stops
+/// being orthogonal, and gives wrong values in `f32`.
+fn eigen_of_hard_cases<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [1, 6, 40, 60, 200] {
+        let r = Mat::random::<T>(n, n, 9);
+        let link = |i: usize, j: usize, by: f64| if (i == 0) != (j == 0) { by } else { 1.0 };
+        type Case<'a> = (&'a str, Box<dyn Fn(usize, usize) -> f64 + 'a>);
+        let cases: [Case; 7] = [
+            ("zeros", Box::new(|_, _| 0.0)),
+            ("equal", Box::new(|_, _| 3.0)),
+            ("small", Box::new(|_, _| 1e-25)),
+            (
+                "diagonal",
+                Box::new(|i, j| if i == j { i as f64 } else { 0.0 }),
+            ),
+            (
+                "falling",
+                Box::new(|i, j| r.at(i, j) * 0.7f64.powi((i + j) as i32)),
+            ),
+            (
+                "link 1e-21",
+                Box::new(|i, j| r.at(i, j) * link(i, j, 1e-21)),
+            ),
+            (
+                "link 1e-22",
+                Box::new(|i, j| r.at(i, j) * link(i, j, 1e-22)),
+            ),
+        ];
+        for (name, f) in cases {
+            let zero = Mat {
+                rows: n,
+                cols: n,
+                x: vec![0.0; n * n],
+            };
+            let a = zero.map(|i, j, _| T::new(f(i.max(j), i.min(j))).get());
+            let mut v = Gpu::<T>::new(&s, &a);
+            let values = eigenvectors(&mut blas, v.view()).unwrap();
+            let read = |b| -> Vec<f64> { s.read(b).unwrap().into_iter().map(T::get).collect() };
+            let (values, v) = (read(&values), v.read(&s));
+            let limit = 20.0 * <T as Num>::EPS * (n as f64).sqrt();
+            let error = v
+                .t()
+                .times(&v)
+                .map(|r, c, x| if r == c { x - 1.0 } else { x })
+                .largest();
+            assert!(error <= limit, "{name} {n}: not orthogonal: {error}");
+            let size = values.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+            let back = v.clone().map(|_, c, x| x * values[c]).times(&v.t());
+            assert!(
+                back.minus(&a).largest() <= limit * size,
+                "{name} {n}: wrong"
+            );
+            let mut only = Gpu::<T>::new(&s, &a);
+            let only = read(&eigenvalues(&mut blas, only.view()).unwrap());
+            for (x, y) in only.iter().zip(&values) {
+                assert!((x - y).abs() <= limit * size, "{name} {n}: {x} {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn eigenvectors_of_hard_cases() {
+    eigen_of_hard_cases::<f32>();
+    eigen_of_hard_cases::<f64>();
+}
+
+/// The same for the first step of tall matrices.
+#[test]
+fn svd_of_falling_columns() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let a = Mat::random::<f32>(700, 150, 9).map(|r, c, x| x * 0.7f64.powi((r + c) as i32));
+    check_svd::<f32>(&s, &mut blas, "falling", &a);
+    check_svd::<f64>(&s, &mut blas, "falling", &a);
 }

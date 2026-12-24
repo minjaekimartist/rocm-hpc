@@ -1,8 +1,9 @@
-//! Linear systems, least squares and eigenvalues through rocSOLVER.
+//! Linear systems, least squares, eigenvalues and singular values through rocSOLVER.
 //!
 //! Works on the matrices of the [`blas`](crate::blas) module, in `f32` and `f64`, and
-//! uses the workspace of a [`Blas`]. Everything happens in place: the matrix you pass is
-//! overwritten, also if there is an error. Copy it first if you still need it.
+//! uses the workspace of a [`Blas`]. Except for singular values, everything happens in
+//! place: the matrix you pass is overwritten, also if there is an error. Copy it first if
+//! you still need it.
 //!
 //! Factorizations wait for the GPU, to find out whether they worked. Solving with one
 //! does not.
@@ -28,16 +29,22 @@
 
 use crate::{
     Buffer,
-    blas::{Blas, MatMut, Scalar},
+    blas::{Blas, Float, MatMut},
     error::{Error, Result, check_blas},
     sys::{rocblas as rb, rocsolver::rocblas_evect},
 };
 
 mod batch;
+mod noise;
+mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
+pub use svd::{Svd, singular_values};
 
 /// Element types that rocSOLVER works with: `f32` and `f64`.
-pub trait Real: Scalar + sealed::Lapack + batch::sealed::Batched {}
+pub trait Real:
+    Float + sealed::Lapack + batch::sealed::Batched + svd::sealed::Orthogonal + svd::sealed::Number
+{
+}
 impl Real for f32 {}
 impl Real for f64 {}
 
@@ -163,7 +170,8 @@ impl<'a, T: Real> Cholesky<'a, T> {
 /// distance. Overwrites `a`, and `b` also if there is an error.
 ///
 /// Returns [`Error::Singular`] if a column of `a` is exactly a combination of others,
-/// so that there are many solutions. Rounding errors can hide that.
+/// so that there are many solutions. Rounding errors can hide that. [`Svd::solve`] is
+/// slower, and handles both.
 pub fn least_squares<T: Real>(
     blas: &mut Blas<'_>,
     a: MatMut<'_, T>,
@@ -219,15 +227,22 @@ fn eigen<T: Real>(
     let mut values = Buffer::zeroed(blas.stream(), a.rows)?;
     let mut work = Buffer::<T>::zeroed(blas.stream(), a.rows)?;
     let (d, e) = (values.as_mut_ptr(), work.as_mut_ptr());
-    let info = factor(blas, "rocsolver_syevd", n, |handle, info| {
-        // SAFETY: `a` is a valid matrix of this size on this device, and the others
-        // have `n` elements.
-        unsafe { T::syevd(handle, vectors, LOWER, n, a.ptr, ld, d, e, info) }
-    })?;
-    match info {
-        0 => Ok(values),
-        _ => Err(Error::NoConvergence),
+    let mut input = noise::Input::new(blas, a)?;
+    // The first result is nearly always right.
+    for seed in 1..=5 {
+        let a = input.prepare(blas, seed)?;
+        let info = factor(blas, "rocsolver_syevd", n, |handle, info| {
+            // SAFETY: `a` is a valid matrix of this size on this device, and the others
+            // have `n` elements.
+            unsafe { T::syevd(handle, vectors, LOWER, n, a.ptr, ld, d, e, info) }
+        })?;
+        let checked = vectors == rocblas_evect::rocblas_evect_original;
+        if info == 0 && (!checked || input.fits(blas, &values)?) {
+            blas.scal(T::from_double(input.size()), &mut values)?;
+            return Ok(values);
+        }
     }
+    Err(Error::NoConvergence)
 }
 
 /// Runs a routine that reports problems on the GPU, waits, and returns what it

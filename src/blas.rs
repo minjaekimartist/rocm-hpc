@@ -27,13 +27,13 @@ pub use vector::{Float, Side, Triangle, VecMut, VecRef};
 /// A read-only matrix stored **column by column** in a [`Buffer`].
 #[derive(Debug, Clone, Copy)]
 pub struct MatRef<'a, T> {
-    ptr: *const T,
-    memory: &'a Memory,
+    pub(crate) ptr: *const T,
+    pub(crate) memory: &'a Memory,
     /// Size as stored, before `transposed` is applied.
     rows: usize,
     cols: usize,
-    ld: usize,
-    transposed: bool,
+    pub(crate) ld: usize,
+    pub(crate) transposed: bool,
     _buffer: PhantomData<&'a Buffer<T>>,
 }
 
@@ -110,6 +110,33 @@ impl<'a, T> MatRef<'a, T> {
 }
 
 impl<'a, T> MatMut<'a, T> {
+    /// The same matrix, borrowed for a shorter time.
+    #[cfg(feature = "rocsolver")]
+    pub(crate) fn reborrow(&mut self) -> MatMut<'_, T> {
+        MatMut {
+            ptr: self.ptr,
+            memory: self.memory,
+            rows: self.rows,
+            cols: self.cols,
+            ld: self.ld,
+            _buffer: PhantomData,
+        }
+    }
+
+    /// The same matrix, only for reading.
+    #[cfg(feature = "rocsolver")]
+    pub(crate) fn view(&self) -> MatRef<'_, T> {
+        MatRef {
+            ptr: self.ptr,
+            memory: self.memory,
+            rows: self.rows,
+            cols: self.cols,
+            ld: self.ld,
+            transposed: false,
+            _buffer: PhantomData,
+        }
+    }
+
     /// Views the first `rows * cols` elements as a matrix.
     pub fn new(buffer: &'a mut Buffer<T>, rows: usize, cols: usize) -> Result<Self> {
         Self::with_layout(buffer, 0, rows, cols, rows.max(1))
