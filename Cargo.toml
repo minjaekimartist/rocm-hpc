@@ -17,7 +17,7 @@ hipfft = ["rocm-sys/hipfft", "dep:num-complex"]
 # The `random` module. Links libhiprand.
 hiprand = ["rocm-sys/hiprand"]
 # The `sparse` module. Links libhipsparse.
-hipsparse = ["rocm-sys/hipsparse"]
+hipsparse = ["rocm-sys/hipsparse", "dep:num-complex"]
 # The `nn` module. Links libMIOpen.
 miopen = ["rocm-sys/miopen", "dep:half", "dep:safetensors", "dep:serde_json"]
 

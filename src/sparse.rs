@@ -2,7 +2,9 @@
 //!
 //! [`Sparse`] multiplies vectors. [`conjugate_gradient`] solves large systems with
 //! symmetric positive definite matrices, such as those from heat or elasticity, and
-//! [`bicgstab`] is for other ones, such as those from flow. All work in `f32` and `f64`.
+//! [`bicgstab`] is for other ones, such as those from flow. All work in `f32` and `f64`, and
+//! with [`Complex`] numbers of them, for waves or quantum systems. There, "symmetric" means
+//! Hermitian: elements on both sides of the diagonal are conjugates of each other.
 //!
 //! ```no_run
 //! # use hpc::{*, sparse::*};
@@ -26,12 +28,20 @@ use crate::{
 };
 use bytemuck::{Pod, Zeroable};
 use multigrid::{Csr, Next};
+pub use num_complex::Complex;
 use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 
 mod multigrid;
 
-/// Element types of sparse matrices: `f32` and `f64`.
-pub trait Real: Pod + sealed::Number {}
+/// Element types of sparse matrices: `f32`, `f64`, and [`Complex`] numbers of them.
+pub trait Field: Pod + sealed::Number {}
+impl Field for f32 {}
+impl Field for f64 {}
+impl Field for Complex<f32> {}
+impl Field for Complex<f64> {}
+
+/// The real ones of these: `f32` and `f64`.
+pub trait Real: Field {}
 impl Real for f32 {}
 impl Real for f64 {}
 
@@ -42,8 +52,8 @@ pub struct Sparse<'s, T> {
     shape: [usize; 2],
     len: usize,
     handle: hs::hipsparseHandle_t,
-    /// For products with the matrix and its transpose. Made when first needed.
-    plans: [Option<Plan>; 2],
+    /// For products with the matrix, by `Op`. Made when first needed.
+    plans: [Option<Plan>; 3],
     offsets: Buffer<i32>,
     columns: Buffer<i32>,
     values: Buffer<T>,
@@ -60,7 +70,7 @@ struct Helper<'s, T> {
     scale: Buffer<T>,
     /// Where each element of the diagonal is in the values, or -1.
     diagonal: Buffer<i32>,
-    /// Whether all of the diagonal is positive. If this is not known, `bad` is, on the GPU.
+    /// Whether the real parts of the diagonal are all positive. If this is not known, `bad` is, on the GPU.
     positive: Option<bool>,
     bad: Buffer<i32>,
     /// Used instead of `scale`, if there is one.
@@ -204,7 +214,7 @@ impl<T> Drop for Whole<'_, T> {
     }
 }
 
-impl<T: Real> Whole<'_, T> {
+impl<T: Field> Whole<'_, T> {
     /// Prepares for computing the factors.
     fn analyse(&mut self, handle: hs::hipsparseHandle_t) -> Result<()> {
         let (n, len) = (self.diagonal.len() as i32, self.values.len() as i32);
@@ -368,7 +378,7 @@ impl Places {
     }
 }
 
-impl<T: Real> Rows<T> {
+impl<T: Field> Rows<T> {
     /// From the elements in the given part of `columns` for each row, with zeros as values.
     fn new(
         stream: &Stream,
@@ -412,7 +422,7 @@ struct Plan {
 // is no `Sync` and every product takes `&mut self`.
 unsafe impl<T: Send> Send for Sparse<'_, T> {}
 
-impl<'s, T: Real> Sparse<'s, T> {
+impl<'s, T: Field> Sparse<'s, T> {
     /// From elements as `(row, column, value)`, in any order. Those at the same place are
     /// added up.
     pub fn from_triplets(
@@ -517,9 +527,12 @@ impl<'s, T: Real> Sparse<'s, T> {
             let diagonal: Vec<i32> = (0..rows).map(place).collect();
             let mut positive = true;
             let one_over = |&at: &i32| {
-                let d = usize::try_from(at).map_or(0.0, |at| values[at].get());
-                positive &= d > 0.0;
-                T::new(if d == 0.0 { 1.0 } else { 1.0 / d })
+                let d = usize::try_from(at).map_or(T::zeroed(), |at| values[at]);
+                positive &= d.real() > 0.0;
+                match d == T::zeroed() {
+                    true => T::new(1.0),
+                    false => d.inverse(),
+                }
             };
             let scale: Vec<T> = diagonal.iter().map(one_over).collect();
             Some(Helper {
@@ -537,7 +550,7 @@ impl<'s, T: Real> Sparse<'s, T> {
             shape: [rows, cols],
             len: values.len(),
             handle: null_mut(),
-            plans: [None, None],
+            plans: [None, None, None],
             offsets: Buffer::from_slice(stream, offsets)?,
             columns: Buffer::from_slice(stream, columns)?,
             values: Buffer::from_slice(stream, values)?,
@@ -801,8 +814,18 @@ impl<'s, T: Real> Sparse<'s, T> {
     fn compute_lu(&mut self, mut f: Box<Factors<'s, T>>) -> Result<()> {
         let k = self.kernels()?;
         let (stream, n, len) = (self.stream, self.shape[0] as u32, self.len as u32);
+        let mut factor = 1.0;
+        if T::PARTS == 2 {
+            // hipSPARSE divides by complex numbers with squares, which can be too small or
+            // too large for the type. A power of 2 does not add rounding errors.
+            let size = Work::new(stream, k.clone(), len)?.norm(&self.values)?;
+            let exponent = (size / f64::from(len).sqrt()).log2().round();
+            if exponent.is_finite() {
+                factor = (-exponent).clamp(-120.0, 120.0).exp2();
+            }
+        }
         let whole = &mut f.whole;
-        let args = (&mut whole.values, &self.values, &whole.source, len);
+        let args = (&mut whole.values, &self.values, &whole.source, factor, len);
         // SAFETY: the arguments match, and `source` has places inside of the values.
         unsafe { stream.launch(&k.gather, Grid::covering(len, BLOCK), args)? };
         if let Some(i) = whole.factor(self.handle)? {
@@ -818,6 +841,7 @@ impl<'s, T: Real> Sparse<'s, T> {
             &whole.values,
             &whole.offsets,
             &whole.diagonal,
+            factor,
             &f.lower.starts,
             f.lower.stride,
             &f.upper.starts,
@@ -846,7 +870,13 @@ impl<'s, T: Real> Sparse<'s, T> {
     /// memory of an `f64` matrix, or 3 times that of an `f32` one. It also keeps some main
     /// memory for [`refresh`](Self::refresh), about 2 to 3 times that of the matrix.
     ///
-    /// Returns [`Error::InvalidSystem`] if not all of the diagonal is positive.
+    /// For complex matrices, it only uses the real parts of the elements, and the sizes of the
+    /// imaginary parts on the diagonal. That is good if the real parts make a system of the
+    /// kind above, such as for heat that comes and goes periodically. It helps less, or not
+    /// at all, the more the imaginary parts outside of the diagonal matter.
+    ///
+    /// Returns [`Error::InvalidSystem`] if not all of the diagonal is positive, or its real
+    /// part for complex numbers.
     ///
     /// [`incomplete_lu`]: Self::incomplete_lu
     pub fn multigrid(&mut self) -> Result<()> {
@@ -887,10 +917,19 @@ impl<'s, T: Real> Sparse<'s, T> {
             ));
         }
         let values = stream.read(&self.values)?;
-        if !values.iter().all(|v| v.get().is_finite()) {
+        if !values.iter().all(|v| v.is_finite()) {
             return Err(invalid("multigrid: an element is not finite".into()));
         }
-        Ok(values.into_iter().map(T::get).collect())
+        let mut real: Vec<f64> = values.iter().map(|v| v.real()).collect();
+        if T::PARTS == 2 {
+            // For a matrix k + i * d, where d is diagonal, k + |d| is a much better
+            // approximation than k.
+            for at in stream.read(&helper.diagonal)? {
+                let at = at as usize; // all are there, because they are positive
+                real[at] += values[at].imaginary().abs();
+            }
+        }
+        Ok(real)
     }
 
     /// Queues `y = alpha * a * x + beta * y`, and returns without waiting for it. If
@@ -898,10 +937,11 @@ impl<'s, T: Real> Sparse<'s, T> {
     ///
     /// The first call analyses the matrix, which waits for the GPU.
     pub fn multiply(&mut self, alpha: T, x: &Buffer<T>, beta: T, y: &mut Buffer<T>) -> Result<()> {
-        self.run(false, alpha, x, beta, y)
+        self.run(Op::Plain, alpha, x, beta, y)
     }
 
-    /// Like [`multiply`](Self::multiply), with the transpose of the matrix.
+    /// Like [`multiply`](Self::multiply), with the transpose of the matrix. This does not
+    /// conjugate complex numbers.
     ///
     /// This is slower, and the last digits can differ from run to run. If you need it
     /// often, make a second matrix with rows and columns exchanged.
@@ -912,19 +952,29 @@ impl<'s, T: Real> Sparse<'s, T> {
         beta: T,
         y: &mut Buffer<T>,
     ) -> Result<()> {
-        self.run(true, alpha, x, beta, y)
+        self.run(Op::Transposed, alpha, x, beta, y)
     }
 
-    fn run(
+    /// Like [`multiply_transposed`](Self::multiply_transposed), with the conjugate transpose
+    /// of the matrix. For real numbers, there is no difference.
+    pub fn multiply_conjugate_transposed(
         &mut self,
-        transposed: bool,
         alpha: T,
         x: &Buffer<T>,
         beta: T,
         y: &mut Buffer<T>,
     ) -> Result<()> {
+        // So that real matrices do not need another plan.
+        let op = match T::PARTS {
+            1 => Op::Transposed,
+            _ => Op::ConjugateTransposed,
+        };
+        self.run(op, alpha, x, beta, y)
+    }
+
+    fn run(&mut self, op: Op, alpha: T, x: &Buffer<T>, beta: T, y: &mut Buffer<T>) -> Result<()> {
         let [mut y_len, mut x_len] = self.shape;
-        if transposed {
+        if op != Op::Plain {
             std::mem::swap(&mut x_len, &mut y_len);
         }
         for (what, len, needed) in [("x", x.len(), x_len), ("y", y.len(), y_len)] {
@@ -936,47 +986,34 @@ impl<'s, T: Real> Sparse<'s, T> {
         }
         x.memory().use_on(self.stream)?;
         y.memory().use_on(self.stream)?;
-        if beta.get() == 0.0 {
+        if beta == T::zeroed() {
             // For long rows, rocSPARSE computes 0 * y, which can be NaN.
             self.stream.fill_zero(y)?;
         }
-        self.queue(transposed, alpha, x, beta, y)
+        self.queue(op, alpha, x, beta, y)
     }
 
     /// The vectors must have the right sizes, and may be used on this stream. If `beta` is
     /// 0, `y` has to be finite.
-    fn queue(
-        &mut self,
-        transposed: bool,
-        alpha: T,
-        x: &Buffer<T>,
-        beta: T,
-        y: &mut Buffer<T>,
-    ) -> Result<()> {
-        let new = self.plans[usize::from(transposed)].is_none();
+    fn queue(&mut self, op: Op, alpha: T, x: &Buffer<T>, beta: T, y: &mut Buffer<T>) -> Result<()> {
+        let new = self.plans[op as usize].is_none();
         if new {
-            self.plans[usize::from(transposed)] = Some(Plan {
+            self.plans[op as usize] = Some(Plan {
                 matrix: null_mut(),
                 x: null_mut(),
                 y: null_mut(),
                 work: None,
             });
         }
-        let ready = if new {
-            self.prepare(transposed, x, y)
-        } else {
-            Ok(())
-        };
+        let ready = if new { self.prepare(op, x, y) } else { Ok(()) };
         if ready.is_err() {
             // So that the next call does not use half a plan.
-            if let Some(plan) = self.plans[usize::from(transposed)].take() {
+            if let Some(plan) = self.plans[op as usize].take() {
                 self.destroy(&plan);
             }
             return ready;
         }
-        let plan = self.plans[usize::from(transposed)]
-            .as_ref()
-            .expect("made above");
+        let plan = self.plans[op as usize].as_ref().expect("made above");
         let work = plan.work.as_ref().map_or(null_mut(), |w| w.raw().cast());
         self.stream.device().with_current(|| {
             // SAFETY: the vectors have the sizes from `prepare`, and all memory is on
@@ -989,14 +1026,14 @@ impl<'s, T: Real> Sparse<'s, T> {
                 let (alpha, beta) = ((&raw const alpha).cast(), (&raw const beta).cast());
                 let code = hs::hipsparseSpMV(
                     self.handle,
-                    op(transposed),
+                    op.raw(),
                     alpha,
                     plan.matrix,
                     plan.x,
                     beta,
                     plan.y,
                     T::DATA_TYPE,
-                    algorithm(transposed),
+                    op.algorithm(),
                     work,
                 );
                 check_sparse("hipsparseSpMV", code)
@@ -1006,14 +1043,14 @@ impl<'s, T: Real> Sparse<'s, T> {
 
     /// Fills in the empty plan. Each direction has its own description of the matrix,
     /// because hipSPARSE keeps the result of the analysis there.
-    fn prepare(&mut self, transposed: bool, x: &Buffer<T>, y: &Buffer<T>) -> Result<()> {
+    fn prepare(&mut self, op: Op, x: &Buffer<T>, y: &Buffer<T>) -> Result<()> {
         let [rows, cols] = self.shape.map(|n| n as i64);
         let len = self.len as i64;
         let (offsets, columns) = (self.offsets.raw().cast(), self.columns.raw().cast());
         let values = self.values.raw().cast();
-        let (handle, op, one) = (self.handle, op(transposed), T::new(1.0));
+        let (handle, one) = (self.handle, T::new(1.0));
         let one: *const c_void = (&raw const one).cast();
-        let plan = self.plans[usize::from(transposed)]
+        let plan = self.plans[op as usize]
             .as_mut()
             .expect("the caller made it");
         let device = self.stream.device();
@@ -1044,14 +1081,14 @@ impl<'s, T: Real> Sparse<'s, T> {
             }
             let code = hs::hipsparseSpMV_bufferSize(
                 handle,
-                op,
+                op.raw(),
                 one,
                 plan.matrix,
                 plan.x,
                 one,
                 plan.y,
                 T::DATA_TYPE,
-                algorithm(transposed),
+                op.algorithm(),
                 &mut size,
             );
             check_sparse("hipsparseSpMV_bufferSize", code)
@@ -1065,14 +1102,14 @@ impl<'s, T: Real> Sparse<'s, T> {
         device.with_current(|| unsafe {
             let code = hs::hipsparseSpMV_preprocess(
                 handle,
-                op,
+                op.raw(),
                 one,
                 plan.matrix,
                 plan.x,
                 one,
                 plan.y,
                 T::DATA_TYPE,
-                algorithm(transposed),
+                op.algorithm(),
                 to,
             );
             check_sparse("hipsparseSpMV_preprocess", code)
@@ -1132,8 +1169,8 @@ pub struct Solved {
     pub residual: f64,
 }
 
-/// Solves `a * x = b` step by step, for a symmetric positive definite matrix. This waits
-/// for the GPU.
+/// Solves `a * x = b` step by step, for a symmetric positive definite matrix, or a
+/// Hermitian one with complex numbers. This waits for the GPU.
 ///
 /// Starts from the values in `x`, so a good guess saves steps, and zeros are fine. Stops
 /// when the residual (see [`Solved`]) is at most `tolerance`, after `max_steps`, or when
@@ -1145,11 +1182,11 @@ pub struct Solved {
 ///
 /// Returns [`Error::InvalidSystem`] if it notices that `a` is not positive definite. It
 /// does **not** check whether `a` is symmetric, and does not converge if it is not. Use
-/// [`bicgstab`] then.
+/// [`bicgstab`] then, also for complex matrices that are symmetric but not Hermitian.
 ///
 /// The first call for a matrix loads some kernels, and compiles them if they are not in
 /// [`cache_dir`](crate::cache_dir) yet.
-pub fn conjugate_gradient<T: Real>(
+pub fn conjugate_gradient<T: Field>(
     a: &mut Sparse<'_, T>,
     b: &Buffer<T>,
     x: &mut Buffer<T>,
@@ -1196,7 +1233,7 @@ pub fn conjugate_gradient<T: Real>(
             }
             while steps < max_steps {
                 for _ in 0..batch(steps, max_steps, better.is_some()) {
-                    a.queue(false, one, &p, T::new(0.0), &mut q)?;
+                    a.queue(Op::Plain, one, &p, T::new(0.0), &mut q)?;
                     unsafe {
                         w.map(&k.curvature, |s, n, m| (s, &p, &q, n, m))?;
                         w.finish(&k.finish_curvature)?;
@@ -1241,7 +1278,7 @@ pub fn conjugate_gradient<T: Real>(
 /// compared to the rest of each row, and [`Sparse::incomplete_lu`] can help. If it gets
 /// stuck, [`Solved::converged`] is false, and `x` is the best solution so far, which may be
 /// the one that you passed.
-pub fn bicgstab<T: Real>(
+pub fn bicgstab<T: Field>(
     a: &mut Sparse<'_, T>,
     b: &Buffer<T>,
     x: &mut Buffer<T>,
@@ -1286,7 +1323,7 @@ pub fn bicgstab<T: Real>(
             }
             while steps < max_steps {
                 for _ in 0..batch(steps, max_steps, better.is_some()) {
-                    a.queue(false, one, &y, zero, &mut v)?;
+                    a.queue(Op::Plain, one, &y, zero, &mut v)?;
                     unsafe {
                         w.map(&k.curvature, |s, n, m| (s, &r0, &v, n, m))?;
                         w.finish(&k.finish_alpha)?;
@@ -1297,7 +1334,7 @@ pub fn bicgstab<T: Real>(
                             w.apply(better, &r, &mut z)?;
                         }
                     }
-                    a.queue(false, one, &z, zero, &mut t)?;
+                    a.queue(Op::Plain, one, &z, zero, &mut t)?;
                     unsafe {
                         w.map(&k.stabilize, |s, n, m| (s, &r, &t, n, m))?;
                         w.finish(&k.finish_stabilize)?;
@@ -1325,7 +1362,7 @@ pub fn bicgstab<T: Real>(
 
 /// What both solvers have in common: checks everything, handles `b` = 0, and calls `run`
 /// with `a`, its preconditioner, the length of `b`, a workspace and `x`.
-fn solve<T: Real>(
+fn solve<T: Field>(
     what: &str,
     a: &mut Sparse<'_, T>,
     b: &Buffer<T>,
@@ -1356,14 +1393,7 @@ fn solve<T: Real>(
     b.memory().use_on(stream)?;
     x.memory().use_on(stream)?;
     let kernels = a.kernels()?;
-    let mut work = Work {
-        stream,
-        kernels,
-        n: rows as u32,
-        sums: Buffer::zeroed(stream, 2 * MOST_BLOCKS)?,
-        state: Buffer::zeroed(stream, 1)?,
-        size: 1.0,
-    };
+    let mut work = Work::new(stream, kernels, rows as u32)?;
     let size = work.norm(b)?;
     if size == 0.0 {
         stream.fill_zero(x)?;
@@ -1381,7 +1411,7 @@ fn solve<T: Real>(
     result
 }
 
-fn vectors<T: Real, const N: usize>(stream: &Stream, n: usize) -> Result<[Buffer<T>; N]> {
+fn vectors<T: Field, const N: usize>(stream: &Stream, n: usize) -> Result<[Buffer<T>; N]> {
     let all = (0..N).map(|_| Buffer::zeroed(stream, n));
     let all = all.collect::<Result<Vec<_>>>()?;
     Ok(all.try_into().expect("made as many"))
@@ -1389,7 +1419,7 @@ fn vectors<T: Real, const N: usize>(stream: &Stream, n: usize) -> Result<[Buffer
 
 /// The relative residual to stop at, and then compute the real one, when starting from
 /// `residual`. Once it is that much smaller, only rounding errors are left in it.
-fn limit<T: Real>(tolerance: f64, residual: f64) -> f64 {
+fn limit<T: Field>(tolerance: f64, residual: f64) -> f64 {
     tolerance.max(residual * 10.0 * T::EPS)
 }
 
@@ -1409,8 +1439,8 @@ macro_rules! kernels {
         }
 
         impl Kernels {
-            fn new<T: Real>(stream: &Stream) -> Result<Self> {
-                let options = ["-O3", T::DEFINE];
+            fn new<T: Field>(stream: &Stream) -> Result<Self> {
+                let options = [&["-O3"], T::DEFINES].concat();
                 let (device, source) = (stream.device(), include_str!("sparse.hip"));
                 let module = match crate::cache_dir() {
                     Some(dir) => Module::compile_cached(device, source, &options, dir)?,
@@ -1436,15 +1466,13 @@ kernels! {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct State {
-    rz: f64,
     pq: f64,
     rr: f64,
     enough: f64,
-    alpha: f64,
-    beta: f64,
     end: f64,
     steps: f64,
-    omega: f64,
+    /// Only for the GPU, which uses half of it for real numbers.
+    rest: [f64; 8],
 }
 
 // SAFETY: only has `f64` fields, so there is no padding, and all bytes are valid.
@@ -1464,14 +1492,25 @@ struct Work<'a> {
     stream: &'a Stream,
     kernels: Kernels,
     n: u32,
-    /// Two for each block.
+    /// Three for each block.
     sums: Buffer<f64>,
     state: Buffer<State>,
     /// The length of the right side.
     size: f64,
 }
 
-impl Work<'_> {
+impl<'a> Work<'a> {
+    fn new(stream: &'a Stream, kernels: Kernels, n: u32) -> Result<Self> {
+        Ok(Work {
+            stream,
+            kernels,
+            n,
+            sums: Buffer::zeroed(stream, 3 * MOST_BLOCKS)?,
+            state: Buffer::zeroed(stream, 1)?,
+            size: 1.0,
+        })
+    }
+
     fn blocks(&self) -> u32 {
         self.n.div_ceil(4 * BLOCK).min(MOST_BLOCKS as u32)
     }
@@ -1502,7 +1541,7 @@ impl Work<'_> {
         let (blocks, n) = (self.blocks(), self.n);
         let args = args(&self.state, &mut self.sums, n, n.div_ceil(blocks));
         // SAFETY: the caller guarantees the arguments. The kernels stay within `n` elements
-        // of each vector and two sums for each block.
+        // of each vector and three sums for each block.
         unsafe { self.stream.launch(kernel, Grid::new(blocks, BLOCK), args) }
     }
 
@@ -1513,7 +1552,7 @@ impl Work<'_> {
     unsafe fn finish(&mut self, kernel: &Kernel) -> Result<()> {
         let blocks = self.blocks();
         let args = (&mut self.state, &self.sums, blocks);
-        // SAFETY: guaranteed by the caller. It reads two sums for each block.
+        // SAFETY: guaranteed by the caller. It reads three sums for each block.
         unsafe { self.stream.launch(kernel, Grid::new(1, BLOCK), args) }
     }
 
@@ -1522,7 +1561,7 @@ impl Work<'_> {
         let blocks = self.blocks();
         let args = (&mut self.state, &self.sums, blocks, enough * enough);
         let kernel = &self.kernels.finish_start;
-        // SAFETY: the arguments match, and it reads two sums for each block.
+        // SAFETY: the arguments match, and it reads three sums for each block.
         unsafe { self.stream.launch(kernel, Grid::new(1, BLOCK), args) }
     }
 
@@ -1531,7 +1570,7 @@ impl Work<'_> {
     ///
     /// # Safety
     /// Both must have `n` elements and be usable on this stream.
-    unsafe fn apply<T: Real>(
+    unsafe fn apply<T: Field>(
         &self,
         better: &mut Better<'_, T>,
         r: &Buffer<T>,
@@ -1541,7 +1580,9 @@ impl Work<'_> {
         unsafe {
             match better {
                 Better::Lu(factors) => self.solve_lu(factors, r, z),
-                Better::Multigrid { levels, .. } => self.cycle(levels, r, z),
+                Better::Multigrid { levels, .. } => {
+                    (0..T::PARTS).try_for_each(|part| self.cycle(levels, part, r, z))
+                }
             }
         }
     }
@@ -1549,11 +1590,14 @@ impl Work<'_> {
     /// Queues one round through all levels: smooth, solve what remains on the next level,
     /// and smooth again. That is symmetric if the matrix is.
     ///
+    /// This is for one part of complex numbers, and leaves the other one in `z` as it is.
+    ///
     /// # Safety
-    /// As for `apply`.
-    unsafe fn cycle<T: Real>(
+    /// As for `apply`, and `part` must be less than `T::PARTS`.
+    unsafe fn cycle<T: Field>(
         &self,
         levels: &mut [Level],
+        part: u32,
         r: &Buffer<T>,
         z: &mut Buffer<T>,
     ) -> Result<()> {
@@ -1577,7 +1621,7 @@ impl Work<'_> {
         // SAFETY of all launches: the arguments match. `multigrid` made matrices and vectors
         // whose sizes fit together, with `n` rows on the first level.
         unsafe {
-            run!(enter, self.n, (&mut levels[0].b, r, 1.0 / self.size));
+            run!(enter, self.n, (&mut levels[0].b, r, 1.0 / self.size, part));
             for i in 0..levels.len() {
                 let (l, rest) = levels[i..].split_first_mut().expect("not empty");
                 if let Next::Inverse(inverse) = &l.next {
@@ -1600,7 +1644,7 @@ impl Work<'_> {
                     std::mem::swap(&mut l.x, &mut l.y);
                 }
             }
-            run!(leave, self.n, (z, &levels[0].x));
+            run!(leave, self.n, (z, &levels[0].x, part));
         }
         Ok(())
     }
@@ -1609,7 +1653,7 @@ impl Work<'_> {
     ///
     /// # Safety
     /// The vectors must be usable on this stream.
-    unsafe fn solve_lu<T: Real>(
+    unsafe fn solve_lu<T: Field>(
         &self,
         f: &mut Factors<'_, T>,
         r: &Buffer<T>,
@@ -1642,7 +1686,7 @@ impl Work<'_> {
     }
 
     /// The length of `v`, which has `n` elements. Waits for the GPU.
-    fn norm<T: Real>(&mut self, v: &Buffer<T>) -> Result<f64> {
+    fn norm<T: Field>(&mut self, v: &Buffer<T>) -> Result<f64> {
         let k = self.kernels.clone();
         // SAFETY: the arguments match.
         unsafe {
@@ -1654,7 +1698,7 @@ impl Work<'_> {
 
     /// Computes `r = b - a * x` and its length. The solvers update `r` in each step, but
     /// that drifts away from the truth. Waits for the GPU.
-    fn residual<T: Real>(
+    fn residual<T: Field>(
         &mut self,
         a: &mut Sparse<'_, T>,
         b: &Buffer<T>,
@@ -1672,12 +1716,30 @@ impl Work<'_> {
     }
 }
 
-/// The default one is the fastest, but does not support the transpose.
-fn algorithm(transposed: bool) -> hs::hipsparseSpMVAlg_t {
-    if transposed {
-        hs::hipsparseSpMVAlg_t::HIPSPARSE_SPMV_CSR_ALG2
-    } else {
-        hs::hipsparseSpMVAlg_t::HIPSPARSE_SPMV_ALG_DEFAULT
+/// What to do with the matrix in a product.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Op {
+    Plain,
+    Transposed,
+    ConjugateTransposed,
+}
+
+impl Op {
+    fn raw(self) -> hs::hipsparseOperation_t {
+        type Raw = hs::hipsparseOperation_t;
+        match self {
+            Op::Plain => Raw::HIPSPARSE_OPERATION_NON_TRANSPOSE,
+            Op::Transposed => Raw::HIPSPARSE_OPERATION_TRANSPOSE,
+            Op::ConjugateTransposed => Raw::HIPSPARSE_OPERATION_CONJUGATE_TRANSPOSE,
+        }
+    }
+
+    /// The default one is the fastest, but does not support the transpose.
+    fn algorithm(self) -> hs::hipsparseSpMVAlg_t {
+        match self {
+            Op::Plain => hs::hipsparseSpMVAlg_t::HIPSPARSE_SPMV_ALG_DEFAULT,
+            _ => hs::hipsparseSpMVAlg_t::HIPSPARSE_SPMV_CSR_ALG2,
+        }
     }
 }
 
@@ -1739,14 +1801,6 @@ fn colors(offsets: &[i32], columns: &[i32]) -> Vec<u32> {
     color
 }
 
-fn op(transposed: bool) -> hs::hipsparseOperation_t {
-    if transposed {
-        hs::hipsparseOperation_t::HIPSPARSE_OPERATION_TRANSPOSE
-    } else {
-        hs::hipsparseOperation_t::HIPSPARSE_OPERATION_NON_TRANSPOSE
-    }
-}
-
 fn invalid(why: String) -> Error {
     Error::InvalidSystem(why)
 }
@@ -1764,20 +1818,26 @@ fn check_shape(rows: usize, cols: usize, len: usize) -> Result<()> {
 }
 
 mod sealed {
-    use super::hs;
+    use super::{Complex, hs};
     use std::ffi::c_void;
 
     /// # Safety
     /// As for the hipSPARSE functions.
     #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-    pub trait Number: Copy + Send + Sync {
+    pub trait Number: Copy + Send + Sync + PartialEq {
         const DATA_TYPE: hs::hipDataType;
         /// The distance from 1 to the next number.
         const EPS: f64;
+        /// 2 for complex numbers, or 1.
+        const PARTS: u32;
         /// For compiling `sparse.hip`.
-        const DEFINE: &str;
+        const DEFINES: &[&str];
         fn new(x: f64) -> Self;
-        fn get(self) -> f64;
+        fn real(self) -> f64;
+        fn imaginary(self) -> f64;
+        fn is_finite(self) -> bool;
+        /// One divided by this, which is not 0.
+        fn inverse(self) -> Self;
         fn plus(self, other: Self) -> Self;
         unsafe fn ilu_size(
             h: hs::hipsparseHandle_t,
@@ -1817,18 +1877,17 @@ mod sealed {
     }
 
     macro_rules! number {
-        ($t:ty, $data:ident, $define:literal, $size:ident, $analysis:ident, $ilu:ident) => {
+        (
+            $t:ty, $data:ident, $eps:expr, $parts:literal, $defines:expr, $size:ident, $analysis:ident, $ilu:ident,
+            { $($methods:tt)* }
+        ) => {
             // SAFETY of all calls: guaranteed by the caller.
             impl Number for $t {
                 const DATA_TYPE: hs::hipDataType = hs::hipDataType::$data;
-                const EPS: f64 = <$t>::EPSILON as f64;
-                const DEFINE: &str = $define;
-                fn new(x: f64) -> Self {
-                    x as $t
-                }
-                fn get(self) -> f64 {
-                    self.into()
-                }
+                const EPS: f64 = $eps;
+                const PARTS: u32 = $parts;
+                const DEFINES: &[&str] = &$defines;
+                $($methods)*
                 fn plus(self, other: Self) -> Self {
                     self + other
                 }
@@ -1843,7 +1902,9 @@ mod sealed {
                     info: hs::csrilu02Info_t,
                     size: *mut i32,
                 ) -> hs::hipsparseStatus_t {
-                    unsafe { hs::$size(h, n, len, matrix, values, offsets, columns, info, size) }
+                    unsafe {
+                        hs::$size(h, n, len, matrix, values.cast(), offsets, columns, info, size)
+                    }
                 }
                 unsafe fn ilu_analysis(
                     h: hs::hipsparseHandle_t,
@@ -1859,7 +1920,7 @@ mod sealed {
                 ) -> hs::hipsparseStatus_t {
                     unsafe {
                         hs::$analysis(
-                            h, n, len, matrix, values, offsets, columns, info, policy, work,
+                            h, n, len, matrix, values.cast(), offsets, columns, info, policy, work,
                         )
                     }
                 }
@@ -1877,7 +1938,7 @@ mod sealed {
                 ) -> hs::hipsparseStatus_t {
                     unsafe {
                         hs::$ilu(
-                            h, n, len, matrix, values, offsets, columns, info, policy, work,
+                            h, n, len, matrix, values.cast(), offsets, columns, info, policy, work,
                         )
                     }
                 }
@@ -1887,17 +1948,113 @@ mod sealed {
     number!(
         f32,
         HIP_R_32F,
-        "-DREAL=float",
+        f32::EPSILON as f64,
+        1,
+        ["-DREAL=float"],
         hipsparseScsrilu02_bufferSize,
         hipsparseScsrilu02_analysis,
-        hipsparseScsrilu02
+        hipsparseScsrilu02,
+        {
+            fn new(x: f64) -> Self {
+                x as f32
+            }
+            fn real(self) -> f64 {
+                self.into()
+            }
+            fn imaginary(self) -> f64 {
+                0.0
+            }
+            fn is_finite(self) -> bool {
+                self.is_finite()
+            }
+            fn inverse(self) -> Self {
+                1.0 / self
+            }
+        }
     );
     number!(
         f64,
         HIP_R_64F,
-        "-DREAL=double",
+        f64::EPSILON,
+        1,
+        ["-DREAL=double"],
         hipsparseDcsrilu02_bufferSize,
         hipsparseDcsrilu02_analysis,
-        hipsparseDcsrilu02
+        hipsparseDcsrilu02,
+        {
+            fn new(x: f64) -> Self {
+                x
+            }
+            fn real(self) -> f64 {
+                self
+            }
+            fn imaginary(self) -> f64 {
+                0.0
+            }
+            fn is_finite(self) -> bool {
+                self.is_finite()
+            }
+            fn inverse(self) -> Self {
+                1.0 / self
+            }
+        }
+    );
+    number!(
+        Complex<f32>,
+        HIP_C_32F,
+        f32::EPSILON as f64,
+        2,
+        ["-DREAL=float", "-DCOMPLEX"],
+        hipsparseCcsrilu02_bufferSize,
+        hipsparseCcsrilu02_analysis,
+        hipsparseCcsrilu02,
+        {
+            fn new(x: f64) -> Self {
+                Complex::new(x as f32, 0.0)
+            }
+            fn real(self) -> f64 {
+                self.re.into()
+            }
+            fn imaginary(self) -> f64 {
+                self.im.into()
+            }
+            fn is_finite(self) -> bool {
+                self.re.is_finite() && self.im.is_finite()
+            }
+            fn inverse(self) -> Self {
+                // Scaled, because squares could overflow.
+                let size = self.re.abs().max(self.im.abs());
+                (self / size).inv() / size
+            }
+        }
+    );
+    number!(
+        Complex<f64>,
+        HIP_C_64F,
+        f64::EPSILON,
+        2,
+        ["-DREAL=double", "-DCOMPLEX"],
+        hipsparseZcsrilu02_bufferSize,
+        hipsparseZcsrilu02_analysis,
+        hipsparseZcsrilu02,
+        {
+            fn new(x: f64) -> Self {
+                Complex::new(x, 0.0)
+            }
+            fn real(self) -> f64 {
+                self.re
+            }
+            fn imaginary(self) -> f64 {
+                self.im
+            }
+            fn is_finite(self) -> bool {
+                self.re.is_finite() && self.im.is_finite()
+            }
+            fn inverse(self) -> Self {
+                // Scaled, because squares could overflow.
+                let size = self.re.abs().max(self.im.abs());
+                (self / size).inv() / size
+            }
+        }
     );
 }

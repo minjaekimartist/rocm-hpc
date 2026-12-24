@@ -1,23 +1,83 @@
-// The vector part of the solvers in `sparse.rs`. REAL is the element type.
+// The vector part of the solvers in `sparse.rs`. The element type is REAL, or complex numbers
+// of it with COMPLEX.
 //
 // The host queues many of them without looking at the results, so after the
 // end, the rest must not change anything.
 //
 // Vectors are split into one part of `per_block` elements for each block. Sums are computed
-// in double: per block into `sums`, which has two for each, and then by the `finish_`
-// kernels, which are a single block.
+// in double: per block into `sums`, which has three for each, and then by the `finish_`
+// kernels, which are a single block. A complex sum takes two of the three.
+//
+// Products of vectors conjugate the first one.
+
+#ifdef COMPLEX
+
+template <typename R> struct Number {
+    R re, im;
+    Number() = default;
+    __device__ Number(R re, R im) : re(re), im(im) {}
+    template <typename Q> __device__ Number(Number<Q> x) : re(x.re), im(x.im) {}
+};
+typedef Number<REAL> T;
+typedef Number<double> Wide;
+
+#define OPERATOR template <typename R> __device__ Number<R> operator
+OPERATOR+(Number<R> a, Number<R> b) { return {a.re + b.re, a.im + b.im}; }
+OPERATOR-(Number<R> a, Number<R> b) { return {a.re - b.re, a.im - b.im}; }
+OPERATOR*(Number<R> a, Number<R> b) { return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re}; }
+OPERATOR*(R a, Number<R> b) { return {a * b.re, a * b.im}; }
+OPERATOR/(Number<R> a, R b) { return {a.re / b, a.im / b}; }
+// Without squares, which could overflow.
+OPERATOR/(Number<R> a, Number<R> b) {
+    if (fabs(b.re) >= fabs(b.im)) {
+        R q = b.im / b.re, d = b.re + b.im * q;
+        return {(a.re + a.im * q) / d, (a.im - a.re * q) / d};
+    }
+    R q = b.re / b.im, d = b.re * q + b.im;
+    return {(a.re * q + a.im) / d, (a.im * q - a.re) / d};
+}
+template <typename R> __device__ void operator+=(Number<R>& a, Number<R> b) { a = a + b; }
+template <typename R> __device__ void operator-=(Number<R>& a, Number<R> b) { a = a - b; }
+
+__device__ Wide dot(T a, T b) {
+    return {(double)a.re * b.re + (double)a.im * b.im, (double)a.re * b.im - (double)a.im * b.re};
+}
+__device__ double real_dot(T a, T b) { return (double)a.re * b.re + (double)a.im * b.im; }
+__device__ double real(Wide a) { return a.re; }
+__device__ Wide wide(double a) { return {a, 0}; }
+__device__ bool is_zero(Wide a) { return a.re == 0 && a.im == 0; }
+__device__ bool is_finite(Wide a) { return isfinite(a.re) && isfinite(a.im); }
+__device__ T one_over(T a) { return T(Wide(1, 0) / Wide(a)); }
+// The real or the imaginary part.
+__device__ REAL& part_of(T& a, unsigned part) { return part == 0 ? a.re : a.im; }
+__device__ REAL part_of(const T& a, unsigned part) { return part == 0 ? a.re : a.im; }
+
+#else
 
 typedef REAL T;
+typedef double Wide;
+
+__device__ Wide dot(T a, T b) { return (double)a * b; }
+__device__ double real_dot(T a, T b) { return (double)a * b; }
+__device__ double real(Wide a) { return a; }
+__device__ Wide wide(double a) { return a; }
+__device__ bool is_zero(Wide a) { return a == 0; }
+__device__ bool is_finite(Wide a) { return isfinite(a); }
+__device__ T one_over(T a) { return (T)1 / a; }
+__device__ T& part_of(T& a, unsigned) { return a; }
+__device__ T part_of(const T& a, unsigned) { return a; }
+
+#endif
 
 struct State {
-    double rz;     // r * z, where z is r times `scale`
     double pq;     // p * q, where q is the matrix times p
     double rr;     // r * r
     double enough; // stop when `rr` is at most this
-    double alpha, beta;
     double end;    // 0 while running, or one of the reasons below
     double steps;
-    double omega; // only for BiCGSTAB
+    Wide rz;       // r * z, where z is r times `scale`
+    Wide alpha, beta;
+    Wide omega; // only for BiCGSTAB
 };
 #define SMALL_ENOUGH 1
 #define INDEFINITE 2
@@ -46,19 +106,36 @@ __device__ double block_sum(double* shared, double v) {
 __device__ void store_sum(double* sums, unsigned which, double v) {
     __shared__ double shared[256];
     v = block_sum(shared, v);
-    if (threadIdx.x == 0) sums[2 * blockIdx.x + which] = v;
+    if (threadIdx.x == 0) sums[3 * blockIdx.x + which] = v;
 }
+
+#ifdef COMPLEX
+__device__ void store_sum(double* sums, unsigned which, Wide v) {
+    store_sum(sums, which, v.re);
+    store_sum(sums, which + 1, v.im);
+}
+#endif
 
 __device__ double total(const double* sums, unsigned which, unsigned blocks) {
     __shared__ double shared[256];
     double v = 0;
-    for (unsigned b = threadIdx.x; b < blocks; b += blockDim.x) v += sums[2 * b + which];
+    for (unsigned b = threadIdx.x; b < blocks; b += blockDim.x) v += sums[3 * b + which];
     return block_sum(shared, v);
+}
+
+// One that was stored as `Wide`.
+__device__ Wide wide_total(const double* sums, unsigned which, unsigned blocks) {
+#ifdef COMPLEX
+    double re = total(sums, which, blocks);
+    return {re, total(sums, which + 1, blocks)};
+#else
+    return total(sums, which, blocks);
+#endif
 }
 
 extern "C" __global__ void squares(double* sums, const T* r, unsigned n, unsigned per_block) {
     double rr = 0;
-    FOR_MY_ELEMENTS(i) rr += (double)r[i] * r[i];
+    FOR_MY_ELEMENTS(i) rr += real_dot(r[i], r[i]);
     store_sum(sums, 0, rr);
 }
 
@@ -67,7 +144,7 @@ extern "C" __global__ void finish_squares(State* s, const double* sums, unsigned
     if (threadIdx.x == 0) s->rr = rr;
 }
 
-// Conjugate gradients. Each step runs `curvature`, `finish_curvature`, `advance`,
+// Conjugate gradients, where all of these numbers are real. Each step runs `curvature`, `finish_curvature`, `advance`,
 // `finish_advance` and `direction`.
 
 // p = z
@@ -76,7 +153,7 @@ extern "C" __global__ void start(double* sums, T* p, const T* r, const T* scale,
     FOR_MY_ELEMENTS(i) {
         T z = r[i] * scale[i];
         p[i] = z;
-        rz += (double)r[i] * z;
+        rz += real_dot(r[i], z);
     }
     store_sum(sums, 0, rz);
 }
@@ -84,14 +161,14 @@ extern "C" __global__ void start(double* sums, T* p, const T* r, const T* scale,
 extern "C" __global__ void finish_start(State* s, const double* sums, unsigned blocks, double enough) {
     double rz = total(sums, 0, blocks);
     if (threadIdx.x != 0) return;
-    s->rz = rz;
+    s->rz = wide(rz);
     s->enough = enough;
     s->end = 0;
 }
 
 extern "C" __global__ void curvature(double* sums, const T* p, const T* q, unsigned n, unsigned per_block) {
-    double pq = 0;
-    FOR_MY_ELEMENTS(i) pq += (double)p[i] * q[i];
+    Wide pq = {};
+    FOR_MY_ELEMENTS(i) pq += dot(p[i], q[i]);
     store_sum(sums, 0, pq);
 }
 
@@ -101,7 +178,7 @@ extern "C" __global__ void finish_curvature(State* s, const double* sums, unsign
     s->pq = pq;
     if (!(pq >= 0)) {
         s->end = INDEFINITE; // or NaN
-    } else if (pq == 0 || s->rz == 0) {
+    } else if (pq == 0 || is_zero(s->rz)) {
         s->end = UNDERFLOW;
     } else {
         s->alpha = s->rz / pq;
@@ -113,14 +190,14 @@ extern "C" __global__ void finish_curvature(State* s, const double* sums, unsign
 extern "C" __global__ void advance(const State* s, double* sums, T* x, T* r, const T* p, const T* q, const T* scale,
                                    unsigned n, unsigned per_block) {
     if (s->end != 0) return;
-    T alpha = s->alpha;
+    REAL alpha = real(s->alpha);
     double rr = 0, rz = 0;
     FOR_MY_ELEMENTS(i) {
         x[i] += alpha * p[i];
         T v = r[i] - alpha * q[i];
         r[i] = v;
-        rr += (double)v * v;
-        rz += (double)v * (v * scale[i]);
+        rr += real_dot(v, v);
+        rz += real_dot(v, v * scale[i]);
     }
     store_sum(sums, 0, rr);
     store_sum(sums, 1, rz);
@@ -130,15 +207,15 @@ extern "C" __global__ void finish_advance(State* s, const double* sums, unsigned
     double rr = total(sums, 0, blocks), rz = total(sums, 1, blocks);
     if (threadIdx.x != 0 || s->end != 0) return;
     s->rr = rr;
-    s->beta = rz / s->rz;
-    s->rz = rz;
+    s->beta = wide(rz / real(s->rz));
+    s->rz = wide(rz);
     if (rr <= s->enough) s->end = SMALL_ENOUGH;
 }
 
 // p = z + beta * p
 extern "C" __global__ void direction(const State* s, T* p, const T* r, const T* scale, unsigned n, unsigned per_block) {
     if (s->end != 0) return;
-    T beta = s->beta;
+    REAL beta = real(s->beta);
     FOR_MY_ELEMENTS(i) p[i] = r[i] * scale[i] + beta * p[i];
 }
 
@@ -155,16 +232,16 @@ extern "C" __global__ void bi_start(double* sums, T* r0, T* p, T* y, const T* r,
         T v = r[i];
         r0[i] = p[i] = v;
         y[i] = v * scale[i];
-        rr += (double)v * v;
+        rr += real_dot(v, v);
     }
     store_sum(sums, 0, rr);
 }
 
 extern "C" __global__ void finish_alpha(State* s, const double* sums, unsigned blocks) {
-    double r0v = total(sums, 0, blocks);
+    Wide r0v = wide_total(sums, 0, blocks);
     if (threadIdx.x != 0 || s->end != 0) return;
-    double alpha = s->rz / r0v;
-    if (r0v == 0 || !isfinite(alpha)) {
+    Wide alpha = s->rz / r0v;
+    if (is_zero(r0v) || !is_finite(alpha)) {
         s->end = BREAKDOWN;
     } else {
         s->alpha = alpha;
@@ -184,20 +261,22 @@ extern "C" __global__ void half_step(const State* s, T* r, T* z, const T* v, con
 }
 
 extern "C" __global__ void stabilize(double* sums, const T* r, const T* t, unsigned n, unsigned per_block) {
-    double tr = 0, tt = 0;
+    Wide tr = {};
+    double tt = 0;
     FOR_MY_ELEMENTS(i) {
-        tr += (double)t[i] * r[i];
-        tt += (double)t[i] * t[i];
+        tr += dot(t[i], r[i]);
+        tt += real_dot(t[i], t[i]);
     }
     store_sum(sums, 0, tr);
-    store_sum(sums, 1, tt);
+    store_sum(sums, 2, tt);
 }
 
 extern "C" __global__ void finish_stabilize(State* s, const double* sums, unsigned blocks) {
-    double tr = total(sums, 0, blocks), tt = total(sums, 1, blocks);
+    Wide tr = wide_total(sums, 0, blocks);
+    double tt = total(sums, 2, blocks);
     if (threadIdx.x != 0 || s->end != 0) return;
     // With `r` = 0, the first half of the step was enough.
-    s->omega = tt == 0 ? 0 : tr / tt;
+    s->omega = tt == 0 ? wide(0) : tr / tt;
 }
 
 // x += alpha * y + omega * z, r -= omega * t
@@ -205,20 +284,22 @@ extern "C" __global__ void full_step(const State* s, double* sums, T* x, T* r, c
                                      const T* t, unsigned n, unsigned per_block) {
     if (s->end != 0) return;
     T alpha = s->alpha, omega = s->omega;
-    double rr = 0, r0r = 0;
+    double rr = 0;
+    Wide r0r = {};
     FOR_MY_ELEMENTS(i) {
         x[i] += alpha * y[i] + omega * z[i];
         T w = r[i] - omega * t[i];
         r[i] = w;
-        rr += (double)w * w;
-        r0r += (double)r0[i] * w;
+        rr += real_dot(w, w);
+        r0r += dot(r0[i], w);
     }
     store_sum(sums, 0, rr);
     store_sum(sums, 1, r0r);
 }
 
 extern "C" __global__ void finish_full_step(State* s, const double* sums, unsigned blocks) {
-    double rr = total(sums, 0, blocks), r0r = total(sums, 1, blocks);
+    double rr = total(sums, 0, blocks);
+    Wide r0r = wide_total(sums, 1, blocks);
     if (threadIdx.x != 0 || s->end != 0) return;
     s->steps += 1;
     s->rr = rr;
@@ -226,7 +307,7 @@ extern "C" __global__ void finish_full_step(State* s, const double* sums, unsign
     s->rz = r0r;
     if (rr <= s->enough) {
         s->end = SMALL_ENOUGH;
-    } else if (r0r == 0 || s->omega == 0 || !isfinite(s->beta) || !isfinite(rr)) {
+    } else if (is_zero(r0r) || is_zero(s->omega) || !is_finite(s->beta) || !isfinite(rr)) {
         s->end = BREAKDOWN;
     }
 }
@@ -273,7 +354,7 @@ extern "C" __global__ void upper(T* z, T* w, const int* rows, const T* inverse, 
     T v = w[i];
     size_t k = starts[i];
     for (int left = lengths[i]; left > 0; left--, k += stride) v -= values[k] * w[columns[k]];
-    v *= inverse[i];
+    v = v * inverse[i];
     w[i] = v;
     z[rows[i]] = v;
 }
@@ -291,20 +372,21 @@ extern "C" __global__ void finish_residual(State* s, const double* sums, unsigne
 extern "C" __global__ void finish_beta(State* s, const double* sums, unsigned blocks) {
     double rz = total(sums, 0, blocks);
     if (threadIdx.x != 0 || s->end != 0) return;
-    s->beta = rz / s->rz;
-    s->rz = rz;
+    s->beta = wide(rz / real(s->rz));
+    s->rz = wide(rz);
     if (!(rz > 0)) s->end = BREAKDOWN; // the factors are not positive definite
 }
 
 // p = z + beta * p
 extern "C" __global__ void direction_lu(const State* s, T* p, const T* z, unsigned n, unsigned per_block) {
     if (s->end != 0) return;
-    T beta = s->beta;
+    REAL beta = real(s->beta);
     FOR_MY_ELEMENTS(i) p[i] = z[i] + beta * p[i];
 }
 
 // Multigrid, all in float, which is enough to improve a solution and twice as fast. The
-// matrices are stored like the factors above, with rows in their original order.
+// matrices are stored like the factors above, with rows in their original order. They are
+// real, so for complex vectors, this runs for the real and then for the imaginary part.
 
 #define MATRIX const unsigned *starts, const int *lengths, const int *columns, const float *values, unsigned stride
 #define MY_ROW(i)                                                                             \
@@ -319,14 +401,14 @@ __device__ float row_times(MATRIX, unsigned i, const float* x) {
 }
 
 // b = r * factor, which avoids extreme values
-extern "C" __global__ void enter(float* b, const T* r, double factor, unsigned n) {
+extern "C" __global__ void enter(float* b, const T* r, double factor, unsigned part, unsigned n) {
     MY_ROW(i);
-    b[i] = r[i] * factor;
+    b[i] = part_of(r[i], part) * factor;
 }
 
-extern "C" __global__ void leave(T* z, const float* x, unsigned n) {
+extern "C" __global__ void leave(T* z, const float* x, unsigned part, unsigned n) {
     MY_ROW(i);
-    z[i] = x[i];
+    part_of(z[i], part) = x[i];
 }
 
 // Smoothing, starting from 0.
@@ -361,28 +443,32 @@ extern "C" __global__ void add_times(float* y, const float* x, MATRIX, unsigned 
 
 // After new values.
 
-// `at` has the place of each diagonal element, or -1. Sets `bad` if one is not positive.
+// `at` has the place of each diagonal element, or -1. Sets `bad` if the real part of one is
+// not positive.
 extern "C" __global__ void invert_diagonal(T* scale, int* bad, const int* at, const T* values, unsigned n) {
     MY_ROW(i);
-    T d = at[i] < 0 ? (T)0 : values[at[i]];
-    scale[i] = d == 0 ? (T)1 : (T)1 / d;
-    if (!(d > 0)) *bad = 1;
+    T d = {};
+    if (at[i] >= 0) d = values[at[i]];
+    scale[i] = is_zero(d) ? T(wide(1)) : one_over(d);
+    if (!(real(d) > 0)) *bad = 1;
 }
 
-extern "C" __global__ void gather(T* to, const T* from, const int* source, unsigned n) {
+extern "C" __global__ void gather(T* to, const T* from, const int* source, double factor, unsigned n) {
     MY_ROW(i);
-    to[i] = from[source[i]];
+    to[i] = (REAL)factor * from[source[i]];
 }
 
-// Takes the factors apart, which come as one matrix, stored row by row.
+// Takes the factors apart, which come as one matrix, stored row by row. They are those of the
+// matrix times `factor`.
 extern "C" __global__ void split(T* inverse, T* lower, T* upper, const T* values, const int* offsets,
-                                 const int* diagonal, const unsigned* lower_starts, unsigned lower_stride,
+                                 const int* diagonal, double factor, const unsigned* lower_starts, unsigned lower_stride,
                                  const unsigned* upper_starts, unsigned upper_stride, unsigned n) {
     MY_ROW(i);
     int d = diagonal[i];
-    inverse[i] = (T)1 / values[d];
+    inverse[i] = (REAL)factor * one_over(values[d]);
+    REAL undo = 1 / factor;
     size_t to = lower_starts[i];
     for (int k = offsets[i]; k < d; k++, to += lower_stride) lower[to] = values[k];
     to = upper_starts[i];
-    for (int k = d + 1, end = offsets[i + 1]; k < end; k++, to += upper_stride) upper[to] = values[k];
+    for (int k = d + 1, end = offsets[i + 1]; k < end; k++, to += upper_stride) upper[to] = undo * values[k];
 }
