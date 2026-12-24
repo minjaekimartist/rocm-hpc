@@ -413,6 +413,20 @@ impl<T: Field> Rows<T> {
 }
 
 impl Rows<f32> {
+    /// For rows of these lengths, as a single group. All elements are 0.
+    fn with_space(stream: &Stream, parts: &[Range<usize>]) -> Result<Self> {
+        let places = Places::new(&[0, parts.len() as u32], parts);
+        let starts: Vec<u32> = places.starts.iter().map(|&s| s as u32).collect();
+        let lengths: Vec<i32> = parts.iter().map(|p| p.len() as i32).collect();
+        Ok(Rows {
+            starts: Buffer::from_slice(stream, &starts)?,
+            lengths: Buffer::from_slice(stream, &lengths)?,
+            columns: Buffer::zeroed(stream, places.end)?,
+            values: Buffer::zeroed(stream, places.end)?,
+            stride: places.stride as u32,
+        })
+    }
+
     /// Takes over the values of the matrix that this was made for, as a single group.
     fn set(&mut self, stream: &Stream, a: &Csr) -> Result<()> {
         let parts = a.parts();
@@ -705,8 +719,9 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// again, because it reuses everything that only depends on where elements are. Waits
     /// for the GPU. If you called neither, there is nothing to do.
     ///
-    /// For multigrid, the first call takes longer than later ones, because it prepares them. If
-    /// the GPU does not have enough memory for this, the CPU does the work, which is slower.
+    /// For multigrid, the first call takes longer than later ones, because it prepares them. From
+    /// then on, it keeps about 4 times the memory of an `f64` matrix on the GPU. If there is not
+    /// enough, this does the same as calling `multigrid` again.
     ///
     /// Multigrid keeps the way in which it combined unknowns for the old values. That is
     /// fine if values change by a few times. If neighbors that were alike now differ by
@@ -896,11 +911,11 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// elements alone, so any grid or mesh is fine. For systems of another kind, such as
     /// elasticity or strong flow, it can take more steps or not converge.
     ///
-    /// The preparation is on the CPU and can take longer than solving, so keep the matrix
-    /// for further solutions. On the GPU, it needs roughly 2 times the
-    /// memory of an `f64` matrix, or 3 times that of an `f32` one. It also keeps some main
-    /// memory for [`refresh`](Self::refresh), about 2 to 3 times that of the matrix. The first
-    /// refresh moves this to the GPU, where it takes about 4 times that of an `f64` matrix.
+    /// The preparation can take longer than solving, so keep the matrix for further solutions.
+    /// On the GPU, the result needs roughly 2 times the memory of an `f64` matrix, or 3 times that
+    /// of an `f32` one. The preparation itself needs about 6 times that of an `f64` matrix for a
+    /// short time. If there is not enough, the CPU does more of the work, which takes about 3 times
+    /// as long. [`refresh`](Self::refresh) can need more memory.
     ///
     /// For complex matrices, it only uses the real parts of the elements, and the sizes of the
     /// imaginary parts on the diagonal. That is good if the real parts make a system of the
@@ -912,31 +927,15 @@ impl<'s, T: Field> Sparse<'s, T> {
     ///
     /// [`incomplete_lu`]: Self::incomplete_lu
     pub fn multigrid(&mut self) -> Result<()> {
-        let ([n, cols], stream) = (self.shape, self.stream);
+        let [n, cols] = self.shape;
         let Some(helper) = &mut self.helper else {
             return Err(invalid(format!(
                 "multigrid: needs a square matrix, not {n}x{cols}"
             )));
         };
         helper.better = None;
-        let values = self.multigrid_values()?;
-        let offsets = stream.read(&self.offsets)?;
-        let a = Csr {
-            cols,
-            offsets: offsets.into_iter().map(|o| o as usize).collect(),
-            columns: stream.read(&self.columns)?,
-            values,
-        };
-        let mut setup = multigrid::levels(a);
-        let mut levels = Vec::new();
-        for from in &mut setup {
-            levels.push(Level::new(stream, from)?);
-            from.forget();
-        }
-        let setup = galerkin::Setup::Cpu {
-            levels: setup,
-            try_gpu: true,
-        };
+        let (levels, ups) = self.new_levels()?;
+        let setup = galerkin::Setup::Ways(ups);
         if let Some(helper) = &mut self.helper {
             helper.better = Some(Better::Multigrid { levels, setup });
         }

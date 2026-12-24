@@ -1,8 +1,9 @@
-//! Sets up algebraic multigrid on the CPU (smoothed aggregation): from a matrix, a
+//! Sets up algebraic multigrid (smoothed aggregation): from a matrix, a
 //! hierarchy of ever smaller ones that act alike on smooth vectors. It only looks at the
 //! elements, so it needs no grid.
 //!
-//! All results are the same for any number of threads.
+//! This has the parts for the CPU, whose results are the same for any number of threads. The
+//! GPU does the rest, see `galerkin.rs`, but if it can not, `levels` does everything here.
 
 use std::{ops::Range, thread};
 
@@ -26,8 +27,8 @@ pub(super) fn in_parallel<A: Send, R: Send>(
 }
 
 /// Matrices of at most this size are inverted.
-const SMALL: usize = 400;
-const MOST_LEVELS: usize = 20;
+pub(super) const SMALL: usize = 400;
+pub(super) const MOST_LEVELS: usize = 20;
 
 /// Like `Sparse`, on the CPU. The columns of a row can have any order.
 #[derive(Debug, Clone)]
@@ -112,7 +113,7 @@ impl Csr {
         }
     }
 
-    fn times(&self, other: &Csr) -> Csr {
+    pub fn times(&self, other: &Csr) -> Csr {
         Csr::build(self.rows(), other.cols, |rows, to| {
             // Where the element of each column is, if that is in the current row.
             let mut at = vec![usize::MAX; other.cols];
@@ -134,40 +135,7 @@ impl Csr {
         })
     }
 
-    /// Computes the values of `down * a * up` again, where this has its elements in place.
-    fn set_product(&mut self, down: &Csr, a: &Csr, up: &Csr) {
-        let (rows, cols) = (self.rows(), self.cols);
-        self.values = vec![0.0; self.columns.len()];
-        let each = rows.div_ceil(threads()).max(64);
-        let (offsets, columns) = (&self.offsets, &self.columns);
-        let mut pieces = Vec::new();
-        let mut rest = &mut self.values[..];
-        for start in (0..rows).step_by(each) {
-            let rows = start..rows.min(start + each);
-            let (piece, others) = rest.split_at_mut(offsets[rows.end] - offsets[start]);
-            pieces.push((rows, piece));
-            rest = others;
-        }
-        in_parallel(pieces, |(rows, values)| {
-            // Where the element of each column is in the current row.
-            let mut at = vec![0; cols];
-            let before = offsets[rows.start];
-            for r in rows {
-                for k in offsets[r]..offsets[r + 1] {
-                    at[columns[k] as usize] = k - before;
-                }
-                for (i, d) in down.row(r) {
-                    for (j, v) in a.row(i) {
-                        for (c, u) in up.row(j) {
-                            values[at[c]] += d * v * u;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    fn transposed(&self) -> Csr {
+    pub fn transposed(&self) -> Csr {
         let mut offsets = vec![0; self.cols + 1];
         for &c in &self.columns {
             offsets[c as usize + 1] += 1;
@@ -270,41 +238,10 @@ impl Part {
     }
 }
 
-impl Level {
-    /// Frees the values that `refresh` computes again.
-    pub fn forget(&mut self) {
-        self.a.values = Vec::new();
-        self.weights = Vec::new();
-    }
-}
-
 /// The GPU uses `f32` here, so avoid extreme values. The solvers do not mind a factor.
-fn without_extremes(values: &mut [f64]) {
+pub(super) fn without_extremes(values: &mut [f64]) {
     let largest = values.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
     values.iter_mut().for_each(|v| *v /= largest);
-}
-
-/// Computes everything for new values of the first matrix, except for the way between
-/// levels. Returns false if that does not work.
-pub(super) fn refresh(levels: &mut [Level], mut values: Vec<f64>) -> bool {
-    without_extremes(&mut values);
-    levels[0].a.values = values;
-    for i in 0..levels.len() {
-        let (level, rest) = levels[i..].split_first_mut().expect("not empty");
-        level.weights = weights(&level.a);
-        match &mut level.next {
-            Next::Coarser { down, up } => rest[0].a.set_product(down, &level.a, up),
-            Next::Inverse(inverse) => match level.a.inverse() {
-                Some(new) => *inverse = new,
-                None => return false,
-            },
-            Next::Nothing => {}
-        }
-        if !level.weights.iter().all(|w| w.is_finite()) {
-            return false;
-        }
-    }
-    true
 }
 
 /// The hierarchy for a square matrix with a positive diagonal.
@@ -317,7 +254,9 @@ pub(super) fn levels(mut a: Csr) -> Vec<Level> {
         let coarser = match inverse {
             Some(inverse) => Err(Next::Inverse(inverse)),
             None if levels.len() + 1 == MOST_LEVELS => Err(Next::Nothing),
-            None => coarser(&a, levels.len()).ok_or(Next::Nothing),
+            None => way_up(&a, levels.len())
+                .and_then(|up| coarser(&a, up))
+                .ok_or(Next::Nothing),
         };
         let (next, smaller) = match coarser {
             Ok((down, up, smaller)) => (Next::Coarser { down, up }, Some(smaller)),
@@ -334,15 +273,23 @@ pub(super) fn levels(mut a: Csr) -> Vec<Level> {
 /// Dividing by the sum of absolute values makes smoothing converge for every symmetric
 /// positive definite matrix, for factors up to 2. This one is good at removing the errors
 /// that smaller matrices can not represent.
-fn weights(a: &Csr) -> Vec<f64> {
+pub(super) fn weights(a: &Csr) -> Vec<f64> {
     let sum = |r| a.row(r).map(|(_, v)| v.abs()).sum::<f64>();
     let weight = |s: f64| if s > 0.0 { 4.0 / 3.0 / s } else { 0.0 };
     (0..a.rows()).map(|r| weight(sum(r))).collect()
 }
 
-/// The matrices to and from the next level, and the one for it. `None` if that would not
-/// be much smaller.
-fn coarser(a: &Csr, level: usize) -> Option<(Csr, Csr, Csr)> {
+/// The matrices to and from the next level, and the one for it. `None` if that does not work.
+fn coarser(a: &Csr, up: Csr) -> Option<(Csr, Csr, Csr)> {
+    let down = up.transposed();
+    let smaller = down.times(&a.times(&up));
+    let fits = smaller.columns.len().max(up.columns.len()) < i32::MAX as usize;
+    let finite = smaller.values.iter().all(|v| v.is_finite());
+    (fits && finite).then_some((down, up, smaller))
+}
+
+/// The matrix from the next level to this one. `None` if the next would not be much smaller.
+pub(super) fn way_up(a: &Csr, level: usize) -> Option<Csr> {
     let n = a.rows();
     let diagonal = a.diagonal();
     // Weak connections say little about how values relate. Ignoring them keeps the next
@@ -356,7 +303,7 @@ fn coarser(a: &Csr, level: usize) -> Option<(Csr, Csr, Csr)> {
     }
     // Each group becomes one unknown. Smoothing how these spread out to their members is
     // what makes the number of steps almost independent of the size.
-    let up = Csr::build(n, count, |rows, to| {
+    Some(Csr::build(n, count, |rows, to| {
         for r in rows {
             let start = to.columns.len();
             let mut add = |c: usize, v: f64| {
@@ -384,12 +331,7 @@ fn coarser(a: &Csr, level: usize) -> Option<(Csr, Csr, Csr)> {
             }
             to.end_row();
         }
-    });
-    let down = up.transposed();
-    let smaller = down.times(&a.times(&up));
-    let fits = smaller.columns.len().max(up.columns.len()) < i32::MAX as usize;
-    let finite = smaller.values.iter().all(|v| v.is_finite());
-    (fits && finite).then_some((down, up, smaller))
+    }))
 }
 
 /// Not in a group.
@@ -504,32 +446,6 @@ mod tests {
                     &dense(&pair[1].a)
                 ));
             }
-        }
-    }
-
-    #[test]
-    fn refreshing_matches_a_new_hierarchy() {
-        let mut old = levels(plate(70, 0.01));
-        let new = levels(plate(70, 0.01));
-        // Twice the values change nothing, since the largest becomes 1.
-        old.iter_mut().for_each(Level::forget);
-        let twice = plate(70, 0.01).values.iter().map(|v| 2.0 * v).collect();
-        assert!(refresh(&mut old, twice));
-        for (old, new) in old.iter().zip(&new) {
-            let close = |a: &[f64], b: &[f64]| {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12)
-            };
-            assert!(close(&old.a.values, &new.a.values) && close(&old.weights, &new.weights));
-        }
-        // Others give the product of the new matrix with the old way between levels.
-        let other = plate(70, 0.3);
-        assert!(refresh(&mut old, other.values));
-        for pair in old.windows(2).filter(|p| p[0].a.rows() < 1000) {
-            let Next::Coarser { down, up } = &pair[0].next else {
-                panic!("not the last level");
-            };
-            let product = times(&dense(down), &times(&dense(&pair[0].a), &dense(up)));
-            assert!(same(&product, &dense(&pair[1].a)));
         }
     }
 
