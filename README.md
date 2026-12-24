@@ -260,7 +260,10 @@ cargo test --all-features
 `cargo test --test portable` needs no GPU. It compiles the library's kernels for other types
 of GPU, and runs them on the CPU to find missing synchronization.
 
-The others also run the code in this file. Tests with published models are skipped if those are
+GitHub runs that one for every push, and checks formatting, compiler warnings and the
+documentation. It has no GPU, so **run the other tests yourself**.
+
+`cargo test --all-features` also runs the code in this file. Tests with published models are skipped if those are
 not in `models/`.
 
 The bindings in `crates/rocm-sys/src/bindings` are generated. For another version of ROCm,
