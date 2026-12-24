@@ -4,7 +4,7 @@
 
 use hpc::{
     Buffer, Device, Error, Pool, Stream,
-    sparse::{Real, Solved, Sparse, bicgstab, conjugate_gradient},
+    sparse::{Order, Real, Solved, Sparse, bicgstab, conjugate_gradient},
 };
 
 trait Num: Real + PartialEq + std::fmt::Debug {
@@ -524,4 +524,245 @@ fn bicgstab_stops_when_it_has_to() {
             .contains("bicgstab: needs a square matrix"),
         "{error}"
     );
+}
+
+const ORDERS: [Order; 2] = [Order::Original, Order::Colored];
+
+/// The order in which the factors have the rows, computed in the simplest way.
+fn rows_in(order: Order, a: &[Vec<f64>]) -> Vec<usize> {
+    let n = a.len();
+    let mut color = vec![0; n];
+    if order == Order::Colored {
+        for r in 0..n {
+            let near = |o: &usize| a[r][*o] != 0.0 || a[*o][r] != 0.0;
+            let used: Vec<usize> = (0..r).filter(near).map(|o| color[o]).collect();
+            color[r] = (0..).find(|c| !used.contains(c)).unwrap();
+        }
+    }
+    let mut rows: Vec<usize> = (0..n).collect();
+    rows.sort_by_key(|&r| color[r]);
+    rows
+}
+
+/// `x` after one step of BiCGSTAB from 0 with incomplete LU, on the CPU.
+fn one_step(a: &[Vec<f64>], rows: &[usize], b: &[f64]) -> Vec<f64> {
+    let n = a.len();
+    let mut f: Vec<Vec<f64>> = rows
+        .iter()
+        .map(|&r| rows.iter().map(|&c| a[r][c]).collect())
+        .collect();
+    for i in 1..n {
+        for k in 0..i {
+            if f[i][k] != 0.0 {
+                f[i][k] /= f[k][k];
+                for j in k + 1..n {
+                    if f[i][j] != 0.0 {
+                        f[i][j] -= f[i][k] * f[k][j];
+                    }
+                }
+            }
+        }
+    }
+    let helper = |r: &[f64]| {
+        let mut w: Vec<f64> = rows.iter().map(|&i| r[i]).collect();
+        for i in 0..n {
+            w[i] -= (0..i).map(|j| f[i][j] * w[j]).sum::<f64>();
+        }
+        for i in (0..n).rev() {
+            w[i] = (w[i] - (i + 1..n).map(|j| f[i][j] * w[j]).sum::<f64>()) / f[i][i];
+        }
+        let mut z = vec![0.0; n];
+        rows.iter().zip(w).for_each(|(&i, w)| z[i] = w);
+        z
+    };
+    let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+    let times = |x: &[f64]| a.iter().map(|row| dot(row, x)).collect::<Vec<f64>>();
+    let y = helper(b);
+    let v = times(&y);
+    let alpha = dot(b, b) / dot(b, &v);
+    let r: Vec<f64> = b.iter().zip(&v).map(|(b, v)| b - alpha * v).collect();
+    let z = helper(&r);
+    let t = times(&z);
+    // Complete factors can leave nothing to do.
+    let tt = dot(&t, &t);
+    let omega = if tt == 0.0 { 0.0 } else { dot(&t, &r) / tt };
+    y.iter()
+        .zip(&z)
+        .map(|(y, z)| alpha * y + omega * z)
+        .collect()
+}
+
+#[test]
+fn incomplete_lu_is_right() {
+    let s = stream();
+    let mut random = Random(21);
+    for (n, per_row) in [(1, 1), (2, 1), (30, 3), (300, 2), (300, 10), (64, 64)] {
+        let mut a: Triplets<f64> = (0..n * per_row)
+            .map(|_| (random.below(n), random.below(n), random.value()))
+            .collect();
+        a.extend((0..n).map(|i| (i, i, 3.0 + per_row as f64)));
+        let mut dense = vec![vec![0.0; n]; n];
+        a.iter().for_each(|&(r, c, v)| dense[r][c] += v);
+        let mut m = Sparse::from_triplets(&s, n, n, &a).unwrap();
+        let b = random.vector::<f64>(n);
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        for order in ORDERS {
+            m.incomplete_lu(order).unwrap();
+            let mut x = Buffer::zeroed(&s, n).unwrap();
+            let end = bicgstab(&mut m, &gb, &mut x, 0.0, 1).unwrap();
+            assert!(end.steps == 1 && end.residual < 0.5, "{end:?}");
+            let e = one_step(&dense, &rows_in(order, &dense), &b);
+            for (i, (g, e)) in s.read(&x).unwrap().iter().zip(e).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-12,
+                    "{n}, {per_row}, {order:?} [{i}]: {g}, not {e}"
+                );
+            }
+        }
+    }
+}
+
+/// If the factors have room for everything, there is nothing left to do after a step.
+#[test]
+fn complete_lu_needs_one_step() {
+    let s = stream();
+    let mut random = Random(4);
+    let n = 90;
+    let full = |r: usize, c: usize| {
+        (
+            r,
+            c,
+            if r == c {
+                50.0
+            } else {
+                ((r * 7 + c * 3) % 5) as f64
+            },
+        )
+    };
+    let full: Triplets<f64> = (0..n * n).map(|i| full(i / n, i % n)).collect();
+    let long = 5000usize;
+    let chain = (0..long).flat_map(|i| {
+        [
+            (i, i, 4.0),
+            (i, (i + 1) % long, 1.0),
+            ((i + 1) % long, i, -2.0),
+        ]
+    });
+    let chain: Triplets<f64> = chain.filter(|e| e.0.abs_diff(e.1) < 2).collect();
+    let lower: Triplets<f64> = (0..long)
+        .flat_map(|i| [(i, i, 2.0), (i, i / 2, 0.5), (i, i / 3, -1.0)])
+        .collect();
+    let upper: Triplets<f64> = lower.iter().map(|&(r, c, v)| (c, r, v)).collect();
+    // The last row and column are full, too long for the usual way to store them.
+    let last = 60_000 - 1;
+    let arrow: Triplets<f64> = (0..last)
+        .flat_map(|i| [(i, i, 4.0), (i, last, 1e-3), (last, i, -2e-3)])
+        .chain([(last, last, 9.0)])
+        .collect();
+    let original = &ORDERS[..1];
+    let cases = [
+        (n, full, &ORDERS[..]),
+        (long, chain, original),
+        (long, lower, original),
+        (long, upper, original),
+        (last + 1, arrow, &ORDERS[..]),
+    ];
+    for (case, (n, a, orders)) in cases.into_iter().enumerate() {
+        let mut m = Sparse::from_triplets(&s, n, n, &a).unwrap();
+        let b = Buffer::from_slice(&s, &random.vector::<f64>(n)).unwrap();
+        for &order in orders {
+            m.incomplete_lu(order).unwrap();
+            let mut x = Buffer::zeroed(&s, n).unwrap();
+            let end = bicgstab(&mut m, &b, &mut x, 1e-12, 9).unwrap();
+            assert!(
+                end.converged && end.steps == 1,
+                "{case}, {order:?}: {end:?}"
+            );
+        }
+    }
+}
+
+fn solves_with_lu<T: Num>(tolerance: f64) {
+    let s = stream();
+    let (n, size) = (24, 24 * 24 * 24);
+    let b = Random(3).vector::<T>(size);
+    let gb = Buffer::from_slice(&s, &b).unwrap();
+    type Solver<T> =
+        fn(&mut Sparse<'_, T>, &Buffer<T>, &mut Buffer<T>, f64, usize) -> hpc::Result<Solved>;
+    let cases: [(Triplets<T>, Solver<T>); 4] = [
+        (heat(n, false), conjugate_gradient),
+        (heat(n, true), conjugate_gradient),
+        (flow(n, 0.1), bicgstab),
+        (heat(n, true), bicgstab),
+    ];
+    for (case, (a, solver)) in cases.into_iter().enumerate() {
+        let mut m = Sparse::from_triplets(&s, size, size, &a).unwrap();
+        let run = |m: &mut Sparse<'_, T>| {
+            let mut x = Buffer::zeroed(&s, size).unwrap();
+            let end = solver(m, &gb, &mut x, tolerance, 1000).unwrap();
+            assert!(end.converged, "{case}: {end:?}");
+            let real = residual(&a, &s.read(&x).unwrap(), &b);
+            assert!(real <= tolerance * 1.1, "{case}: {end:?}, but {real}");
+            end.steps
+        };
+        let without = run(&mut m);
+        for order in ORDERS {
+            m.incomplete_lu(order).unwrap();
+            let steps = run(&mut m);
+            assert!(
+                steps * 4 < without * 3,
+                "{case}, {order:?}: {steps} and {without}"
+            );
+        }
+    }
+}
+
+#[test]
+fn solves_with_lu_f32() {
+    solves_with_lu::<f32>(1e-4);
+}
+
+#[test]
+fn solves_with_lu_f64() {
+    solves_with_lu::<f64>(1e-10);
+}
+
+#[test]
+fn incomplete_lu_can_fail() {
+    let s = stream();
+    let b = Buffer::from_slice(&s, &[2.0, 3.0]).unwrap();
+    for order in ORDERS {
+        let fails = |a: &[(usize, usize, f64)], cols, part: &str| {
+            let mut m = Sparse::from_triplets(&s, 2, cols, a).unwrap();
+            match m.incomplete_lu(order) {
+                Err(Error::InvalidSystem(why)) => assert!(why.contains(part), "{why}"),
+                r => panic!("expected an error about {part:?}, got {r:?}"),
+            }
+            m
+        };
+        fails(&[(0, 0, 1.0)], 3, "2x3");
+        fails(
+            &[(0, 0, 1.0), (1, 0, 1.0)],
+            2,
+            "element 1 of the diagonal is not stored",
+        );
+        fails(
+            &[(0, 0, 1.0), (0, 1, 1.0), (1, 0, 1.0), (1, 1, 1.0)],
+            2,
+            "element 1 of the diagonal becomes 0",
+        );
+        // The solvers still work.
+        let mut m = fails(
+            &[(0, 0, 0.0), (0, 1, 1.0), (1, 0, 1.0), (1, 1, 1.0)],
+            2,
+            "becomes 0",
+        );
+        let mut x = Buffer::zeroed(&s, 2).unwrap();
+        assert!(bicgstab(&mut m, &b, &mut x, 1e-9, 20).unwrap().converged);
+        let x = s.read(&x).unwrap();
+        assert!(
+            (x[0] - 1.0).abs() < 1e-8 && (x[1] - 2.0).abs() < 1e-8,
+            "{x:?}"
+        );
+    }
 }

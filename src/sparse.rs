@@ -25,7 +25,7 @@ use crate::{
     sys::hipsparse as hs,
 };
 use bytemuck::{Pod, Zeroable};
-use std::{ffi::c_void, ptr::null_mut};
+use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 
 /// Element types of sparse matrices: `f32` and `f64`.
 pub trait Real: Pod + sealed::Number {}
@@ -44,12 +44,108 @@ pub struct Sparse<'s, T> {
     offsets: Buffer<i32>,
     columns: Buffer<i32>,
     values: Buffer<T>,
-    /// One divided by the diagonal, or 1 where that is 0. Only for square matrices.
-    scale: Option<Buffer<T>>,
+    /// Only for square matrices.
+    helper: Option<Helper<T>>,
     /// Whether all of the diagonal is positive.
     positive: bool,
     /// For the solvers. Made when first needed.
     kernels: Option<Kernels>,
+}
+
+/// The preconditioner: something that is close to the inverse of the matrix.
+#[derive(Debug)]
+struct Helper<T> {
+    /// One divided by the diagonal, or 1 where that is 0.
+    scale: Buffer<T>,
+    /// Used instead, if there is one.
+    lu: Option<Factors<T>>,
+}
+
+/// The order of rows for [`Sparse::incomplete_lu`].
+///
+/// The GPU can only compute rows at the same time that do not depend on each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// As in the matrix. This often needs the fewest steps, but on a grid, each of them is
+    /// slow, because rows depend on each other in long chains.
+    Original,
+    /// Rows are sorted into a few groups without dependencies, as with the two colors of a
+    /// chessboard. Steps are fast, and there are more of them.
+    Colored,
+}
+
+/// An incomplete LU factorization. See `sparse.hip` for the arrays.
+#[derive(Debug)]
+struct Factors<T> {
+    rows: Buffer<i32>,
+    /// One divided by the diagonal of the upper factor.
+    inverse: Buffer<T>,
+    lower: Triangle<T>,
+    upper: Triangle<T>,
+    /// Where each group of independent rows starts, and the end.
+    groups: Vec<u32>,
+    /// The solution in the order of the factors.
+    w: Buffer<T>,
+}
+
+#[derive(Debug)]
+struct Triangle<T> {
+    starts: Buffer<u32>,
+    lengths: Buffer<i32>,
+    columns: Buffer<i32>,
+    values: Buffer<T>,
+    stride: u32,
+}
+
+/// How many threads run together on the GPU.
+const WAVE: usize = 64;
+
+impl<T: Real> Triangle<T> {
+    /// From the elements in the given part of `columns` and `values` for each row.
+    fn new(
+        stream: &Stream,
+        groups: &[u32],
+        parts: &[Range<usize>],
+        columns: &[i32],
+        values: &[T],
+    ) -> Result<Self> {
+        // Rows that run together share a block, which is as wide as the longest of them.
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let mut starts = Vec::with_capacity(parts.len());
+        let mut end = 0;
+        for group in groups.windows(2) {
+            for wave in parts[group[0] as usize..group[1] as usize].chunks(WAVE) {
+                starts.extend((0..wave.len()).map(|lane| end + lane));
+                end += WAVE * wave.iter().map(|p| p.len()).max().unwrap_or(0);
+            }
+        }
+        let mut stride = WAVE;
+        // A few very long rows can waste too much memory. Then store them row by row.
+        if end > (4 * total + (1 << 20)).min(u32::MAX as usize) {
+            (stride, end) = (1, total);
+            let mut next = 0;
+            for (start, part) in starts.iter_mut().zip(parts) {
+                *start = next;
+                next += part.len();
+            }
+        }
+        let mut to = (vec![0i32; end], vec![T::zeroed(); end]);
+        for (&start, part) in starts.iter().zip(parts) {
+            for (k, from) in part.clone().enumerate() {
+                to.0[start + k * stride] = columns[from];
+                to.1[start + k * stride] = values[from];
+            }
+        }
+        let starts: Vec<u32> = starts.into_iter().map(|s| s as u32).collect();
+        let lengths: Vec<i32> = parts.iter().map(|p| p.len() as i32).collect();
+        Ok(Triangle {
+            starts: Buffer::from_slice(stream, &starts)?,
+            lengths: Buffer::from_slice(stream, &lengths)?,
+            columns: Buffer::from_slice(stream, &to.0)?,
+            values: Buffer::from_slice(stream, &to.1)?,
+            stride: stride as u32,
+        })
+    }
 }
 
 /// What hipSPARSE knows about a product.
@@ -184,10 +280,14 @@ impl<'s, T: Real> Sparse<'s, T> {
             offsets: Buffer::from_slice(stream, offsets)?,
             columns: Buffer::from_slice(stream, columns)?,
             values: Buffer::from_slice(stream, values)?,
-            scale: scale.map(|s| Buffer::from_slice(stream, &s)).transpose()?,
+            helper: None,
             positive,
             kernels: None,
         };
+        if let Some(scale) = scale {
+            let scale = Buffer::from_slice(stream, &scale)?;
+            matrix.helper = Some(Helper { scale, lu: None });
+        }
         stream.device().with_current(|| {
             // SAFETY: a valid destination, and then a valid handle and stream. If the
             // second call fails, `drop` destroys the handle.
@@ -212,6 +312,197 @@ impl<'s, T: Real> Sparse<'s, T> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Makes both solvers use an incomplete LU factorization of this matrix, instead of
+    /// only scaling by the diagonal. This waits for the GPU, and replaces an earlier one.
+    ///
+    /// The solvers then need fewer steps, and can solve more systems, but each step takes
+    /// longer. **Try whether it is faster for yours**: for easy systems, it often is not.
+    /// It is meant for those that otherwise take very many steps or do not converge.
+    ///
+    /// The factors only have elements where the matrix has some. They need about as much
+    /// memory as the matrix.
+    ///
+    /// Returns [`Error::InvalidSystem`] if an element of the diagonal is not stored or
+    /// becomes 0. The solvers then only scale by the diagonal.
+    pub fn incomplete_lu(&mut self, order: Order) -> Result<()> {
+        let [n, cols] = self.shape;
+        let Some(helper) = &mut self.helper else {
+            return Err(invalid(format!(
+                "incomplete_lu: needs a square matrix, not {n}x{cols}"
+            )));
+        };
+        helper.lu = None;
+        let offsets = self.stream.read(&self.offsets)?;
+        let columns = self.stream.read(&self.columns)?;
+        let values = self.stream.read(&self.values)?;
+        let row = |r: usize| offsets[r] as usize..offsets[r + 1] as usize;
+        for r in 0..n {
+            if columns[row(r)].binary_search(&(r as i32)).is_err() {
+                return Err(invalid(format!(
+                    "incomplete_lu: element {r} of the diagonal is not stored"
+                )));
+            }
+        }
+        let group_of = match order {
+            Order::Original => chains(&offsets, &columns),
+            Order::Colored => colors(&offsets, &columns),
+        };
+        // Sort by group, by counting.
+        let count = group_of.iter().max().map_or(0, |&g| g as usize + 1);
+        let mut groups = vec![0; count + 1];
+        for &g in &group_of {
+            groups[g as usize + 1] += 1;
+        }
+        for g in 0..count {
+            groups[g + 1] += groups[g];
+        }
+        let mut next = groups.clone();
+        let mut old = vec![0; n];
+        for (r, &g) in group_of.iter().enumerate() {
+            old[next[g as usize] as usize] = r;
+            next[g as usize] += 1;
+        }
+        // The order in a group does not matter for the result, but rows that run together
+        // should have similar lengths.
+        for g in groups.windows(2) {
+            old[g[0] as usize..g[1] as usize].sort_by_key(|&r| Reverse(row(r).len()));
+        }
+        let mut new = vec![0i32; n];
+        for (i, &r) in old.iter().enumerate() {
+            new[r] = i as i32;
+        }
+        let mut offsets = vec![0];
+        let mut sorted = (Vec::with_capacity(self.len), Vec::with_capacity(self.len));
+        let mut diagonal = Vec::with_capacity(n);
+        let mut elements = Vec::new();
+        for (i, &r) in old.iter().enumerate() {
+            elements.clear();
+            elements.extend(row(r).map(|k| (new[columns[k] as usize], values[k])));
+            elements.sort_unstable_by_key(|e| e.0);
+            let before = elements.iter().take_while(|e| e.0 < i as i32).count();
+            diagonal.push(sorted.0.len() + before);
+            for &(c, value) in &elements {
+                sorted.0.push(c);
+                sorted.1.push(value);
+            }
+            offsets.push(sorted.0.len() as i32);
+        }
+        let (columns, values) = sorted;
+        let values = self.factor(&offsets, &columns, &values)?.map_err(|i| {
+            invalid(format!(
+                "incomplete_lu: element {} of the diagonal becomes 0",
+                old[i]
+            ))
+        })?;
+        let stream = self.stream;
+        let triangle = |part: &dyn Fn(usize) -> Range<usize>| {
+            let parts: Vec<_> = (0..n).map(part).collect();
+            Triangle::new(stream, &groups, &parts, &columns, &values)
+        };
+        let lower = triangle(&|i| offsets[i] as usize..diagonal[i])?;
+        let upper = triangle(&|i| diagonal[i] + 1..offsets[i + 1] as usize)?;
+        let inverse = diagonal.iter().map(|&d| T::new(1.0 / values[d].get()));
+        let rows: Vec<i32> = old.iter().map(|&r| r as i32).collect();
+        let factors = Factors {
+            rows: Buffer::from_slice(stream, &rows)?,
+            inverse: Buffer::from_slice(stream, &inverse.collect::<Vec<T>>())?,
+            lower,
+            upper,
+            groups,
+            w: Buffer::zeroed(stream, n)?,
+        };
+        if let Some(helper) = &mut self.helper {
+            helper.lu = Some(factors);
+        }
+        Ok(())
+    }
+
+    /// The values of both factors, for a square matrix with ascending columns and a full
+    /// diagonal. The inner error is the first row with a 0 on the diagonal.
+    fn factor(
+        &self,
+        offsets: &[i32],
+        columns: &[i32],
+        values: &[T],
+    ) -> Result<std::result::Result<Vec<T>, usize>> {
+        /// Destroys these, after waiting for what uses them.
+        struct Info<'a> {
+            stream: &'a Stream,
+            matrix: hs::hipsparseMatDescr_t,
+            info: hs::csrilu02Info_t,
+        }
+        impl Drop for Info<'_> {
+            fn drop(&mut self) {
+                let _ = self.stream.synchronize();
+                let _ = self.stream.device().with_current(|| {
+                    // SAFETY: created by hipSPARSE and destroyed once.
+                    unsafe {
+                        if !self.info.is_null() {
+                            let code = hs::hipsparseDestroyCsrilu02Info(self.info);
+                            check_sparse("hipsparseDestroyCsrilu02Info", code)?;
+                        }
+                        if !self.matrix.is_null() {
+                            let code = hs::hipsparseDestroyMatDescr(self.matrix);
+                            check_sparse("hipsparseDestroyMatDescr", code)?;
+                        }
+                    }
+                    Ok::<_, Error>(())
+                });
+            }
+        }
+        let (stream, handle) = (self.stream, self.handle);
+        let device = stream.device();
+        let (n, len) = (self.shape[0] as i32, self.len as i32);
+        let offsets = Buffer::from_slice(stream, offsets)?;
+        let columns = Buffer::from_slice(stream, columns)?;
+        let result = Buffer::from_slice(stream, values)?;
+        let (offsets, columns) = (&offsets, &columns);
+        let (offsets, columns) = (offsets.raw().cast_const(), columns.raw().cast_const());
+        let values = result.raw();
+        let mut size = 0;
+        // Dropped before the workspace, which is declared first.
+        let mut work;
+        let mut all = Info {
+            stream,
+            matrix: null_mut(),
+            info: null_mut(),
+        };
+        // SAFETY of all calls: valid destinations, a valid matrix with ascending columns and
+        // a full diagonal on this device, and a workspace of the size that was asked for.
+        device.with_current(|| unsafe {
+            let code = hs::hipsparseCreateMatDescr(&mut all.matrix);
+            check_sparse("hipsparseCreateMatDescr", code)?;
+            let code = hs::hipsparseCreateCsrilu02Info(&mut all.info);
+            check_sparse("hipsparseCreateCsrilu02Info", code)?;
+            let code = T::ilu_size(
+                handle, n, len, all.matrix, values, offsets, columns, all.info, &mut size,
+            );
+            check_sparse("hipsparseXcsrilu02_bufferSize", code)
+        })?;
+        work = Buffer::<u8>::zeroed(stream, size as usize)?;
+        let to = work.as_mut_ptr().cast();
+        let mut zero = -1;
+        let code = device.with_current(|| unsafe {
+            let policy = hs::hipsparseSolvePolicy_t::HIPSPARSE_SOLVE_POLICY_USE_LEVEL;
+            let code = T::ilu_analysis(
+                handle, n, len, all.matrix, values, offsets, columns, all.info, policy, to,
+            );
+            check_sparse("hipsparseXcsrilu02_analysis", code)?;
+            let code = T::ilu(
+                handle, n, len, all.matrix, values, offsets, columns, all.info, policy, to,
+            );
+            check_sparse("hipsparseXcsrilu02", code)?;
+            Ok::<_, Error>(hs::hipsparseXcsrilu02_zeroPivot(
+                handle, all.info, &mut zero,
+            ))
+        })?;
+        if code == hs::hipsparseStatus_t::HIPSPARSE_STATUS_ZERO_PIVOT {
+            return Ok(Err(zero as usize));
+        }
+        check_sparse("hipsparseXcsrilu02_zeroPivot", code)?;
+        Ok(Ok(stream.read(&result)?))
     }
 
     /// Queues `y = alpha * a * x + beta * y`, and returns without waiting for it. If
@@ -461,7 +752,8 @@ pub struct Solved {
 /// rounding errors prevent any more progress. The larger the system, the earlier that
 /// happens: with millions of unknowns, `f32` may not even reach 1e-4, so prefer `f64`.
 ///
-/// Scales the system by the diagonal of `a` (the Jacobi preconditioner).
+/// Scales the system by the diagonal of `a` (the Jacobi preconditioner), unless you called
+/// [`Sparse::incomplete_lu`].
 ///
 /// Returns [`Error::InvalidSystem`] if it notices that `a` is not positive definite. It
 /// does **not** check whether `a` is symmetric, and does not converge if it is not. Use
@@ -477,13 +769,16 @@ pub fn conjugate_gradient<T: Real>(
     max_steps: usize,
 ) -> Result<Solved> {
     let what = "conjugate_gradient";
-    solve(what, a, b, x, tolerance, |a, scale, size, w, x| {
+    solve(what, a, b, x, tolerance, |a, helper, size, w, x| {
         let indefinite = || invalid(format!("{what}: the matrix is not positive definite"));
         if !a.positive {
             return Err(indefinite());
         }
         let (stream, n) = (w.stream, b.len());
         let [mut r, mut p, mut q] = vectors(stream, n)?;
+        let Helper { scale, lu } = helper;
+        // Only `lu` needs this.
+        let mut z = Buffer::zeroed(stream, if lu.is_some() { n } else { 0 })?;
         let one = T::new(1.0);
         let mut steps = 0;
         let mut last = f64::INFINITY;
@@ -502,22 +797,38 @@ pub fn conjugate_gradient<T: Real>(
             let k = w.kernels.clone();
             // SAFETY of all launches: see `Work::map`.
             unsafe {
-                w.map(&k.start, |s, n, m| (s, &mut p, &r, scale, n, m))?;
+                if let Some(lu) = lu {
+                    w.apply(lu, &r, &mut z)?;
+                    stream.copy(&z, &mut p)?;
+                    w.map(&k.curvature, |s, n, m| (s, &r, &z, n, m))?;
+                } else {
+                    w.map(&k.start, |s, n, m| (s, &mut p, &r, &*scale, n, m))?;
+                }
                 w.start(limit::<T>(tolerance, residual) * size)?;
             }
             while steps < max_steps {
-                for _ in 0..batch(steps, max_steps) {
+                for _ in 0..batch(steps, max_steps, lu.is_some()) {
                     a.queue(false, one, &p, T::new(0.0), &mut q)?;
                     unsafe {
                         w.map(&k.curvature, |s, n, m| (s, &p, &q, n, m))?;
                         w.finish(&k.finish_curvature)?;
                         w.map_with_state(&k.advance, |state, s, n, m| {
-                            (state, s, &mut *x, &mut r, &p, &q, scale, n, m)
+                            (state, s, &mut *x, &mut r, &p, &q, &*scale, n, m)
                         })?;
-                        w.finish(&k.finish_advance)?;
-                        w.map_with_state(&k.direction, |state, _, n, m| {
-                            (state, &mut p, &r, scale, n, m)
-                        })?;
+                        if let Some(lu) = lu {
+                            w.finish(&k.finish_residual)?;
+                            w.apply(lu, &r, &mut z)?;
+                            w.map(&k.curvature, |s, n, m| (s, &r, &z, n, m))?;
+                            w.finish(&k.finish_beta)?;
+                            w.map_with_state(&k.direction_lu, |state, _, n, m| {
+                                (state, &mut p, &z, n, m)
+                            })?;
+                        } else {
+                            w.finish(&k.finish_advance)?;
+                            w.map_with_state(&k.direction, |state, _, n, m| {
+                                (state, &mut p, &r, &*scale, n, m)
+                            })?;
+                        }
                     }
                 }
                 let state = w.state()?;
@@ -539,7 +850,7 @@ pub fn conjugate_gradient<T: Real>(
 /// supports. A step here has two products with the matrix.
 ///
 /// **This does not work for every matrix.** It usually does if the diagonal is large
-/// compared to the rest of each row. If it gets stuck, [`Solved::converged`] is false, and
+/// compared to the rest of each row, and [`Sparse::incomplete_lu`] can help. If it gets stuck, [`Solved::converged`] is false, and
 /// `x` is the best solution so far, which may be the one that you passed.
 pub fn bicgstab<T: Real>(
     a: &mut Sparse<'_, T>,
@@ -548,9 +859,10 @@ pub fn bicgstab<T: Real>(
     tolerance: f64,
     max_steps: usize,
 ) -> Result<Solved> {
-    solve("bicgstab", a, b, x, tolerance, |a, scale, size, w, x| {
+    solve("bicgstab", a, b, x, tolerance, |a, helper, size, w, x| {
         let (stream, n) = (w.stream, b.len());
         let [mut r, mut r0, mut p, mut y, mut v, mut z, mut t, mut best] = vectors(stream, n)?;
+        let Helper { scale, lu } = helper;
         let (one, zero) = (T::new(1.0), T::new(0.0));
         let mut steps = 0;
         // The residual of `best`.
@@ -576,19 +888,25 @@ pub fn bicgstab<T: Real>(
             // SAFETY of all launches: see `Work::map`.
             unsafe {
                 w.map(&k.bi_start, |s, n, m| {
-                    (s, &mut r0, &mut p, &mut y, &r, scale, n, m)
+                    (s, &mut r0, &mut p, &mut y, &r, &*scale, n, m)
                 })?;
+                if let Some(lu) = lu {
+                    w.apply(lu, &p, &mut y)?;
+                }
                 w.start(limit::<T>(tolerance, residual) * size)?;
             }
             while steps < max_steps {
-                for _ in 0..batch(steps, max_steps) {
+                for _ in 0..batch(steps, max_steps, lu.is_some()) {
                     a.queue(false, one, &y, zero, &mut v)?;
                     unsafe {
                         w.map(&k.curvature, |s, n, m| (s, &r0, &v, n, m))?;
                         w.finish(&k.finish_alpha)?;
                         w.map_with_state(&k.half_step, |state, _, n, m| {
-                            (state, &mut r, &mut z, &v, scale, n, m)
+                            (state, &mut r, &mut z, &v, &*scale, n, m)
                         })?;
+                        if let Some(lu) = lu {
+                            w.apply(lu, &r, &mut z)?;
+                        }
                     }
                     a.queue(false, one, &z, zero, &mut t)?;
                     unsafe {
@@ -599,8 +917,11 @@ pub fn bicgstab<T: Real>(
                         })?;
                         w.finish(&k.finish_full_step)?;
                         w.map_with_state(&k.turn, |state, _, n, m| {
-                            (state, &mut p, &mut y, &r, &v, scale, n, m)
+                            (state, &mut p, &mut y, &r, &v, &*scale, n, m)
                         })?;
+                        if let Some(lu) = lu {
+                            w.apply(lu, &p, &mut y)?;
+                        }
                     }
                 }
                 let state = w.state()?;
@@ -614,7 +935,7 @@ pub fn bicgstab<T: Real>(
 }
 
 /// What both solvers have in common: checks everything, handles `b` = 0, and calls `run`
-/// with `a`, its scale, the length of `b`, a workspace and `x`.
+/// with `a`, its preconditioner, the length of `b`, a workspace and `x`.
 fn solve<T: Real>(
     what: &str,
     a: &mut Sparse<'_, T>,
@@ -623,7 +944,7 @@ fn solve<T: Real>(
     tolerance: f64,
     run: impl FnOnce(
         &mut Sparse<'_, T>,
-        &Buffer<T>,
+        &mut Helper<T>,
         f64,
         &mut Work<'_>,
         &mut Buffer<T>,
@@ -665,9 +986,9 @@ fn solve<T: Real>(
         });
     }
     // Only taken out while `a` is in use, so that both can be borrowed.
-    let scale = a.scale.take().expect("square matrices have one");
-    let result = run(a, &scale, size, &mut work, x);
-    a.scale = Some(scale);
+    let mut helper = a.helper.take().expect("square matrices have one");
+    let result = run(a, &mut helper, size, &mut work, x);
+    a.helper = Some(helper);
     result
 }
 
@@ -684,9 +1005,10 @@ fn limit<T: Real>(tolerance: f64, residual: f64) -> f64 {
 }
 
 /// How many steps to queue before looking at the state. Those after the end do nothing but
-/// take time, so this is only a small part of the ones so far.
-fn batch(steps: usize, max_steps: usize) -> usize {
-    (steps / 16).clamp(4, 32).min(max_steps - steps)
+/// take time, so this is only a small part of the ones so far, above all for slow steps.
+fn batch(steps: usize, max_steps: usize, slow: bool) -> usize {
+    let least = if slow { 1 } else { 4 };
+    (steps / 16).clamp(least, 32).min(max_steps - steps)
 }
 
 macro_rules! kernels {
@@ -716,6 +1038,7 @@ kernels! {
     squares finish_squares
     start finish_start curvature finish_curvature advance finish_advance direction
     bi_start finish_alpha half_step stabilize finish_stabilize full_step finish_full_step turn
+    lower upper finish_residual finish_beta direction_lu
 }
 
 /// Like in `sparse.hip`.
@@ -810,6 +1133,42 @@ impl Work<'_> {
         unsafe { self.stream.launch(kernel, Grid::new(1, BLOCK), args) }
     }
 
+    /// Queues solving `l * u * z = r`. All vectors have `n` elements.
+    ///
+    /// # Safety
+    /// The vectors must be usable on this stream.
+    unsafe fn apply<T: Real>(
+        &self,
+        f: &mut Factors<T>,
+        r: &Buffer<T>,
+        z: &mut Buffer<T>,
+    ) -> Result<()> {
+        let k = &self.kernels;
+        let groups = || f.groups.windows(2).map(|g| (g[0], g[1] - g[0]));
+        let t = &f.lower;
+        for (first, count) in groups() {
+            let args = (
+                &mut f.w, r, &f.rows, &t.starts, &t.lengths, &t.columns, &t.values, t.stride,
+                first, count,
+            );
+            let grid = Grid::covering(count, BLOCK);
+            // SAFETY: the arguments match. `incomplete_lu` made the factors, whose columns
+            // are less than `n`, and groups of rows that only need earlier ones.
+            unsafe { self.stream.launch(&k.lower, grid, args)? };
+        }
+        let t = &f.upper;
+        for (first, count) in groups().rev() {
+            let args = (
+                &mut *z, &mut f.w, &f.rows, &f.inverse, &t.starts, &t.lengths, &t.columns,
+                &t.values, t.stride, first, count,
+            );
+            let grid = Grid::covering(count, BLOCK);
+            // SAFETY: as above, with later ones.
+            unsafe { self.stream.launch(&k.upper, grid, args)? };
+        }
+        Ok(())
+    }
+
     /// The length of `v`, which has `n` elements. Waits for the GPU.
     fn norm<T: Real>(&mut self, v: &Buffer<T>) -> Result<f64> {
         let k = self.kernels.clone();
@@ -850,6 +1209,64 @@ fn algorithm(transposed: bool) -> hs::hipsparseSpMVAlg_t {
     }
 }
 
+/// For each row, the length of the longest chain of rows before it that depend on each
+/// other. Rows with the same length are independent. This also counts dependencies in the
+/// other direction, since these matter for the upper factor.
+fn chains(offsets: &[i32], columns: &[i32]) -> Vec<u32> {
+    let mut length = vec![0; offsets.len() - 1];
+    for r in 0..length.len() {
+        let row = &columns[offsets[r] as usize..offsets[r + 1] as usize];
+        let before = row.iter().take_while(|&&c| (c as usize) < r);
+        let most = before.map(|&c| length[c as usize] + 1).max();
+        length[r] = length[r].max(most.unwrap_or(0));
+        // Rows after this one, even if these do not have an element for it.
+        for &c in row.iter().rev().take_while(|&&c| c as usize > r) {
+            length[c as usize] = length[c as usize].max(length[r] + 1);
+        }
+    }
+    length
+}
+
+/// Gives each row the first number that no row has which depends on it, or the other way
+/// round.
+fn colors(offsets: &[i32], columns: &[i32]) -> Vec<u32> {
+    let n = offsets.len() - 1;
+    let row = |r: usize| &columns[offsets[r] as usize..offsets[r + 1] as usize];
+    // The rows that have an element in each column.
+    let mut starts = vec![0; n + 1];
+    for &c in columns {
+        starts[c as usize + 1] += 1;
+    }
+    for c in 0..n {
+        starts[c + 1] += starts[c];
+    }
+    let mut next = starts.clone();
+    let mut users = vec![0i32; columns.len()];
+    for r in 0..n {
+        for &c in row(r) {
+            users[next[c as usize]] = r as i32;
+            next[c as usize] += 1;
+        }
+    }
+    let mut color = vec![u32::MAX; n];
+    // The last row that could not have each color.
+    let mut taken = Vec::new();
+    for r in 0..n {
+        for &other in row(r).iter().chain(&users[starts[r]..starts[r + 1]]) {
+            let c = color[other as usize];
+            if c != u32::MAX {
+                taken[c as usize] = r;
+            }
+        }
+        let free = taken.iter().position(|&t| t != r).unwrap_or(taken.len());
+        if free == taken.len() {
+            taken.push(usize::MAX);
+        }
+        color[r] = free as u32;
+    }
+    color
+}
+
 fn op(transposed: bool) -> hs::hipsparseOperation_t {
     if transposed {
         hs::hipsparseOperation_t::HIPSPARSE_OPERATION_TRANSPOSE
@@ -876,7 +1293,11 @@ fn check_shape(rows: usize, cols: usize, len: usize) -> Result<()> {
 
 mod sealed {
     use super::hs;
+    use std::ffi::c_void;
 
+    /// # Safety
+    /// As for the hipSPARSE functions.
+    #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
     pub trait Number: Copy {
         const DATA_TYPE: hs::hipDataType;
         /// The distance from 1 to the next number.
@@ -886,10 +1307,46 @@ mod sealed {
         fn new(x: f64) -> Self;
         fn get(self) -> f64;
         fn plus(self, other: Self) -> Self;
+        unsafe fn ilu_size(
+            h: hs::hipsparseHandle_t,
+            n: i32,
+            len: i32,
+            matrix: hs::hipsparseMatDescr_t,
+            values: *mut Self,
+            offsets: *const i32,
+            columns: *const i32,
+            info: hs::csrilu02Info_t,
+            size: *mut i32,
+        ) -> hs::hipsparseStatus_t;
+        unsafe fn ilu_analysis(
+            h: hs::hipsparseHandle_t,
+            n: i32,
+            len: i32,
+            matrix: hs::hipsparseMatDescr_t,
+            values: *const Self,
+            offsets: *const i32,
+            columns: *const i32,
+            info: hs::csrilu02Info_t,
+            policy: hs::hipsparseSolvePolicy_t,
+            work: *mut c_void,
+        ) -> hs::hipsparseStatus_t;
+        unsafe fn ilu(
+            h: hs::hipsparseHandle_t,
+            n: i32,
+            len: i32,
+            matrix: hs::hipsparseMatDescr_t,
+            values: *mut Self,
+            offsets: *const i32,
+            columns: *const i32,
+            info: hs::csrilu02Info_t,
+            policy: hs::hipsparseSolvePolicy_t,
+            work: *mut c_void,
+        ) -> hs::hipsparseStatus_t;
     }
 
     macro_rules! number {
-        ($t:ty, $data:ident, $define:literal) => {
+        ($t:ty, $data:ident, $define:literal, $size:ident, $analysis:ident, $ilu:ident) => {
+            // SAFETY of all calls: guaranteed by the caller.
             impl Number for $t {
                 const DATA_TYPE: hs::hipDataType = hs::hipDataType::$data;
                 const EPS: f64 = <$t>::EPSILON as f64;
@@ -903,9 +1360,72 @@ mod sealed {
                 fn plus(self, other: Self) -> Self {
                     self + other
                 }
+                unsafe fn ilu_size(
+                    h: hs::hipsparseHandle_t,
+                    n: i32,
+                    len: i32,
+                    matrix: hs::hipsparseMatDescr_t,
+                    values: *mut Self,
+                    offsets: *const i32,
+                    columns: *const i32,
+                    info: hs::csrilu02Info_t,
+                    size: *mut i32,
+                ) -> hs::hipsparseStatus_t {
+                    unsafe { hs::$size(h, n, len, matrix, values, offsets, columns, info, size) }
+                }
+                unsafe fn ilu_analysis(
+                    h: hs::hipsparseHandle_t,
+                    n: i32,
+                    len: i32,
+                    matrix: hs::hipsparseMatDescr_t,
+                    values: *const Self,
+                    offsets: *const i32,
+                    columns: *const i32,
+                    info: hs::csrilu02Info_t,
+                    policy: hs::hipsparseSolvePolicy_t,
+                    work: *mut c_void,
+                ) -> hs::hipsparseStatus_t {
+                    unsafe {
+                        hs::$analysis(
+                            h, n, len, matrix, values, offsets, columns, info, policy, work,
+                        )
+                    }
+                }
+                unsafe fn ilu(
+                    h: hs::hipsparseHandle_t,
+                    n: i32,
+                    len: i32,
+                    matrix: hs::hipsparseMatDescr_t,
+                    values: *mut Self,
+                    offsets: *const i32,
+                    columns: *const i32,
+                    info: hs::csrilu02Info_t,
+                    policy: hs::hipsparseSolvePolicy_t,
+                    work: *mut c_void,
+                ) -> hs::hipsparseStatus_t {
+                    unsafe {
+                        hs::$ilu(
+                            h, n, len, matrix, values, offsets, columns, info, policy, work,
+                        )
+                    }
+                }
             }
         };
     }
-    number!(f32, HIP_R_32F, "-DREAL=float");
-    number!(f64, HIP_R_64F, "-DREAL=double");
+    number!(
+        f32,
+        HIP_R_32F,
+        "-DREAL=float",
+        hipsparseScsrilu02_bufferSize,
+        hipsparseScsrilu02_analysis,
+        hipsparseScsrilu02
+    );
+    number!(
+        f64,
+        HIP_R_64F,
+        "-DREAL=double",
+        hipsparseDcsrilu02_bufferSize,
+        hipsparseDcsrilu02_analysis,
+        hipsparseDcsrilu02
+    );
 }

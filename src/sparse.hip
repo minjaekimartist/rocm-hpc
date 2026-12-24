@@ -242,3 +242,63 @@ extern "C" __global__ void turn(const State* s, T* p, T* y, const T* r, const T*
         y[i] = w * scale[i];
     }
 }
+
+// Incomplete LU. The rows of the factors are in another order, where `rows` has the original
+// numbers. Each factor only has the elements outside of the diagonal. Element k of row i is
+// at `starts[i] + k * stride`, for k less than `lengths[i]`. With a stride of 64, the threads
+// that run together read neighboring elements, which is much faster than row by row.
+// Each launch is for `count` rows that do not depend on each other.
+
+// Solves L * w = r.
+extern "C" __global__ void lower(T* w, const T* r, const int* rows, const unsigned* starts, const int* lengths,
+                                 const int* columns, const T* values, unsigned stride, unsigned first,
+                                 unsigned count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    i += first;
+    T v = r[rows[i]];
+    size_t k = starts[i];
+    for (int left = lengths[i]; left > 0; left--, k += stride) v -= values[k] * w[columns[k]];
+    w[i] = v;
+}
+
+// Solves U * z = w, and also leaves z in w, in the order of the factors. `inverse` is one
+// divided by the diagonal of U.
+extern "C" __global__ void upper(T* z, T* w, const int* rows, const T* inverse, const unsigned* starts,
+                                 const int* lengths, const int* columns, const T* values, unsigned stride,
+                                 unsigned first, unsigned count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    i += first;
+    T v = w[i];
+    size_t k = starts[i];
+    for (int left = lengths[i]; left > 0; left--, k += stride) v -= values[k] * w[columns[k]];
+    v *= inverse[i];
+    w[i] = v;
+    z[rows[i]] = v;
+}
+
+// Conjugate gradients with it have these in place of `finish_advance` and `direction`. In
+// between, z is computed from r, and `curvature` runs with both.
+
+extern "C" __global__ void finish_residual(State* s, const double* sums, unsigned blocks) {
+    double rr = total(sums, 0, blocks);
+    if (threadIdx.x != 0 || s->end != 0) return;
+    s->rr = rr;
+    if (rr <= s->enough) s->end = SMALL_ENOUGH;
+}
+
+extern "C" __global__ void finish_beta(State* s, const double* sums, unsigned blocks) {
+    double rz = total(sums, 0, blocks);
+    if (threadIdx.x != 0 || s->end != 0) return;
+    s->beta = rz / s->rz;
+    s->rz = rz;
+    if (!(rz > 0)) s->end = BREAKDOWN; // the factors are not positive definite
+}
+
+// p = z + beta * p
+extern "C" __global__ void direction_lu(const State* s, T* p, const T* z, unsigned n, unsigned per_block) {
+    if (s->end != 0) return;
+    T beta = s->beta;
+    FOR_MY_ELEMENTS(i) p[i] = z[i] + beta * p[i];
+}
