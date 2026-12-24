@@ -25,6 +25,7 @@ use std::{
 };
 
 pub(crate) mod functions;
+mod pieces;
 mod vector;
 pub use vector::{Float, Side, Triangle, VecMut, VecRef};
 
@@ -372,6 +373,8 @@ pub struct Blas<'s> {
     /// All results of `tune`, including those from a file, and those where nothing
     /// was faster than rocBLAS's choice, which is kernel 0.
     known: HashMap<Product, (i32, Tuned)>,
+    /// For products in pieces.
+    space: pieces::Workspace,
 }
 
 /// Everything that rocBLAS chooses a kernel by.
@@ -481,6 +484,7 @@ impl<'s> Blas<'s> {
                     stream,
                     tuned: HashMap::new(),
                     known: HashMap::new(),
+                    space: pieces::Workspace::default(),
                 };
                 check_blas(
                     "rocblas_set_stream",
@@ -513,6 +517,10 @@ impl<'s> Blas<'s> {
     /// the end, and `alpha` and `beta` are `f32`.
     ///
     /// The first call in a process also loads rocBLAS's kernels, which is slow.
+    ///
+    /// rocBLAS is very slow for products like inner products of long vectors, where both
+    /// inputs are long and the result is small. In all types except the half-precision ones,
+    /// these are computed in pieces, which takes some memory, and waits when that has to grow.
     ///
     /// ```no_run
     /// # use hpc::{*, blas::*};
@@ -618,6 +626,7 @@ impl<'s> Blas<'s> {
         }
         let stream = self.stream;
         let product = Product::new(&g);
+        let plan = self.plan(&g)?;
         let known = self.known.get(&product).copied();
         let (before, best) = stream.device().with_current(|| {
             // SAFETY: as in `run`.
@@ -642,13 +651,7 @@ impl<'s> Blas<'s> {
                 let start = Instant::now();
                 for _ in 0..runs {
                     // SAFETY: as in `run`.
-                    let code = unsafe {
-                        match kernel {
-                            Some(kernel) => sealed::gemm_with(&g, kernel),
-                            None => T::gemm(&g),
-                        }
-                    };
-                    if check_blas("rocblas_gemm", code).is_err() {
+                    if unsafe { compute(&g, kernel, plan) }.is_err() {
                         return Ok(None);
                     }
                 }
@@ -783,20 +786,19 @@ impl<'s> Blas<'s> {
     ) -> Result<()> {
         let g = self.prepare(alpha, a, b, beta, c, stride_c, count)?;
         let tuned = match count {
-            1 if !self.tuned.is_empty() => self.tuned.get(&Product::new(&g)),
+            1 if !self.tuned.is_empty() => self.tuned.get(&Product::new(&g)).copied(),
             _ => None,
+        };
+        let plan = match tuned {
+            Some(_) => None,
+            None => self.plan(&g)?,
         };
         self.stream.device().with_current(|| {
             // SAFETY: all matrices are in bounds and on this device, the shapes
             // agree, outputs do not overlap each other, and `c` is borrowed
             // mutably so it overlaps no input. Host scalars are read before the
             // call returns, and dropping the buffers early is fine.
-            check_blas("rocblas_gemm", unsafe {
-                match tuned {
-                    Some(&kernel) => sealed::gemm_with(&g, kernel),
-                    None => T::gemm(&g),
-                }
-            })
+            unsafe { compute(&g, tuned, plan) }
         })
     }
 
@@ -854,6 +856,24 @@ impl<'s> Blas<'s> {
     /// Do not destroy it, and restore any setting you change.
     pub fn as_raw(&mut self) -> rb::rocblas_handle {
         self.raw
+    }
+}
+
+/// Queues a product with this kernel, or with what is best without one.
+///
+/// # Safety
+/// As for the rocBLAS function, and as for `pieces::compute`.
+unsafe fn compute<T: Scalar>(
+    g: &sealed::Gemm<T>,
+    kernel: Option<i32>,
+    plan: Option<pieces::Plan<T>>,
+) -> Result<()> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match kernel {
+            Some(kernel) => check_blas("rocblas_gemm", sealed::gemm_with(g, kernel)),
+            None => pieces::compute(g, plan),
+        }
     }
 }
 
@@ -925,6 +945,8 @@ mod sealed {
         /// Of sums and of the scalars.
         const COMPUTE: rb::rocblas_datatype;
         const COMPLEX: bool = false;
+        /// Only for types whose results can be added up without losing accuracy.
+        const ONE: Option<Self> = None;
         /// Computes with the kernel that rocBLAS chooses.
         ///
         /// # Safety
@@ -932,14 +954,62 @@ mod sealed {
         unsafe fn gemm(g: &Gemm<Self>) -> rb::rocblas_status
         where
             Self: Scalar;
+        /// Queues `c = sum of parts + beta * c` for `count` results of a product. `ones` has as
+        /// many ones. Only for types with `ONE`.
+        ///
+        /// # Safety
+        /// As for the rocBLAS function.
+        unsafe fn add_up(
+            _g: &Gemm<Self>,
+            _parts: *const Self,
+            _ones: *const Self,
+            _count: i64,
+        ) -> rb::rocblas_status
+        where
+            Self: Scalar,
+        {
+            rb::rocblas_status::rocblas_status_not_implemented
+        }
     }
 
     macro_rules! same_precision {
-        ($t:ty, $dt:ident, $f:path, $complex:literal) => {
+        ($t:ty, $dt:ident, $f:path, $gemv:path, $complex:literal, $one:expr) => {
             impl Sealed for $t {
                 const DATA: rb::rocblas_datatype = rb::rocblas_datatype::$dt;
                 const COMPUTE: rb::rocblas_datatype = Self::DATA;
                 const COMPLEX: bool = $complex;
+                const ONE: Option<Self> = Some($one);
+                unsafe fn add_up(
+                    g: &Gemm<Self>,
+                    parts: *const Self,
+                    ones: *const Self,
+                    count: i64,
+                ) -> rb::rocblas_status {
+                    let one: Self = $one;
+                    // For each column of the result, the columns with that number in all parts
+                    // are a matrix, which is multiplied by the ones.
+                    // SAFETY: guaranteed by the caller.
+                    unsafe {
+                        $gemv(
+                            g.handle,
+                            rb::rocblas_operation::rocblas_operation_none,
+                            g.m,
+                            count,
+                            (&raw const one).cast(),
+                            parts.cast(),
+                            g.m * g.n,
+                            g.m,
+                            ones.cast(),
+                            1,
+                            0,
+                            (&raw const g.beta).cast(),
+                            g.c.cast(),
+                            1,
+                            g.ldc,
+                            g.n,
+                        )
+                    }
+                }
                 unsafe fn gemm(g: &Gemm<Self>) -> rb::rocblas_status {
                     let (alpha, beta) = (&raw const g.alpha, &raw const g.beta);
                     // SAFETY: guaranteed by the caller. The complex types have the same
@@ -974,25 +1044,33 @@ mod sealed {
         f32,
         rocblas_datatype_f32_r,
         rb::rocblas_sgemm_strided_batched_64,
-        false
+        rb::rocblas_sgemv_strided_batched_64,
+        false,
+        1.0
     );
     same_precision!(
         f64,
         rocblas_datatype_f64_r,
         rb::rocblas_dgemm_strided_batched_64,
-        false
+        rb::rocblas_dgemv_strided_batched_64,
+        false,
+        1.0
     );
     same_precision!(
         Complex<f32>,
         rocblas_datatype_f32_c,
         rb::rocblas_cgemm_strided_batched_64,
-        true
+        rb::rocblas_cgemv_strided_batched_64,
+        true,
+        Complex::new(1.0, 0.0)
     );
     same_precision!(
         Complex<f64>,
         rocblas_datatype_f64_c,
         rb::rocblas_zgemm_strided_batched_64,
-        true
+        rb::rocblas_zgemv_strided_batched_64,
+        true,
+        Complex::new(1.0, 0.0)
     );
 
     macro_rules! computed_in_f32 {

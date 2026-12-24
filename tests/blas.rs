@@ -295,6 +295,73 @@ fn tunes<T: Num>(max: usize) {
     product(k, 1.0, 0.0, 6, false);
 }
 
+/// These are computed in pieces, which do not all have the same length here.
+fn long<T: Num>(max: usize) {
+    let s = stream();
+    for size in [
+        (1, 1, 4096),
+        (1, 1, 100_003),
+        (5, 3, 70_001),
+        (1, 9, 4500),
+        (40, 1, 9000),
+        (33, 60, 20_011),
+    ] {
+        check::<T>(&s, size, 1, false, max);
+    }
+}
+
+#[test]
+fn long_f32() {
+    long::<f32>(4);
+}
+
+#[test]
+fn long_f64() {
+    long::<f64>(8);
+}
+
+/// Growing the memory for the pieces must not disturb queued products.
+#[test]
+fn long_products_in_a_row() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let k = 50_000;
+    let a = Buffer::from_slice(&s, &vec![1.0f64; k * 64]).unwrap();
+    let sizes = [1, 7, 64, 3, 30];
+    let mut results = sizes.map(|m| Buffer::from_slice(&s, &vec![f64::NAN; m * m]).unwrap());
+    for (&m, c) in sizes.iter().zip(&mut results) {
+        let v = MatRef::new(&a, k, m).unwrap();
+        blas.gemm(2.0, v.t(), v, 0.0, MatMut::new(c, m, m).unwrap())
+            .unwrap();
+    }
+    drop(blas);
+    for c in &results {
+        assert!(s.read(c).unwrap().iter().all(|&v| v == 2.0 * k as f64));
+    }
+}
+
+/// Tuning compares with the pieces, and has to stay right.
+#[test]
+fn long_products_can_be_tuned() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let a = Buffer::from_slice(&s, &ints::<f32>(8192 * 2, 1, 4)).unwrap();
+    let mut c = Buffer::<f32>::zeroed(&s, 4).unwrap();
+    let v = MatRef::new(&a, 8192, 2).unwrap();
+    let mut product = |blas: &mut Blas| {
+        blas.gemm(1.0, v.t(), v, 0.0, MatMut::new(&mut c, 2, 2).unwrap())
+            .unwrap();
+        s.read(&c).unwrap()
+    };
+    let before = product(&mut blas);
+    let mut other = Buffer::<f32>::zeroed(&s, 4).unwrap();
+    let t = blas
+        .tune(1.0, v.t(), v, 0.0, MatMut::new(&mut other, 2, 2).unwrap())
+        .unwrap();
+    assert!(t.after <= t.before && !t.after.is_zero(), "{t:?}");
+    assert_eq!(product(&mut blas), before);
+}
+
 #[test]
 fn tuned_f32() {
     tunes::<f32>(8);

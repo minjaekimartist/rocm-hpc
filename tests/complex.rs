@@ -120,7 +120,8 @@ fn products<T: Num>() {
     let s = stream();
     let mut blas = Blas::new(&s).unwrap();
     let alpha = C::new(1.5, -0.5);
-    for (m, n, k) in [(1, 1, 1), (5, 3, 4), (64, 33, 70)] {
+    // The last one is computed in pieces.
+    for (m, n, k) in [(1, 1, 1), (5, 3, 4), (64, 33, 70), (3, 2, 5003)] {
         for (op_a, op_b) in OPS.iter().flat_map(|a| OPS.map(|b| (*a, b))) {
             for (count, beta) in [(1, C::new(0.0, 0.0)), (1, C::new(-1.0, 2.0)), (4, C::i())] {
                 let what = format!("{m}x{n}x{k} {op_a:?} {op_b:?} {count} {beta}");
@@ -158,7 +159,8 @@ fn products<T: Num>() {
                     blas.gemm_batched(alpha, op_a.on_all(va), op_b.on_all(vb), beta, vc)
                         .unwrap();
                 }
-                close(&what, &s.read(&gc).unwrap(), &e, 20.0);
+                // Long sums collect more rounding errors.
+                close(&what, &s.read(&gc).unwrap(), &e, 20.0 + k as f64 / 50.0);
             }
         }
     }

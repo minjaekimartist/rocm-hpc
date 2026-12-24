@@ -9,7 +9,7 @@
 use super::{Better, Complex, Field, Helper, Op, Sparse, Work, invalid, vectors};
 use crate::{
     Buffer, Grid, Stream,
-    blas::{BatchMut, BatchRef, Blas, Float, MatMut, MatRef, Side, Triangle, VecMut},
+    blas::{Blas, Float, MatMut, MatRef, Side, Triangle},
     error::Result,
     solver,
 };
@@ -105,7 +105,6 @@ where
         small: Buffer::zeroed(stream, 9 * block * block)?,
         r,
         z,
-        inner: Inner::new(stream, n, 2 * block)?,
         work,
     };
     // Only taken out while `a` is in use, so that both can be borrowed.
@@ -136,7 +135,6 @@ struct Search<'a, 'b, 's, T> {
     small: Buffer<T>,
     r: Buffer<T>,
     z: Buffer<T>,
-    inner: Inner<T>,
     work: Work<'s>,
 }
 
@@ -252,14 +250,14 @@ where
                 true => (&self.aq, &self.aw),
                 false => (&self.q, &self.w),
             };
-            let (inner, small) = (&mut self.inner, &mut self.small);
+            let small = &mut self.small;
             for (left, i, rows, right, j, cols) in [
                 (&self.q, 0, *old, q, 0, *old),
                 (&self.q, 0, *old, w, *old, new),
                 (&self.w, *old, new, w, *old, new),
             ] {
                 let size = [n, rows, cols];
-                to.put(i, j, &inner.read(self.blas, size, left, right, small)?);
+                to.put(i, j, &inner(self.blas, size, left, right, small)?);
             }
             to.mirror();
         }
@@ -342,9 +340,7 @@ where
             MatMut::new(&mut self.w, n, block)?,
         )?;
         let size = [n, block, block];
-        let mut squares = self
-            .inner
-            .read(self.blas, size, &self.w, &self.w, &mut self.small)?;
+        let mut squares = inner(self.blas, size, &self.w, &self.w, &mut self.small)?;
         Ok((0..block).map(|j| squares.at(j, j).re.sqrt()).collect())
     }
 
@@ -390,9 +386,13 @@ where
                 break;
             }
             if old > 0 {
-                let size = [n, old, new];
-                self.inner
-                    .queue(self.blas, size, &self.q, &self.w, &mut self.small)?;
+                self.blas.gemm(
+                    T::new(1.0),
+                    MatRef::new(&self.q, n, old)?.h(),
+                    MatRef::new(&self.w, n, new)?,
+                    T::zeroed(),
+                    MatMut::new(&mut self.small, old, new)?,
+                )?;
                 self.blas.gemm(
                     T::new(-1.0),
                     MatRef::new(&self.q, n, old)?,
@@ -402,9 +402,7 @@ where
                 )?;
             }
             let size = [n, new, new];
-            let overlap = self
-                .inner
-                .read(self.blas, size, &self.w, &self.w, &mut self.small)?;
+            let overlap = inner(self.blas, size, &self.w, &self.w, &mut self.small)?;
             let (keep, factor, worst) = overlap.independent(100.0 * T::EPS);
             for (to, &from) in keep.iter().enumerate().filter(|(to, from)| to != *from) {
                 move_vector(&self.work, &mut self.r, 0, &self.w, from)?;
@@ -493,85 +491,26 @@ fn move_vector<T: Field>(
     unsafe { work.stream.launch(&work.kernels.move_vector, grid, args) }
 }
 
-/// Computes inner products of long vectors. rocBLAS can take more than 100 times too long for
-/// that, but not for a batch of short pieces, which then have to be added up.
-struct Inner<T> {
-    piece: usize,
-    count: usize,
-    parts: Buffer<T>,
-    ones: Buffer<T>,
-}
-
-impl<T: Field + Float> Inner<T> {
-    /// For up to `most` vectors with `n` elements on each side.
-    fn new(stream: &Stream, n: usize, most: usize) -> Result<Self> {
-        let piece = (n / 2048).clamp(256, 4096);
-        let count = n / piece;
-        Ok(Inner {
-            piece,
-            count,
-            parts: Buffer::zeroed(stream, most * most * count)?,
-            ones: Buffer::from_slice(stream, &vec![T::new(1.0); count])?,
-        })
+/// The inner products of the first `rows` columns of `x` and `cols` of `y`, which have `n`
+/// elements. Uses `small` for them.
+fn inner<T: Field + Float>(
+    blas: &mut Blas<'_>,
+    [n, rows, cols]: [usize; 3],
+    x: &Buffer<T>,
+    y: &Buffer<T>,
+    small: &mut Buffer<T>,
+) -> Result<Small> {
+    if rows == 0 || cols == 0 {
+        return Ok(Small::new(rows, cols));
     }
-
-    /// Queues computing those of the first `rows` columns of `x` and `cols` of `y`, which have
-    /// `n` elements. None of these may be 0.
-    fn queue(
-        &mut self,
-        blas: &mut Blas<'_>,
-        [n, rows, cols]: [usize; 3],
-        x: &Buffer<T>,
-        y: &Buffer<T>,
-        to: &mut Buffer<T>,
-    ) -> Result<()> {
-        let (one, zero) = (T::new(1.0), T::zeroed());
-        let (piece, count) = (self.piece, self.count);
-        if count > 0 {
-            blas.gemm_batched(
-                one,
-                BatchRef::with_layout(x, 0, piece, rows, n, piece, count)?.h(),
-                BatchRef::with_layout(y, 0, piece, cols, n, piece, count)?,
-                zero,
-                BatchMut::new(&mut self.parts, rows, cols, count)?,
-            )?;
-            blas.gemv(
-                one,
-                MatRef::new(&self.parts, rows * cols, count)?,
-                &self.ones,
-                zero,
-                VecMut::with_layout(to, 0, rows * cols, 1)?,
-            )?;
-        }
-        let done = piece * count;
-        if done < n {
-            blas.gemm(
-                one,
-                MatRef::with_layout(x, done, n - done, rows, n)?.h(),
-                MatRef::with_layout(y, done, n - done, cols, n)?,
-                if count > 0 { one } else { zero },
-                MatMut::new(to, rows, cols)?,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Like `queue`, and waits for the result. Uses `small` for it.
-    fn read(
-        &mut self,
-        blas: &mut Blas<'_>,
-        size: [usize; 3],
-        x: &Buffer<T>,
-        y: &Buffer<T>,
-        small: &mut Buffer<T>,
-    ) -> Result<Small> {
-        let [_, rows, cols] = size;
-        if rows == 0 || cols == 0 {
-            return Ok(Small::new(rows, cols));
-        }
-        self.queue(blas, size, x, y, small)?;
-        download(blas.stream(), small, rows, cols)
-    }
+    blas.gemm(
+        T::new(1.0),
+        MatRef::new(x, n, rows)?.h(),
+        MatRef::new(y, n, cols)?,
+        T::zeroed(),
+        MatMut::new(small, rows, cols)?,
+    )?;
+    download(blas.stream(), small, rows, cols)
 }
 
 fn real<T: Field>(x: T) -> f64 {
