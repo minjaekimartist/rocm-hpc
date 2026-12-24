@@ -73,6 +73,16 @@ pub enum Error {
         b: (usize, usize),
         c: (usize, usize),
     },
+    /// The shapes given to a solver do not work together. Says why.
+    InvalidSystem(String),
+    /// A system has no unique solution. This column is the first that is a combination
+    /// of those before it.
+    Singular { column: usize },
+    /// A matrix is not positive definite. The part with the first `size` rows and
+    /// columns is the smallest that is not.
+    NotPositiveDefinite { size: usize },
+    /// The search for eigenvalues did not succeed.
+    NoConvergence,
     /// The kernel source does not compile.
     Compile { log: String },
     /// The module has no kernel of this name.
@@ -166,6 +176,16 @@ impl fmt::Display for Error {
                 "cannot multiply {}x{} by {}x{} into {}x{}",
                 a.0, a.1, b.0, b.1, c.0, c.1
             ),
+            Error::InvalidSystem(reason) => f.write_str(reason),
+            Error::Singular { column } => write!(
+                f,
+                "the matrix is singular: column {column} depends on those before it"
+            ),
+            Error::NotPositiveDefinite { size } => write!(
+                f,
+                "the matrix is not positive definite, already in its first {size} rows and columns"
+            ),
+            Error::NoConvergence => f.write_str("the eigenvalues did not converge"),
             Error::Compile { log } => write!(f, "kernel does not compile:\n{log}"),
             Error::KernelNotFound(name) => write!(
                 f,

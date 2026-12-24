@@ -4,12 +4,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Computing on AMD GPUs with HIP, rocBLAS and MIOpen"
+description = "Computing on AMD GPUs with HIP, rocBLAS, rocSOLVER and MIOpen"
 readme = "README.md"
 
 [features]
 # The `blas` module. Links librocblas.
 rocblas = ["rocm-sys/rocblas", "dep:half"]
+# The `solver` module. Links librocsolver.
+rocsolver = ["rocblas", "rocm-sys/rocsolver"]
 # The `nn` module. Links libMIOpen.
 miopen = ["rocm-sys/miopen", "dep:half", "dep:safetensors", "dep:serde_json"]
 

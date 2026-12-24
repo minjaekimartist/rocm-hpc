@@ -1,0 +1,452 @@
+//! Linear systems, least squares and eigenvalues through rocSOLVER.
+//!
+//! Works on the matrices of the [`blas`](crate::blas) module, in `f32` and `f64`, and
+//! uses the workspace of a [`Blas`]. Everything happens in place: the matrix you pass is
+//! overwritten, also if there is an error. Copy it first if you still need it.
+//!
+//! Factorizations wait for the GPU, to find out whether they worked. Solving with one
+//! does not.
+//!
+//! ```no_run
+//! # use hpc::{*, blas::*, solver::*};
+//! # fn main() -> Result<()> {
+//! # let stream = Stream::new(Device::first_discrete()?)?;
+//! let mut blas = Blas::new(&stream)?;
+//! // 2x + y = 5 and x + 3y = 10. Matrices are stored column by column.
+//! let mut a = Buffer::from_slice(&stream, &[2.0f64, 1.0, 1.0, 3.0])?;
+//! let mut b = Buffer::from_slice(&stream, &[5.0f64, 10.0])?;
+//! let lu = Lu::new(&mut blas, MatMut::new(&mut a, 2, 2)?)?;
+//! lu.solve(&mut blas, MatMut::new(&mut b, 2, 1)?)?;
+//! let x = stream.read(&b)?; // about [1.0, 3.0]
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! If a matrix contains NaN or infinity, results can be NaN without an error.
+
+use crate::{
+    Buffer,
+    blas::{Blas, MatMut, Scalar},
+    error::{Error, Result, check_blas},
+    sys::{rocblas as rb, rocsolver::rocblas_evect},
+};
+
+/// Element types that rocSOLVER works with: `f32` and `f64`.
+pub trait Real: Scalar + sealed::Lapack {}
+impl Real for f32 {}
+impl Real for f64 {}
+
+/// A square matrix, factored into triangular ones with row exchanges. Solves systems
+/// with that matrix, for any number of right-hand sides.
+#[derive(Debug)]
+pub struct Lu<'a, T> {
+    factors: MatMut<'a, T>,
+    pivots: Buffer<i32>,
+}
+
+impl<'a, T: Real> Lu<'a, T> {
+    /// Factors `a`, and keeps the result in its place. This waits for the GPU.
+    ///
+    /// Returns [`Error::Singular`] if that is not possible. With rounding errors, a
+    /// matrix without a unique solution can still seem to have one.
+    pub fn new(blas: &mut Blas<'_>, a: MatMut<'a, T>) -> Result<Self> {
+        let n = square("Lu", &a)?;
+        let mut pivots = Buffer::zeroed(blas.stream(), a.rows)?;
+        let ld = int(a.ld)?;
+        a.memory.use_on(blas.stream())?;
+        let p = pivots.as_mut_ptr();
+        let info = factor(blas, "rocsolver_getrf", n, |handle, info| {
+            // SAFETY: `a` is a valid matrix of this size on this device, and there is
+            // a pivot for each column.
+            unsafe { T::getrf(handle, n, a.ptr, ld, p, info) }
+        })?;
+        match info {
+            0 => Ok(Lu { factors: a, pivots }),
+            column => Err(Error::Singular {
+                column: column as usize - 1,
+            }),
+        }
+    }
+
+    /// Queues solving `a * x = b`, and returns without waiting. Each column of `b` is
+    /// one system, and is replaced by its solution.
+    pub fn solve(&self, blas: &mut Blas<'_>, b: MatMut<'_, T>) -> Result<()> {
+        self.solve_with(blas, rb::rocblas_operation::rocblas_operation_none, b)
+    }
+
+    /// Like [`solve`](Self::solve), for the transpose of `a`.
+    pub fn solve_transposed(&self, blas: &mut Blas<'_>, b: MatMut<'_, T>) -> Result<()> {
+        self.solve_with(blas, rb::rocblas_operation::rocblas_operation_transpose, b)
+    }
+
+    fn solve_with(
+        &self,
+        blas: &mut Blas<'_>,
+        op: rb::rocblas_operation,
+        b: MatMut<'_, T>,
+    ) -> Result<()> {
+        let a = &self.factors;
+        let Some([n, count, lda, ldb]) = system("Lu::solve", a, &b)? else {
+            return Ok(());
+        };
+        for memory in [a.memory, self.pivots.memory(), b.memory] {
+            memory.use_on(blas.stream())?;
+        }
+        let pivots = self.pivots.raw().cast_const();
+        call(blas, "rocsolver_getrs", |handle| {
+            // SAFETY: the factors and pivots are from `getrf`, which only `new` can
+            // write here. `b` has as many rows, and all are on this device.
+            unsafe { T::getrs(handle, op, n, count, a.ptr, lda, pivots, b.ptr, ldb) }
+        })
+    }
+}
+
+/// A symmetric positive definite matrix, factored into a triangular one times its
+/// transpose. Faster than [`Lu`], for matrices of this kind.
+#[derive(Debug)]
+pub struct Cholesky<'a, T> {
+    factor: MatMut<'a, T>,
+}
+
+const LOWER: rb::rocblas_fill = rb::rocblas_fill::rocblas_fill_lower;
+
+impl<'a, T: Real> Cholesky<'a, T> {
+    /// Factors `a`, and keeps the result in its place. This waits for the GPU.
+    ///
+    /// Only uses the diagonal and what is below it, and leaves the rest as it is.
+    ///
+    /// Returns [`Error::NotPositiveDefinite`] if it is not.
+    pub fn new(blas: &mut Blas<'_>, a: MatMut<'a, T>) -> Result<Self> {
+        let n = square("Cholesky", &a)?;
+        let ld = int(a.ld)?;
+        a.memory.use_on(blas.stream())?;
+        let info = factor(blas, "rocsolver_potrf", n, |handle, info| {
+            // SAFETY: `a` is a valid matrix of this size on this device.
+            unsafe { T::potrf(handle, LOWER, n, a.ptr, ld, info) }
+        })?;
+        match info {
+            0 => Ok(Cholesky { factor: a }),
+            size => Err(Error::NotPositiveDefinite {
+                size: size as usize,
+            }),
+        }
+    }
+
+    /// Queues solving `a * x = b`, and returns without waiting. Each column of `b` is
+    /// one system, and is replaced by its solution.
+    pub fn solve(&self, blas: &mut Blas<'_>, b: MatMut<'_, T>) -> Result<()> {
+        let a = &self.factor;
+        let Some([n, count, lda, ldb]) = system("Cholesky::solve", a, &b)? else {
+            return Ok(());
+        };
+        for memory in [a.memory, b.memory] {
+            memory.use_on(blas.stream())?;
+        }
+        call(blas, "rocsolver_potrs", |handle| {
+            // SAFETY: the factor is from `potrf`. `b` has as many rows, and both are on
+            // this device.
+            unsafe { T::potrs(handle, LOWER, n, count, a.ptr, lda, b.ptr, ldb) }
+        })
+    }
+}
+
+/// Finds `x` so that `a * x` is as close as possible to `b`, for `a` with at least as
+/// many rows as columns. This waits for the GPU.
+///
+/// Each column of `b` is a problem of its own. The solution replaces its first
+/// `a.cols` rows. The sum of the squares of the remaining rows is then the squared
+/// distance. Overwrites `a`, and `b` also if there is an error.
+///
+/// Returns [`Error::Singular`] if a column of `a` is exactly a combination of others,
+/// so that there are many solutions. Rounding errors can hide that.
+pub fn least_squares<T: Real>(
+    blas: &mut Blas<'_>,
+    a: MatMut<'_, T>,
+    b: MatMut<'_, T>,
+) -> Result<()> {
+    let ((rows, cols), (b_rows, count)) = (a.shape(), b.shape());
+    if rows < cols || b_rows != rows {
+        return Err(Error::InvalidSystem(format!(
+            "least_squares: needs at least as many rows as columns, and as many in `b`, \
+             not {rows}x{cols} and {b_rows}x{count}"
+        )));
+    }
+    let [m, n, count, lda, ldb] = [int(rows)?, int(cols)?, int(count)?, int(a.ld)?, int(b.ld)?];
+    a.memory.use_on(blas.stream())?;
+    b.memory.use_on(blas.stream())?;
+    let info = factor(blas, "rocsolver_gels", n.min(count), |handle, info| {
+        // SAFETY: both are valid matrices of these sizes on this device. They are
+        // borrowed mutably, so they do not overlap.
+        unsafe { T::gels(handle, m, n, count, a.ptr, lda, b.ptr, ldb, info) }
+    })?;
+    match info {
+        0 => Ok(()),
+        column => Err(Error::Singular {
+            column: column as usize - 1,
+        }),
+    }
+}
+
+/// The eigenvalues of a symmetric matrix, in ascending order. This waits for the GPU.
+///
+/// Only uses the diagonal and what is below it. Overwrites all of `a`.
+pub fn eigenvalues<T: Real>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T>> {
+    let none = rocblas_evect::rocblas_evect_none;
+    eigen("eigenvalues", blas, none, a)
+}
+
+/// Like [`eigenvalues`], and replaces `a` by the eigenvectors. Column `i` belongs to
+/// value `i`. They have length 1, and are at right angles to each other.
+pub fn eigenvectors<T: Real>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T>> {
+    let all = rocblas_evect::rocblas_evect_original;
+    eigen("eigenvectors", blas, all, a)
+}
+
+fn eigen<T: Real>(
+    what: &str,
+    blas: &mut Blas<'_>,
+    vectors: rocblas_evect,
+    a: MatMut<'_, T>,
+) -> Result<Buffer<T>> {
+    let n = square(what, &a)?;
+    let ld = int(a.ld)?;
+    a.memory.use_on(blas.stream())?;
+    let mut values = Buffer::zeroed(blas.stream(), a.rows)?;
+    let mut work = Buffer::<T>::zeroed(blas.stream(), a.rows)?;
+    let (d, e) = (values.as_mut_ptr(), work.as_mut_ptr());
+    let info = factor(blas, "rocsolver_syevd", n, |handle, info| {
+        // SAFETY: `a` is a valid matrix of this size on this device, and the others
+        // have `n` elements.
+        unsafe { T::syevd(handle, vectors, LOWER, n, a.ptr, ld, d, e, info) }
+    })?;
+    match info {
+        0 => Ok(values),
+        _ => Err(Error::NoConvergence),
+    }
+}
+
+/// Runs a routine that reports problems on the GPU, waits, and returns what it
+/// reported. Does nothing if `n` is 0.
+fn factor(
+    blas: &mut Blas<'_>,
+    name: &'static str,
+    n: i32,
+    f: impl FnOnce(rb::rocblas_handle, *mut i32) -> rb::rocblas_status,
+) -> Result<i32> {
+    if n == 0 {
+        return Ok(0);
+    }
+    let stream = blas.stream();
+    let mut info = Buffer::zeroed(stream, 1)?;
+    let to = info.as_mut_ptr();
+    call(blas, name, |handle| f(handle, to))?;
+    Ok(stream.read(&info)?[0])
+}
+
+fn call(
+    blas: &mut Blas<'_>,
+    name: &'static str,
+    f: impl FnOnce(rb::rocblas_handle) -> rb::rocblas_status,
+) -> Result<()> {
+    let handle = blas.as_raw();
+    let device = blas.stream().device();
+    device.with_current(|| check_blas(name, f(handle)))
+}
+
+/// rocSOLVER takes sizes as i32.
+fn int(n: usize) -> Result<i32> {
+    n.try_into().map_err(|_| Error::SizeOverflow)
+}
+
+fn square<T>(what: &str, a: &MatMut<'_, T>) -> Result<i32> {
+    match a.shape() {
+        (rows, cols) if rows == cols => int(rows),
+        (rows, cols) => Err(Error::InvalidSystem(format!(
+            "{what}: needs a square matrix, not {rows}x{cols}"
+        ))),
+    }
+}
+
+/// The size, number of right-hand sides, and distances between columns. `None` if there
+/// is nothing to solve.
+fn system<T>(what: &str, a: &MatMut<'_, T>, b: &MatMut<'_, T>) -> Result<Option<[i32; 4]>> {
+    let (n, (rows, count)) = (a.rows, b.shape());
+    if rows != n {
+        return Err(Error::InvalidSystem(format!(
+            "{what}: the right-hand side needs {n} rows, not {rows}"
+        )));
+    }
+    let sizes = [int(n)?, int(count)?, int(a.ld)?, int(b.ld)?];
+    Ok((n > 0 && count > 0).then_some(sizes))
+}
+
+mod sealed {
+    use super::{rb, rocblas_evect};
+    use crate::sys::rocsolver as rs;
+    use rb::{rocblas_handle as Handle, rocblas_status as Status};
+
+    /// The same arguments as in rocSOLVER, without those that are always the same.
+    ///
+    /// # Safety
+    /// As for the rocSOLVER functions.
+    #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+    pub trait Lapack: Sized {
+        unsafe fn getrf(
+            h: Handle,
+            n: i32,
+            a: *mut Self,
+            lda: i32,
+            p: *mut i32,
+            info: *mut i32,
+        ) -> Status;
+        unsafe fn getrs(
+            h: Handle,
+            op: rb::rocblas_operation,
+            n: i32,
+            count: i32,
+            a: *mut Self,
+            lda: i32,
+            p: *const i32,
+            b: *mut Self,
+            ldb: i32,
+        ) -> Status;
+        unsafe fn potrf(
+            h: Handle,
+            part: rb::rocblas_fill,
+            n: i32,
+            a: *mut Self,
+            lda: i32,
+            info: *mut i32,
+        ) -> Status;
+        unsafe fn potrs(
+            h: Handle,
+            part: rb::rocblas_fill,
+            n: i32,
+            count: i32,
+            a: *mut Self,
+            lda: i32,
+            b: *mut Self,
+            ldb: i32,
+        ) -> Status;
+        unsafe fn gels(
+            h: Handle,
+            m: i32,
+            n: i32,
+            count: i32,
+            a: *mut Self,
+            lda: i32,
+            b: *mut Self,
+            ldb: i32,
+            info: *mut i32,
+        ) -> Status;
+        unsafe fn syevd(
+            h: Handle,
+            vectors: rocblas_evect,
+            part: rb::rocblas_fill,
+            n: i32,
+            a: *mut Self,
+            lda: i32,
+            d: *mut Self,
+            e: *mut Self,
+            info: *mut i32,
+        ) -> Status;
+    }
+
+    macro_rules! lapack {
+        ($t:ty, $getrf:ident, $getrs:ident, $potrf:ident, $potrs:ident, $gels:ident, $syevd:ident) => {
+            // SAFETY of all calls: guaranteed by the caller.
+            impl Lapack for $t {
+                unsafe fn getrf(
+                    h: Handle,
+                    n: i32,
+                    a: *mut Self,
+                    lda: i32,
+                    p: *mut i32,
+                    info: *mut i32,
+                ) -> Status {
+                    unsafe { rs::$getrf(h, n, n, a, lda, p, info) }
+                }
+                unsafe fn getrs(
+                    h: Handle,
+                    op: rb::rocblas_operation,
+                    n: i32,
+                    count: i32,
+                    a: *mut Self,
+                    lda: i32,
+                    p: *const i32,
+                    b: *mut Self,
+                    ldb: i32,
+                ) -> Status {
+                    unsafe { rs::$getrs(h, op, n, count, a, lda, p, b, ldb) }
+                }
+                unsafe fn potrf(
+                    h: Handle,
+                    part: rb::rocblas_fill,
+                    n: i32,
+                    a: *mut Self,
+                    lda: i32,
+                    info: *mut i32,
+                ) -> Status {
+                    unsafe { rs::$potrf(h, part, n, a, lda, info) }
+                }
+                unsafe fn potrs(
+                    h: Handle,
+                    part: rb::rocblas_fill,
+                    n: i32,
+                    count: i32,
+                    a: *mut Self,
+                    lda: i32,
+                    b: *mut Self,
+                    ldb: i32,
+                ) -> Status {
+                    unsafe { rs::$potrs(h, part, n, count, a, lda, b, ldb) }
+                }
+                unsafe fn gels(
+                    h: Handle,
+                    m: i32,
+                    n: i32,
+                    count: i32,
+                    a: *mut Self,
+                    lda: i32,
+                    b: *mut Self,
+                    ldb: i32,
+                    info: *mut i32,
+                ) -> Status {
+                    let op = rb::rocblas_operation::rocblas_operation_none;
+                    unsafe { rs::$gels(h, op, m, n, count, a, lda, b, ldb, info) }
+                }
+                unsafe fn syevd(
+                    h: Handle,
+                    vectors: rocblas_evect,
+                    part: rb::rocblas_fill,
+                    n: i32,
+                    a: *mut Self,
+                    lda: i32,
+                    d: *mut Self,
+                    e: *mut Self,
+                    info: *mut i32,
+                ) -> Status {
+                    unsafe { rs::$syevd(h, vectors, part, n, a, lda, d, e, info) }
+                }
+            }
+        };
+    }
+    lapack!(
+        f32,
+        rocsolver_sgetrf,
+        rocsolver_sgetrs,
+        rocsolver_spotrf,
+        rocsolver_spotrs,
+        rocsolver_sgels,
+        rocsolver_ssyevd
+    );
+    lapack!(
+        f64,
+        rocsolver_dgetrf,
+        rocsolver_dgetrs,
+        rocsolver_dpotrf,
+        rocsolver_dpotrs,
+        rocsolver_dgels,
+        rocsolver_dsyevd
+    );
+}

@@ -37,11 +37,11 @@ pub struct MatRef<'a, T> {
 /// A writable matrix stored **column by column** in a [`Buffer`].
 #[derive(Debug)]
 pub struct MatMut<'a, T> {
-    ptr: *mut T,
-    memory: &'a Memory,
-    rows: usize,
-    cols: usize,
-    ld: usize,
+    pub(crate) ptr: *mut T,
+    pub(crate) memory: &'a Memory,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) ld: usize,
     _buffer: PhantomData<&'a mut Buffer<T>>,
 }
 

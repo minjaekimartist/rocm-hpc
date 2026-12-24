@@ -48,12 +48,13 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 |---|---|---|
 | always | `hpc` | Devices, buffers, streams, events, a memory pool, pinned host memory with background copies, kernels compiled at runtime |
 | `rocblas` | `hpc::blas` | Matrix products in `f64`, `f32`, `f16` and `bf16`, also batched, and a search for the fastest kernel |
+| `rocsolver` | `hpc::solver` | Linear systems, least squares and symmetric eigenvalues in `f64` and `f32`. Includes `rocblas` |
 | `miopen` | `hpc::nn` | Convolution, pooling, normalization, activations, softmax, embeddings, with gradients; cross-entropy, SGD, Adam, gradient clipping; checkpoints and safetensors files |
 | both | `hpc::nn` | Attention with rotary positions, shared key and value heads, and a cache for writing text |
 
 All of ROCm's functions are also available without safe wrappers: `hpc::sys` has those of
 the enabled features, and [`crates/rocm-sys`](crates/rocm-sys) has 17 libraries, including
-hipFFT, rocSOLVER, hipSPARSE and RCCL.
+hipFFT, hipSPARSE and RCCL.
 
 To read the full documentation:
 
@@ -154,7 +155,7 @@ Measured on one MI100, for products of two 8192×8192 matrices:
 The tests need a GPU:
 
 ```bash
-cargo test --features rocblas,miopen
+cargo test --all-features
 ```
 
 They also run the code in this file. Tests with published models are skipped if those are

@@ -22,6 +22,7 @@
 //! To create buffers in a hot loop, use a [`Pool`].
 //!
 //! With the `rocblas` feature, the `blas` module multiplies matrices. With
+//! `rocsolver`, the `solver` module solves linear systems and finds eigenvalues. With
 //! the `miopen` feature, the `nn` module runs neural network layers.
 //!
 //! For anything not wrapped yet, use [`sys`] with [`Stream::as_raw`] and
@@ -39,6 +40,8 @@ mod kernel;
 #[cfg(feature = "miopen")]
 pub mod nn;
 mod pool;
+#[cfg(feature = "rocsolver")]
+pub mod solver;
 mod stream;
 
 pub use buffer::Buffer;
