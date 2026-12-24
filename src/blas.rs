@@ -151,9 +151,9 @@ pub struct BatchRef<'a, T> {
 /// Writable matrices of the same size, evenly spaced in one [`Buffer`].
 #[derive(Debug)]
 pub struct BatchMut<'a, T> {
-    first: MatMut<'a, T>,
-    stride: usize,
-    count: usize,
+    pub(crate) first: MatMut<'a, T>,
+    pub(crate) stride: usize,
+    pub(crate) count: usize,
 }
 
 impl<'a, T> BatchRef<'a, T> {

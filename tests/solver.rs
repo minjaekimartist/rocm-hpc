@@ -4,8 +4,10 @@
 
 use hpc::{
     Buffer, Device, Error, Stream,
-    blas::{Blas, MatMut, MatRef},
-    solver::{Cholesky, Lu, Real, eigenvalues, eigenvectors, least_squares},
+    blas::{BatchMut, Blas, MatMut, MatRef},
+    solver::{
+        Cholesky, CholeskyBatch, Lu, LuBatch, Real, eigenvalues, eigenvectors, least_squares,
+    },
 };
 
 fn stream() -> Stream {
@@ -394,5 +396,214 @@ fn works_with_products() {
         .unwrap();
     for (got, e) in s.read(&b).unwrap().iter().zip(&x.x) {
         assert!((got - e).abs() < 1e-9, "{got}, not {e}");
+    }
+}
+
+/// Matrices with gaps between their columns, and between each other.
+struct GpuBatch<T> {
+    buffer: Buffer<T>,
+    rows: usize,
+    cols: usize,
+    count: usize,
+}
+
+impl<T: Num> GpuBatch<T> {
+    fn stride(&self) -> usize {
+        (self.rows + EXTRA) * self.cols + 2
+    }
+    fn new(s: &Stream, all: &[Mat]) -> Self {
+        let (rows, cols) = (all[0].rows, all[0].cols);
+        let mut batch = GpuBatch {
+            buffer: Buffer::zeroed(s, 0).unwrap(),
+            rows,
+            cols,
+            count: all.len(),
+        };
+        let stride = batch.stride();
+        let mut to = vec![T::new(OUTSIDE); OFFSET + stride * all.len()];
+        for (i, m) in all.iter().enumerate() {
+            for (j, &x) in m.x.iter().enumerate() {
+                to[OFFSET + i * stride + j % rows + j / rows * (rows + EXTRA)] = T::new(x);
+            }
+        }
+        batch.buffer = Buffer::from_slice(s, &to).unwrap();
+        batch
+    }
+    fn view(&mut self) -> BatchMut<'_, T> {
+        let (rows, cols, count, stride) = (self.rows, self.cols, self.count, self.stride());
+        let b = &mut self.buffer;
+        BatchMut::with_layout(b, OFFSET, rows, cols, rows + EXTRA, stride, count).unwrap()
+    }
+    #[track_caller]
+    fn read(&self, s: &Stream) -> Vec<Mat> {
+        let (rows, cols, ld) = (self.rows, self.cols, self.rows + EXTRA);
+        let mut all = vec![
+            Mat {
+                rows,
+                cols,
+                x: Vec::new()
+            };
+            self.count
+        ];
+        for (i, v) in s.read(&self.buffer).unwrap().into_iter().enumerate() {
+            let at = i.wrapping_sub(OFFSET);
+            let in_one = at % self.stride();
+            if i >= OFFSET && in_one % ld < rows && in_one / ld < cols {
+                all[at / self.stride()].x.push(v.get());
+            } else {
+                assert_eq!(v, T::new(OUTSIDE), "wrote outside, at {i}");
+            }
+        }
+        all
+    }
+}
+
+/// The number of matrices for each size.
+const BATCHES: [(usize, usize); 7] = [
+    (1, 5),
+    (2, 300),
+    (3, 1),
+    (8, 100),
+    (33, 50),
+    (100, 9),
+    (200, 4),
+];
+
+fn lu_batch<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (n, count) in BATCHES {
+        let mut a: Vec<Mat> = (0..count)
+            .map(|i| Mat::random::<T>(n, n, 10 + i as u32))
+            .collect();
+        // Some with a column of zeros, which must not affect the others.
+        let singular: Vec<usize> = (0..count).filter(|i| i % 7 == 3).collect();
+        for &i in &singular {
+            a[i].x[..n].fill(0.0);
+        }
+        let mut ga = GpuBatch::<T>::new(&s, &a);
+        let lu = LuBatch::new(&mut blas, ga.view()).unwrap();
+        assert_eq!(lu.failed(), singular);
+        for columns in [1, 3] {
+            let b: Vec<Mat> = (0..count)
+                .map(|i| Mat::random::<T>(n, columns, 500 + i as u32))
+                .collect();
+            for transposed in [false, true] {
+                let mut x = GpuBatch::<T>::new(&s, &b);
+                if transposed {
+                    lu.solve_transposed(&mut blas, x.view()).unwrap();
+                } else {
+                    lu.solve(&mut blas, x.view()).unwrap();
+                }
+                for (i, x) in x.read(&s).iter().enumerate() {
+                    if !singular.contains(&i) {
+                        let a = if transposed { a[i].t() } else { a[i].clone() };
+                        solves::<T>(&format!("lu batch {n} [{i}] {transposed}"), &a, x, &b[i]);
+                    }
+                }
+            }
+        }
+        ga.read(&s);
+    }
+}
+
+fn cholesky_batch<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (n, count) in BATCHES {
+        let wrong: Vec<usize> = (0..count).filter(|i| i % 7 == 3).collect();
+        let a: Vec<Mat> = (0..count)
+            .map(|i| {
+                let m = Mat::random::<T>(n, n, 10 + i as u32);
+                let last = if wrong.contains(&i) {
+                    -1e3 * n as f64
+                } else {
+                    1.0
+                };
+                m.times(&m.t()).map(|r, c, x| {
+                    let more = if r != c {
+                        0.0
+                    } else if r == n - 1 {
+                        last
+                    } else {
+                        1.0
+                    };
+                    T::new(x + more).get()
+                })
+            })
+            .collect();
+        let lower: Vec<Mat> = a
+            .iter()
+            .map(|a| a.clone().map(|r, c, x| if r < c { 55.0 } else { x }))
+            .collect();
+        let mut ga = GpuBatch::<T>::new(&s, &lower);
+        let cholesky = CholeskyBatch::new(&mut blas, ga.view()).unwrap();
+        assert_eq!(cholesky.failed(), wrong);
+        for columns in [1, 3] {
+            let b: Vec<Mat> = (0..count)
+                .map(|i| Mat::random::<T>(n, columns, 500 + i as u32))
+                .collect();
+            let mut x = GpuBatch::<T>::new(&s, &b);
+            cholesky.solve(&mut blas, x.view()).unwrap();
+            for (i, x) in x
+                .read(&s)
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !wrong.contains(i))
+            {
+                solves::<T>(&format!("cholesky batch {n} [{i}]"), &a[i], x, &b[i]);
+            }
+        }
+        for m in ga.read(&s) {
+            m.map(|r, c, x| {
+                assert!(r >= c || x == 55.0);
+                x
+            });
+        }
+    }
+}
+
+#[test]
+fn batches_f32() {
+    lu_batch::<f32>();
+    cholesky_batch::<f32>();
+}
+
+#[test]
+fn batches_f64() {
+    lu_batch::<f64>();
+    cholesky_batch::<f64>();
+}
+
+#[test]
+fn wrong_batches_are_errors() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let mut a = Buffer::<f64>::from_slice(&s, &[2.0; 12]).unwrap();
+    let mut b = Buffer::<f64>::zeroed(&s, 12).unwrap();
+    fn invalid<R>(r: hpc::Result<R>) {
+        assert!(matches!(r, Err(Error::InvalidSystem(_))));
+    }
+    invalid(LuBatch::new(
+        &mut blas,
+        BatchMut::new(&mut a, 2, 3, 2).unwrap(),
+    ));
+    invalid(CholeskyBatch::new(
+        &mut blas,
+        BatchMut::new(&mut a, 2, 3, 2).unwrap(),
+    ));
+    let lu = LuBatch::new(&mut blas, BatchMut::new(&mut a, 1, 1, 12).unwrap()).unwrap();
+    invalid(lu.solve(&mut blas, BatchMut::new(&mut b, 1, 1, 11).unwrap()));
+    invalid(lu.solve(&mut blas, BatchMut::new(&mut b, 2, 1, 6).unwrap()));
+    // Nothing to do.
+    for (n, count) in [(0, 3), (3, 0)] {
+        let lu = LuBatch::new(&mut blas, BatchMut::new(&mut a, n, n, count).unwrap()).unwrap();
+        lu.solve(&mut blas, BatchMut::new(&mut b, n, 1, count).unwrap())
+            .unwrap();
+        assert!(lu.failed().is_empty());
+        let c = CholeskyBatch::new(&mut blas, BatchMut::new(&mut a, n, n, count).unwrap());
+        c.unwrap()
+            .solve(&mut blas, BatchMut::new(&mut b, n, 1, count).unwrap())
+            .unwrap();
     }
 }

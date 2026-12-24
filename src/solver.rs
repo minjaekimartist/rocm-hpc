@@ -22,6 +22,8 @@
 //! # }
 //! ```
 //!
+//! For many small systems, use [`LuBatch`] or [`CholeskyBatch`].
+//!
 //! If a matrix contains NaN or infinity, results can be NaN without an error.
 
 use crate::{
@@ -31,8 +33,11 @@ use crate::{
     sys::{rocblas as rb, rocsolver::rocblas_evect},
 };
 
+mod batch;
+pub use batch::{CholeskyBatch, LuBatch};
+
 /// Element types that rocSOLVER works with: `f32` and `f64`.
-pub trait Real: Scalar + sealed::Lapack {}
+pub trait Real: Scalar + sealed::Lapack + batch::sealed::Batched {}
 impl Real for f32 {}
 impl Real for f64 {}
 
