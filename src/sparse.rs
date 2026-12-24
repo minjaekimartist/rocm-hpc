@@ -2,7 +2,7 @@
 //!
 //! [`Sparse`] multiplies vectors and other sparse matrices. [`conjugate_gradient`] solves large systems with
 //! symmetric positive definite matrices, such as those from heat or elasticity, and
-//! [`bicgstab`] is for other ones, such as those from flow. All work in `f32` and `f64`, and
+//! [`bicgstab`] and the sturdier [`gmres`] are for other ones, such as those from flow. All work in `f32` and `f64`, and
 //! with [`Complex`] numbers of them, for waves or quantum systems. There, "symmetric" means
 //! Hermitian: elements on both sides of the diagonal are conjugates of each other.
 //!
@@ -37,11 +37,13 @@ use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 #[cfg(feature = "rocsolver")]
 mod eigen;
 mod galerkin;
+mod gmres;
 mod multigrid;
 mod product;
 mod update;
 #[cfg(feature = "rocsolver")]
 pub use eigen::{Eigen, lowest_eigenvectors};
+pub use gmres::gmres;
 
 /// Element types of sparse matrices: `f32`, `f64`, and [`Complex`] numbers of them.
 pub trait Field: Pod + sealed::Number {}
@@ -1210,7 +1212,7 @@ impl<T> Drop for Sparse<'_, T> {
     }
 }
 
-/// How [`conjugate_gradient`] or [`bicgstab`] ended.
+/// How [`conjugate_gradient`], [`bicgstab`] or [`gmres`] ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[must_use = "`x` may not be a solution"]
 pub struct Solved {
@@ -1330,7 +1332,7 @@ pub fn conjugate_gradient<T: Field>(
 /// **This does not work for every matrix.** It usually does if the diagonal is large
 /// compared to the rest of each row, and [`Sparse::incomplete_lu`] can help. If it gets
 /// stuck, [`Solved::converged`] is false, and `x` is the best solution so far, which may be
-/// the one that you passed.
+/// the one that you passed. Try [`gmres`] then.
 pub fn bicgstab<T: Field>(
     a: &mut Sparse<'_, T>,
     b: &Buffer<T>,
@@ -1413,7 +1415,7 @@ pub fn bicgstab<T: Field>(
     })
 }
 
-/// What both solvers have in common: checks everything, handles `b` = 0, and calls `run`
+/// What the solvers have in common: checks everything, handles `b` = 0, and calls `run`
 /// with `a`, its preconditioner, the length of `b`, a workspace and `x`.
 fn solve<T: Field>(
     what: &str,
@@ -1515,6 +1517,7 @@ kernels! {
     lower upper finish_residual finish_beta direction_lu
     enter leave first_smooth smooth remaining times add_times
     invert_diagonal gather split
+    first_vector project finish_project subtract finish_length next_vector combine improve
     move_vector put_unit noise
     find_diagonal most_elements conjugate
     real_parts add_damping largest divide row_weights arrange

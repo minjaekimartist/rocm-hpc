@@ -473,6 +473,105 @@ extern "C" __global__ void split(T* inverse, T* lower, T* upper, const T* values
     for (int k = d + 1, end = offsets[i + 1]; k < end; k++, to += upper_stride) upper[to] = undo * values[k];
 }
 
+// GMRES. The basis has vectors one after another. Each step takes a new vector `w`, removes what the
+// basis already has of it, twice, and adds the rest to the basis. This runs `project`,
+// `finish_project` and `subtract`, all of them again, `finish_length` and `next_vector`. If nothing
+// is left, the next vectors are 0, and the host ignores them.
+
+#ifdef COMPLEX
+__device__ Wide block_sum(double* shared, Wide v) {
+    double re = block_sum(shared, v.re);
+    return {re, block_sum(shared, v.im)};
+}
+#endif
+
+// p = r * factor, which has length 1
+extern "C" __global__ void first_vector(T* basis, T* p, T* z, const T* r, const T* scale, double factor, unsigned n,
+                                        unsigned per_block) {
+    FOR_MY_ELEMENTS(i) {
+        T v = factor * Wide(r[i]);
+        basis[i] = p[i] = v;
+        z[i] = v * scale[i];
+    }
+}
+
+// The products of w with the first vectors.
+extern "C" __global__ void project(Wide* sums, const T* basis, const T* w, unsigned count, unsigned blocks, unsigned n,
+                                   unsigned per_block) {
+    __shared__ double shared[256];
+    // Several at once, to read `w` less often.
+    for (unsigned first = 0; first < count; first += 4) {
+        unsigned some = min(4u, count - first);
+        Wide sum[4] = {};
+        FOR_MY_ELEMENTS(i) {
+            for (unsigned k = 0; k < some; k++) sum[k] += dot(basis[(size_t)(first + k) * n + i], w[i]);
+        }
+        for (unsigned k = 0; k < some; k++) {
+            Wide v = block_sum(shared, sum[k]);
+            if (threadIdx.x == 0) sums[(first + k) * blocks + blockIdx.x] = v;
+        }
+    }
+}
+
+// One block for each vector.
+extern "C" __global__ void finish_project(Wide* columns, Wide* factors, const Wide* sums, unsigned at, unsigned blocks,
+                                          unsigned again) {
+    __shared__ double shared[256];
+    unsigned k = blockIdx.x;
+    Wide v = {};
+    for (unsigned b = threadIdx.x; b < blocks; b += blockDim.x) v += sums[k * blocks + b];
+    v = block_sum(shared, v);
+    if (threadIdx.x != 0) return;
+    factors[k] = v;
+    columns[at + k] = again ? columns[at + k] + v : v;
+}
+
+// w -= basis * factors
+extern "C" __global__ void subtract(double* sums, T* w, const T* basis, const Wide* factors, unsigned count, unsigned n,
+                                    unsigned per_block) {
+    double ww = 0;
+    FOR_MY_ELEMENTS(i) {
+        Wide v = w[i];
+        for (unsigned k = 0; k < count; k++) v -= factors[k] * Wide(basis[(size_t)k * n + i]);
+        T rest = v;
+        w[i] = rest;
+        ww += real_dot(rest, rest);
+    }
+    store_sum(sums, 0, ww);
+}
+
+extern "C" __global__ void finish_length(Wide* columns, const double* sums, unsigned at, unsigned blocks) {
+    double ww = total(sums, 0, blocks);
+    if (threadIdx.x == 0) columns[at] = wide(sqrt(ww));
+}
+
+extern "C" __global__ void next_vector(T* basis, T* p, T* z, const T* w, const T* scale, const Wide* columns,
+                                       unsigned at, unsigned count, unsigned n, unsigned per_block) {
+    double factor = 1 / real(columns[at]);
+    if (!isfinite(factor)) factor = 0;
+    FOR_MY_ELEMENTS(i) {
+        T v = factor * Wide(w[i]);
+        basis[(size_t)count * n + i] = p[i] = v;
+        z[i] = v * scale[i];
+    }
+}
+
+// p = basis * factors
+extern "C" __global__ void combine(T* p, T* z, const T* basis, const Wide* factors, const T* scale, unsigned count,
+                                   unsigned n, unsigned per_block) {
+    FOR_MY_ELEMENTS(i) {
+        Wide sum = {};
+        for (unsigned k = 0; k < count; k++) sum += factors[k] * Wide(basis[(size_t)k * n + i]);
+        T v = sum;
+        p[i] = v;
+        z[i] = v * scale[i];
+    }
+}
+
+extern "C" __global__ void improve(T* x, const T* z, double factor, unsigned n, unsigned per_block) {
+    FOR_MY_ELEMENTS(i) x[i] = Wide(x[i]) + factor * Wide(z[i]);
+}
+
 // For eigenvalues, where some buffers hold several vectors. `at` is where one starts.
 
 extern "C" __global__ void move_vector(T* to, size_t to_at, const T* from, size_t from_at, unsigned n) {

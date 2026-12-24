@@ -4,7 +4,7 @@
 
 use hpc::{
     Buffer, Device, Error, Stream,
-    sparse::{Complex, Field, Order, Sparse, bicgstab, conjugate_gradient},
+    sparse::{Complex, Field, Order, Sparse, bicgstab, conjugate_gradient, gmres},
 };
 use std::f64::consts::PI;
 
@@ -460,4 +460,40 @@ fn refreshing_multigrid_finds_bad_values() {
             assert!(matches!(end, Err(Error::InvalidSystem(_))), "{at}: {end:?}");
         }
     }
+}
+
+fn gmres_solves<T: Num>(tolerance: f64) {
+    let s = stream();
+    let n = 60;
+    let damped = grid(n, 0.0, C::new(0.0, 0.3), 0.0);
+    let flow = grid(n, 0.1, C::new(0.0, -0.2), 3.0);
+    for (what, a) in [("damped", damped), ("flow", flow)] {
+        let mut m = sparse::<T>(&s, n * n, &a);
+        let b = Random(3).vector::<T>(n * n);
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        for with in [With::Diagonal, With::Lu(Order::Colored), With::Multigrid] {
+            match with {
+                With::Diagonal => {}
+                With::Lu(order) => m.incomplete_lu(order).unwrap(),
+                With::Multigrid => m.multigrid().unwrap(),
+            }
+            let mut x = Buffer::zeroed(&s, n * n).unwrap();
+            let end = gmres(&mut m, &gb, &mut x, tolerance, 2000, 60).unwrap();
+            let real = residual(&a, &s.read(&x).unwrap(), &b);
+            assert!(
+                end.converged && real <= tolerance * 1.1,
+                "{what} {with:?}: {end:?}, {real}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gmres_solves_c32() {
+    gmres_solves::<Complex<f32>>(1e-4);
+}
+
+#[test]
+fn gmres_solves_c64() {
+    gmres_solves::<C>(1e-10);
 }

@@ -4,7 +4,7 @@
 
 use hpc::{
     Buffer, Device, Error, Pool, Stream,
-    sparse::{Order, Real, Solved, Sparse, bicgstab, conjugate_gradient},
+    sparse::{Order, Real, Solved, Sparse, bicgstab, conjugate_gradient, gmres},
 };
 
 trait Num: Real + PartialEq + std::fmt::Debug {
@@ -1109,4 +1109,184 @@ fn new_values_can_be_wrong() {
         m.set_values(&good).unwrap();
         right(&mut m);
     }
+}
+
+fn gmres_solves_flow<T: Num>(tolerance: f64) {
+    let s = stream();
+    for (n, spread) in [
+        (1, 1.0),
+        (2, 1.0),
+        (12, 0.0),
+        (12, 0.1),
+        (30, 0.01),
+        (30, 10.0),
+    ] {
+        let a = flow::<T>(n, spread);
+        let size = n * n * n;
+        let mut m = Sparse::from_triplets(&s, size, size, &a).unwrap();
+        let b = Random(3).vector::<T>(size);
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        for (restart, order) in [
+            (50, None),
+            (7, Some(Order::Colored)),
+            (50, Some(Order::Original)),
+        ] {
+            if let Some(order) = order {
+                m.incomplete_lu(order).unwrap();
+            }
+            let mut x = Buffer::zeroed(&s, size).unwrap();
+            let end = gmres(&mut m, &gb, &mut x, tolerance, 1000, restart).unwrap();
+            let real = residual(&a, &s.read(&x).unwrap(), &b);
+            assert!(
+                end.converged && real <= tolerance * 1.1,
+                "{n} {spread} {restart} {order:?}: {end:?}, {real}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gmres_solves_flow_f32() {
+    gmres_solves_flow::<f32>(1e-5);
+}
+
+#[test]
+fn gmres_solves_flow_f64() {
+    gmres_solves_flow::<f64>(1e-11);
+}
+
+#[test]
+fn gmres_works_with_multigrid() {
+    let s = stream();
+    let (n, size) = (30, 30 * 30 * 30);
+    let a = heat::<f64>(n, true);
+    let mut m = Sparse::from_triplets(&s, size, size, &a).unwrap();
+    let b = Random(3).vector::<f64>(size);
+    let gb = Buffer::from_slice(&s, &b).unwrap();
+    m.multigrid().unwrap();
+    let mut x = Buffer::zeroed(&s, size).unwrap();
+    let end = gmres(&mut m, &gb, &mut x, 1e-11, 200, 30).unwrap();
+    let real = residual(&a, &s.read(&x).unwrap(), &b);
+    assert!(
+        end.converged && end.steps < 60 && real < 1.1e-11,
+        "{end:?}, {real}"
+    );
+}
+
+/// The systems of `hard_systems_do_no_harm`. Without starting again, more steps are never worse,
+/// and as many steps as unknowns are enough if there is a solution.
+#[test]
+fn gmres_solves_hard_systems() {
+    let s = stream();
+    let mut random = Random(11);
+    let mut solved = [0; 2];
+    for case in 0..60 {
+        let n = [1, 2, 5, 40, 300][case % 5];
+        let len = random.below(6 * n) + n;
+        let mut a: Triplets<f64> = (0..len)
+            .map(|_| (random.below(n), random.below(n), random.value()))
+            .collect();
+        if case % 2 == 0 {
+            a.extend((0..n).map(|i| (i, i, 2.0)));
+        }
+        let mut m = Sparse::from_triplets(&s, n, n, &a).unwrap();
+        let (b, start) = (random.vector::<f64>(n), random.vector::<f64>(n));
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        let mut before = residual(&a, &start, &b);
+        for steps in [0, 1, 7, 50, 400] {
+            let mut x = Buffer::from_slice(&s, &start).unwrap();
+            let end = gmres(&mut m, &gb, &mut x, 1e-8, steps, n).unwrap();
+            let real = residual(&a, &s.read(&x).unwrap(), &b);
+            assert!(end.steps <= steps && end.converged == (end.residual <= 1e-8));
+            assert!(
+                (real - end.residual).abs() <= 1e-9 * real + 1e-11,
+                "{case}: {end:?}, {real}"
+            );
+            assert!(
+                real <= before * (1.0 + 1e-9) || end.converged,
+                "{case}: {real}, {before}"
+            );
+            before = real;
+            if steps == 400 {
+                let mut x = Buffer::from_slice(&s, &start).unwrap();
+                let other = bicgstab(&mut m, &gb, &mut x, 1e-8, steps).unwrap();
+                assert!(
+                    end.converged || !other.converged,
+                    "{case}: {end:?}, {other:?}"
+                );
+                solved[0] += usize::from(end.converged);
+                solved[1] += usize::from(other.converged);
+            }
+        }
+    }
+    println!("solved: {solved:?}");
+    assert!(solved[0] > solved[1], "{solved:?}");
+}
+
+#[test]
+fn gmres_stops_when_it_has_to() {
+    let s = stream();
+    let solve = |a: &[(usize, usize, f64)], b: &[f64], tolerance| {
+        let mut m = Sparse::from_triplets(&s, 2, 2, a).unwrap();
+        let b = Buffer::from_slice(&s, b).unwrap();
+        let mut x = Buffer::zeroed(&s, 2).unwrap();
+        let end = gmres(&mut m, &b, &mut x, tolerance, 100, 30).unwrap();
+        (end, s.read(&x).unwrap())
+    };
+    // A quarter turn, for which `bicgstab` can not even start.
+    let (end, x) = solve(&[(0, 1, 1.0), (1, 0, -1.0)], &[1.0, 2.0], 1e-12);
+    assert!(end.converged && end.steps == 2, "{end:?}");
+    assert!(
+        (x[0] + 2.0).abs() < 1e-12 && (x[1] - 1.0).abs() < 1e-12,
+        "{x:?}"
+    );
+    // No solution at all.
+    let (end, x) = solve(&[(0, 0, 1.0)], &[1.0, 1.0], 1e-9);
+    assert!(
+        !end.converged && (end.residual - 0.5f64.sqrt()).abs() < 1e-9,
+        "{end:?}, {x:?}"
+    );
+    // Nothing to gain.
+    let (end, x) = solve(&[(0, 0, 1.0)], &[0.0, 1.0], 1e-9);
+    assert!(
+        !end.converged && end.residual == 1.0 && x == [0.0; 2],
+        "{end:?}, {x:?}"
+    );
+    // Not a number.
+    let (end, x) = solve(&[(0, 0, f64::NAN), (1, 1, 1.0)], &[1.0, 1.0], 1e-9);
+    assert!(!end.converged, "{end:?}, {x:?}");
+    let mut m = Sparse::from_triplets(&s, 2, 2, &[(0, 0, 1.0)]).unwrap();
+    let (b, mut x) = (m2(&s), m2(&s));
+    assert!(matches!(
+        gmres(&mut m, &b, &mut x, 0.1, 9, 0),
+        Err(Error::InvalidSystem(_))
+    ));
+}
+
+/// Opposite signs across a small diagonal, where `bicgstab` fails.
+#[test]
+fn gmres_solves_what_bicgstab_can_not() {
+    let s = stream();
+    let (m, n) = (100, 100 * 100);
+    let mut random = Random(5);
+    let mut a: Triplets<f64> = Vec::new();
+    for i in 0..n {
+        a.push((i, i, 0.1));
+        for (near, other) in [(i % m + 1 < m, i + 1), (i + m < n, i + m)] {
+            if near {
+                let v = 1.0 + 0.5 * random.value::<f64>();
+                a.extend([(i, other, v), (other, i, -v)]);
+            }
+        }
+    }
+    let mut matrix = Sparse::from_triplets(&s, n, n, &a).unwrap();
+    let b = random.vector::<f64>(n);
+    let gb = Buffer::from_slice(&s, &b).unwrap();
+    let mut x = Buffer::zeroed(&s, n).unwrap();
+    let end = bicgstab(&mut matrix, &gb, &mut x, 1e-8, 2000).unwrap();
+    assert!(!end.converged, "{end:?}");
+    let mut x = Buffer::zeroed(&s, n).unwrap();
+    let end = gmres(&mut matrix, &gb, &mut x, 1e-8, 2000, 30).unwrap();
+    let real = residual(&a, &s.read(&x).unwrap(), &b);
+    assert!(end.converged && real < 1.1e-8, "{end:?}, {real}");
 }
