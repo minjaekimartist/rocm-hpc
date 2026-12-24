@@ -681,25 +681,33 @@ impl<'s, T: Number> Writer<'s, T> {
             .to_vec())
     }
 
+    /// Keeps the tokens at the start of the cache that are the same in `ids`, except
+    /// for the last of `ids`, which has to be read to get scores. Returns their number.
+    fn keep(&mut self, ids: &[u32]) -> Result<usize> {
+        let pairs = self.seen.iter().zip(ids);
+        let mut same = pairs.take_while(|(a, b)| a == b).count();
+        same = same.min(ids.len().saturating_sub(1));
+        // A text that outgrew the cache has lost its start.
+        if same == 0 || self.seen.len() > self.model.context {
+            self.seen.clear();
+            self.model.cache.clear_all();
+            return Ok(0);
+        }
+        self.model.cache.truncate(0, same)?;
+        self.seen.truncate(same);
+        Ok(same)
+    }
+
     /// Writes what follows `ids`, up to `most` tokens, and passes on the text piece
-    /// by piece. Only reads what is new since the last call, if `ids` starts with
-    /// that.
+    /// by piece. Only reads what comes after the first difference to the last call.
     fn write(
         &mut self,
         ids: &[u32],
         most: usize,
         mut show: impl FnMut(&str) -> Result<()>,
     ) -> Result<Written> {
-        let mut new = match ids.strip_prefix(&self.seen[..]) {
-            Some(new) if !new.is_empty() => new.to_vec(),
-            _ => {
-                self.seen.clear();
-                ids.to_vec()
-            }
-        };
-        if self.seen.is_empty() {
-            self.model.cache.clear_all();
-        }
+        let same = self.keep(ids)?;
+        let mut new = ids[same..].to_vec();
         let options = DecodeOptions::default();
         let mut text = self.tokenizer.decode_stream(ids.to_vec(), options);
         let mut written = Vec::new();
@@ -1147,11 +1155,15 @@ mod tests {
             }
         };
         let mut chat = new_chat(context);
+        let mut last = 0;
         for turn in json(&data(expected))["turns"].as_array().unwrap() {
-            // Where it goes on without reading everything again. The format of Qwen3
-            // leaves out what the model thought before, so it has to.
-            let seen = chat.writer.seen.clone();
-            assert!(ids(&turn["prompt"]).starts_with(&seen) || model.starts_with("Qwen3"));
+            // It goes on without reading everything again. The format of Qwen3 leaves
+            // out what the model thought before, so there only up to the last answer.
+            let (seen, prompt) = (chat.writer.seen.clone(), ids(&turn["prompt"]));
+            let kept = chat.writer.keep(&prompt).unwrap();
+            assert_eq!(chat.writer.model.cache.lens(), [kept]);
+            assert!(kept == seen.len() || model.starts_with("Qwen3") && kept >= last);
+            last = prompt.len() - 5; // without the start of the answer
             let mut shown = String::new();
             let show = |piece: &str| {
                 shown += piece;

@@ -562,6 +562,119 @@ each_type! {
     broken: broken_texts;
 }
 
+/// Texts lose their last tokens and go on in another way.
+fn shortening<T: Num>() {
+    for kind in Kind::all() {
+        let s = stream();
+        let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
+        let mut a = new_attention::<T>(&s, kind, TOKENS);
+        let mut cache = KvCache::new(&s, &a, 1).unwrap();
+        let features = kind.features();
+        let mut texts = vec![Vec::<f64>::new(); 3];
+        // What to keep of each text, and the new tokens.
+        let steps = [
+            ([0, 0, 0], [3, 8, 5]),
+            ([9, 9, 9], [5, 0, 3]), // all NaN
+            ([3, 8, 9], [0, 1, 1]), // the first is shorter, but rests
+            ([9, 9, 5], [1, 0, 0]), // and goes on with one token
+            ([9, 1, 9], [2, 4, 4]), // another as well, next to a full one
+            ([5, 0, 8], [1, 3, 1]),
+        ];
+        for (step, (keep, new)) in steps.into_iter().enumerate() {
+            let most = *new.iter().max().unwrap();
+            let mut x = vec![f64::NAN; 3 * most * features];
+            let mut expected = Vec::new();
+            for (t, text) in texts.iter_mut().enumerate() {
+                cache.truncate(t, keep[t]).unwrap();
+                text.truncate(keep[t] * features);
+                let mut tokens = data::<T>(new[t] * features, (10 * step + t) as u32);
+                if step == 1 {
+                    // Later they are masked, but NaN times 0 is NaN.
+                    tokens.fill(f64::NAN);
+                }
+                x[t * most * features..][..tokens.len()].copy_from_slice(&tokens);
+                text.extend(tokens);
+                let len = text.len() / features;
+                let first = len - new[t];
+                let y = attention(text, len, Mask::Causal, kind);
+                expected.push(y[first * WIDTH..].to_vec());
+            }
+            cache.advance(&mut nn, &new).unwrap();
+            let lens = texts.iter().map(|text| text.len() / features);
+            assert!(lens.eq(cache.lens()[..3].iter().copied()));
+            let x = upload::<T>(&s, &x);
+            let mut y = Buffer::<T>::zeroed(&s, 3 * most * WIDTH).unwrap();
+            a.extend(
+                &mut nn,
+                &mut blas,
+                0,
+                TensorRef::new(&x, &[3, most, features]).unwrap(),
+                TensorMut::new(&mut y, &[3, most, WIDTH]).unwrap(),
+                &mut cache,
+            )
+            .unwrap();
+            let y = s.read(&y).unwrap();
+            for (t, expected) in expected.iter().enumerate() {
+                for (i, (y, e)) in y[t * most * WIDTH..].iter().zip(expected).enumerate() {
+                    let near = (y.get() - e).abs() <= 3.0 * T::EPS * e.abs().max(1.0);
+                    assert!(
+                        near || y.get().is_nan() && e.is_nan(),
+                        "step {step}, text {t} [{i}], {kind:?}: got {}, expected {e}",
+                        y.get()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shortening_f32() {
+    shortening::<f32>();
+}
+
+#[test]
+fn shortening_f16() {
+    shortening::<f16>();
+}
+
+#[test]
+fn shortening_bf16() {
+    shortening::<bf16>();
+}
+
+#[test]
+fn only_whole_texts_can_be_shortened() {
+    let s = stream();
+    let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
+    let mut a = Attention::<f32>::new(&s, 2, [1, 4, 8]).unwrap();
+    a = a.with_rotary(100.0).unwrap();
+    let mut cache = KvCache::new(&s, &a, 1).unwrap();
+    let x = Buffer::<f32>::zeroed(&s, 4 * 24).unwrap();
+    let mut y = Buffer::<f32>::zeroed(&s, 4 * 8).unwrap();
+    let mut grow = |cache: &mut KvCache<f32>, n: usize| {
+        cache.advance(&mut nn, &[n]).unwrap();
+        let during = cache.truncate(0, 1);
+        let x = TensorRef::new(&x, &[1, n, 24]).unwrap();
+        let y = TensorMut::new(&mut y, &[1, n, 8]).unwrap();
+        a.extend(&mut nn, &mut blas, 0, x, y, cache).unwrap();
+        during
+    };
+    let fails = |r: hpc::Result<()>, part: &str| match r {
+        Err(Error::InvalidLayer(why)) => assert!(why.contains(part), "{why}"),
+        r => panic!("expected an error about {part:?}, got {r:?}"),
+    };
+    fails(grow(&mut cache, 4), "last step");
+    cache.truncate(0, 7).unwrap();
+    assert_eq!(cache.lens(), [4]);
+    fails(grow(&mut cache, 1), "last step");
+    fails(cache.truncate(0, 3), "lost its first");
+    assert_eq!(cache.lens(), [5]);
+    cache.truncate(0, 0).unwrap();
+    assert_eq!(cache.lens(), [0]);
+    let _ = grow(&mut cache, 4);
+}
+
 #[test]
 fn misuse_is_an_error() {
     #[track_caller]

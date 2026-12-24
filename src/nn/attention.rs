@@ -108,8 +108,8 @@ pub struct KvCache<T> {
     layers: Vec<CacheLayer<T>>,
     /// The number of tokens in each text.
     lens: Vec<usize>,
-    /// Texts that may have left something behind.
-    used: Vec<bool>,
+    /// Texts that became shorter, and may have left something behind.
+    cut: Vec<bool>,
     /// For each text, its length before the current step and the number of new
     /// tokens.
     steps: Buffer<u32>,
@@ -297,7 +297,7 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
             sizes,
             layers: (0..layers).map(layer).collect::<Result<_>>()?,
             lens: vec![0; sizes.batch],
-            used: vec![false; sizes.batch],
+            cut: vec![false; sizes.batch],
             steps: Buffer::zeroed(stream, 2 * sizes.batch)?,
             step: [0; 3],
         })
@@ -358,16 +358,15 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
         }
         nn.stream.write(&steps, &mut self.steps)?;
         // Masked values count 0 times, but that is NaN if one of them is not finite.
-        // So a new text must not find those of the last one.
-        let starts = |i: usize| self.lens[i] == 0 && new.get(i).is_some_and(|&n| n > 0);
-        if (0..self.lens.len()).any(|i| self.used[i] && starts(i)) {
+        // So a text must not find those of tokens that are gone.
+        if self.cut.iter().zip(new).any(|(&cut, &n)| cut && n > 0) {
             for layer in &mut self.layers {
-                nn.clear_starting(&self.sizes, &mut layer.v, &self.steps)?;
+                nn.clear_unused(&self.sizes, &mut layer.v, &self.steps)?;
             }
         }
         let mut all = 0;
         for (i, &new) in new.iter().enumerate().filter(|(_, n)| **n > 0) {
-            self.used[i] = true;
+            self.cut[i] = false;
             self.lens[i] += new;
             all = all.max(self.lens[i]);
         }
@@ -395,12 +394,39 @@ impl<T> KvCache<T> {
     ///
     /// Panics if there is no room for that many texts.
     pub fn clear(&mut self, text: usize) {
+        self.cut[text] |= self.lens[text] > 0;
         self.lens[text] = 0;
+    }
+
+    /// Forgets all but the first `len` tokens of one text, so that it can go on in
+    /// another way. Does nothing if it is not longer.
+    ///
+    /// This is an error during a step, and if the text has grown past the capacity,
+    /// because its first tokens are gone then. [`clear`](Self::clear) still works.
+    ///
+    /// Panics if there is no room for that many texts.
+    pub fn truncate(&mut self, text: usize, len: usize) -> Result<()> {
+        let what = "KvCache::truncate";
+        let (now, room) = (self.lens[text], self.sizes.tokens);
+        if len >= now {
+            return Ok(());
+        }
+        if let Some(layer) = self.layers.iter().position(|l| l.waiting) {
+            return invalid(format!("{what}: layer {layer} has not done the last step"));
+        }
+        if now > room && len > 0 {
+            return invalid(format!(
+                "{what}: text {text} has lost its first tokens, as it has {now} with room for {room}"
+            ));
+        }
+        self.cut[text] = true;
+        self.lens[text] = len;
+        Ok(())
     }
 
     /// Forgets all texts, and any step that is not finished. Keeps the memory.
     pub fn clear_all(&mut self) {
-        self.lens.fill(0);
+        (0..self.lens.len()).for_each(|text| self.clear(text));
         for layer in &mut self.layers {
             layer.waiting = false;
         }
@@ -895,9 +921,9 @@ impl Nn<'_> {
         }
     }
 
-    /// Sets the texts that start in this step to 0 in `x`, `[batch * shared heads,
-    /// tokens, width / heads]`.
-    fn clear_starting<T: Element>(
+    /// Sets what is after the kept tokens to 0 in `x`, `[batch * shared heads, tokens,
+    /// width / heads]`, for texts that grow in this step.
+    fn clear_unused<T: Element>(
         &mut self,
         sizes: &Sizes,
         x: &mut Buffer<T>,
@@ -906,7 +932,7 @@ impl Nn<'_> {
         let count = sizes.kept_features();
         assert!(count <= x.len() && 2 * sizes.batch <= steps.len());
         self.uses(&[x.memory(), steps.memory()])?;
-        let kernel = self.kernels::<T>()?.clear_starting;
+        let kernel = self.kernels::<T>()?.clear_unused;
         // SAFETY: the arguments match the kernel in `nn.hip`. It stays within
         // `count` elements of `x`, and reads two numbers per text.
         unsafe {
@@ -916,7 +942,9 @@ impl Nn<'_> {
                 (
                     x.raw() as u64,
                     count as u32,
-                    (sizes.tokens * sizes.shared_width()) as u32,
+                    sizes.shared as u32,
+                    sizes.tokens as u32,
+                    sizes.size() as u32,
                     steps.raw() as u64,
                 ),
             )

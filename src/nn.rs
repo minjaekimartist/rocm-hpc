@@ -437,7 +437,7 @@ struct Kernels {
     #[cfg(feature = "rocblas")]
     split_heads: Kernel,
     #[cfg(feature = "rocblas")]
-    clear_starting: Kernel,
+    clear_unused: Kernel,
     #[cfg(feature = "rocblas")]
     softmax_per_text: Kernel,
     store_sums: Kernel,
@@ -861,7 +861,7 @@ impl<'s> Nn<'s> {
             #[cfg(feature = "rocblas")]
             split_heads: module.kernel("split_heads")?,
             #[cfg(feature = "rocblas")]
-            clear_starting: module.kernel("clear_starting")?,
+            clear_unused: module.kernel("clear_unused")?,
             #[cfg(feature = "rocblas")]
             softmax_per_text: module.kernel("softmax_per_text")?,
             store_sums: module.kernel("store_sums")?,

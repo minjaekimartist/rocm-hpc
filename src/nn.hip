@@ -462,12 +462,15 @@ extern "C" __global__ void softmax_per_text(T* x, unsigned len, unsigned rows, u
     masked_softmax(shared, x, x, len, row >= step.count ? 0 : used < len ? used : len);
 }
 
-// Each text has `size` elements.
-extern "C" __global__ void clear_starting(T* x, unsigned n, unsigned size, const Step* steps) {
+// Clears the rows after the kept tokens of each text that grows. x has the shape
+// `[texts * heads, tokens, size]`.
+extern "C" __global__ void clear_unused(T* x, unsigned n, unsigned heads, unsigned tokens, unsigned size,
+                                        const Step* steps) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    Step step = steps[i / size];
-    if (step.place == 0 && step.count > 0) x[i] = store(0);
+    unsigned row = i / size;
+    Step step = steps[row / tokens / heads];
+    if (row % tokens >= step.place && step.count > 0) x[i] = store(0);
 }
 
 // Masked elements have y = 0, and so get a gradient of 0. `dx` can be `dy`.
