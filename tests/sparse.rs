@@ -4,7 +4,7 @@
 
 use hpc::{
     Buffer, Device, Error, Pool, Stream,
-    sparse::{Real, Solved, Sparse, conjugate_gradient},
+    sparse::{Real, Solved, Sparse, bicgstab, conjugate_gradient},
 };
 
 trait Num: Real + PartialEq + std::fmt::Debug {
@@ -344,4 +344,184 @@ fn misuse_is_an_error() {
 
 fn m2(s: &Stream) -> Buffer<f64> {
     Buffer::zeroed(s, 2).unwrap()
+}
+
+/// Something that is carried along by a flow, and spreads out by `spread`: not symmetric.
+/// The signs of some rows are flipped, so the diagonal has both.
+fn flow<T: Num>(n: usize, spread: f64) -> Triplets<T> {
+    let mut a = Vec::new();
+    for i in 0..n * n * n {
+        let sign = if i % 7 == 3 { -1.0 } else { 1.0 };
+        let mut inside = 0.0;
+        for (speed, step, at) in [
+            (1.0, 1, i % n),
+            (0.5, n, i / n % n),
+            (0.2, n * n, i / n / n),
+        ] {
+            inside += 2.0 * spread + speed;
+            if at > 0 {
+                a.push((i, i - step, T::of(-sign * (spread + speed))));
+            }
+            if at + 1 < n {
+                a.push((i, i + step, T::of(-sign * spread)));
+            }
+        }
+        a.push((i, i, T::of(sign * inside)));
+    }
+    a
+}
+
+fn solves_flow<T: Num>(tolerance: f64) {
+    let s = stream();
+    for (n, spread) in [
+        (1, 1.0),
+        (2, 1.0),
+        (12, 0.0),
+        (12, 0.1),
+        (30, 0.01),
+        (30, 10.0),
+    ] {
+        let a = flow::<T>(n, spread);
+        let size = n * n * n;
+        let mut m = Sparse::from_triplets(&s, size, size, &a).unwrap();
+        let b = Random(3).vector::<T>(size);
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        let mut x = Buffer::zeroed(&s, size).unwrap();
+        let end = bicgstab(&mut m, &gb, &mut x, tolerance, 1000).unwrap();
+        assert!(
+            end.converged && end.residual <= tolerance,
+            "{n} {spread}: {end:?}"
+        );
+        let real = residual(&a, &s.read(&x).unwrap(), &b);
+        assert!(real <= tolerance * 1.1, "{n} {spread}: {end:?}, but {real}");
+        assert!(s.read(&gb).unwrap() == b);
+
+        let before = s.read(&x).unwrap();
+        let again = bicgstab(&mut m, &gb, &mut x, tolerance, 1000).unwrap();
+        assert_eq!((again.steps, again.converged), (0, true));
+        assert!(s.read(&x).unwrap() == before);
+    }
+}
+
+#[test]
+fn solves_flow_f32() {
+    solves_flow::<f32>(1e-5);
+}
+
+#[test]
+fn solves_flow_f64() {
+    solves_flow::<f64>(1e-11);
+}
+
+/// Both solvers find the same solution where both work.
+#[test]
+fn solvers_agree() {
+    let s = stream();
+    let n = 15 * 15 * 15;
+    let mut m = Sparse::from_triplets(&s, n, n, &heat::<f64>(15, true)).unwrap();
+    let b = Buffer::from_slice(&s, &Random(3).vector::<f64>(n)).unwrap();
+    let mut x = [(); 2].map(|_| Buffer::zeroed(&s, n).unwrap());
+    assert!(
+        conjugate_gradient(&mut m, &b, &mut x[0], 1e-12, 2000)
+            .unwrap()
+            .converged
+    );
+    assert!(
+        bicgstab(&mut m, &b, &mut x[1], 1e-12, 2000)
+            .unwrap()
+            .converged
+    );
+    let [x, y] = x.map(|x| s.read(&x).unwrap());
+    let most = x.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(x.iter().zip(&y).all(|(x, y)| (x - y).abs() < 1e-7 * most));
+}
+
+/// Whatever happens, the result is never worse than the first guess, and the residual is
+/// the real one.
+#[test]
+fn hard_systems_do_no_harm() {
+    let s = stream();
+    let mut random = Random(11);
+    let mut solved = 0;
+    for case in 0..60 {
+        let n = [1, 2, 5, 40, 300][case % 5];
+        // No large diagonal, and it may be missing.
+        let len = random.below(6 * n) + n;
+        let mut a: Triplets<f64> = (0..len)
+            .map(|_| (random.below(n), random.below(n), random.value()))
+            .collect();
+        if case % 2 == 0 {
+            a.extend((0..n).map(|i| (i, i, 2.0)));
+        }
+        let mut m = Sparse::from_triplets(&s, n, n, &a).unwrap();
+        let (b, start) = (random.vector::<f64>(n), random.vector::<f64>(n));
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        for steps in [0, 1, 7, 400] {
+            let mut x = Buffer::from_slice(&s, &start).unwrap();
+            let end = bicgstab(&mut m, &gb, &mut x, 1e-8, steps).unwrap();
+            assert!(end.steps <= steps);
+            assert_eq!(end.converged, end.residual <= 1e-8);
+            let [real, first] = [&s.read(&x).unwrap(), &start].map(|x| residual(&a, x, &b));
+            assert!(
+                real <= first * (1.0 + 1e-12),
+                "{case}: {real}, from {first}"
+            );
+            assert!(
+                (real - end.residual).abs() <= 1e-9 * real + 1e-12,
+                "{case}: {end:?}, {real}"
+            );
+            solved += usize::from(end.converged);
+        }
+    }
+    assert!(solved >= 20, "{solved}");
+}
+
+#[test]
+fn bicgstab_stops_when_it_has_to() {
+    let s = stream();
+    let solve = |a: &[(usize, usize, f64)], b: &[f64], x: &[f64], tolerance| {
+        let mut m = Sparse::from_triplets(&s, 2, 2, a).unwrap();
+        let b = Buffer::from_slice(&s, b).unwrap();
+        let mut x = Buffer::from_slice(&s, x).unwrap();
+        let end = bicgstab(&mut m, &b, &mut x, tolerance, 100).unwrap();
+        (end, s.read(&x).unwrap())
+    };
+    // A quarter turn, for which the method can not even start.
+    let turn = [(0, 1, 1.0), (1, 0, -1.0)];
+    let (end, x) = solve(&turn, &[1.0, 2.0], &[0.5, 0.5], 1e-9);
+    assert_eq!((end.converged, end.steps), (false, 0));
+    assert_eq!(x, [0.5, 0.5]);
+    // No solution at all.
+    let (end, x) = solve(&[(0, 0, 1.0)], &[1.0, 1.0], &[0.0; 2], 1e-9);
+    assert!(
+        !end.converged && end.residual <= 1.0 && x[0].is_finite(),
+        "{end:?}"
+    );
+    // Exact after half a step.
+    let (end, x) = solve(&[(0, 0, 4.0), (1, 1, -2.0)], &[1.0, 1.0], &[0.0; 2], 0.0);
+    assert_eq!((end.converged, end.steps, x), (true, 1, vec![0.25, -0.5]));
+    let (end, x) = solve(&turn, &[0.0; 2], &[f64::NAN, 1.0], 0.0);
+    assert_eq!((end.converged, x), (true, vec![0.0; 2]));
+    let (end, _) = solve(&turn, &[f64::NAN, 0.0], &[0.0; 2], 0.5);
+    assert!(!end.converged && end.residual.is_nan());
+
+    // Impossible for f32, and noticed early.
+    let n = 20 * 20 * 20;
+    let mut m = Sparse::from_triplets(&s, n, n, &flow::<f32>(20, 1.0)).unwrap();
+    let b = Buffer::from_slice(&s, &Random(3).vector::<f32>(n)).unwrap();
+    let mut x = Buffer::zeroed(&s, n).unwrap();
+    let end = bicgstab(&mut m, &b, &mut x, 0.0, 20_000).unwrap();
+    assert!(
+        !end.converged && end.steps < 2000 && end.residual < 1e-5,
+        "{end:?}"
+    );
+
+    let mut wide = Sparse::from_triplets(&s, 2, n, &[(0, 0, 1.0f32)]).unwrap();
+    let error = bicgstab(&mut wide, &b, &mut x, 0.1, 9).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("bicgstab: needs a square matrix"),
+        "{error}"
+    );
 }

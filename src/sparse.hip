@@ -1,7 +1,6 @@
-// The vector part of the conjugate gradient solver in `sparse.rs`. REAL is the element type.
+// The vector part of the solvers in `sparse.rs`. REAL is the element type.
 //
-// Each step runs `curvature`, `finish_curvature`, `advance`, `finish_advance` and
-// `direction`. The host queues many of them without looking at the results, so after the
+// The host queues many of them without looking at the results, so after the
 // end, the rest must not change anything.
 //
 // Vectors are split into one part of `per_block` elements for each block. Sums are computed
@@ -18,10 +17,12 @@ struct State {
     double alpha, beta;
     double end;    // 0 while running, or one of the reasons below
     double steps;
+    double omega; // only for BiCGSTAB
 };
 #define SMALL_ENOUGH 1
 #define INDEFINITE 2
 #define UNDERFLOW 3
+#define BREAKDOWN 4
 
 #define FOR_MY_ELEMENTS(i)                                                                    \
     for (unsigned i = blockIdx.x * per_block + threadIdx.x,                                   \
@@ -65,6 +66,9 @@ extern "C" __global__ void finish_squares(State* s, const double* sums, unsigned
     double rr = total(sums, 0, blocks);
     if (threadIdx.x == 0) s->rr = rr;
 }
+
+// Conjugate gradients. Each step runs `curvature`, `finish_curvature`, `advance`,
+// `finish_advance` and `direction`.
 
 // p = z
 extern "C" __global__ void start(double* sums, T* p, const T* r, const T* scale, unsigned n, unsigned per_block) {
@@ -136,4 +140,105 @@ extern "C" __global__ void direction(const State* s, T* p, const T* r, const T* 
     if (s->end != 0) return;
     T beta = s->beta;
     FOR_MY_ELEMENTS(i) p[i] = r[i] * scale[i] + beta * p[i];
+}
+
+// BiCGSTAB. Here `y` is p times `scale`, `v` is the matrix times y, `z` is r times `scale`,
+// `t` is the matrix times z, and `rz` in the state is r0 * r. Each step runs `curvature`
+// with r0 and v, `finish_alpha`, `half_step`, `stabilize`, `finish_stabilize`, `full_step`,
+// `finish_full_step` and `turn`.
+
+// r0 = r, p = r
+extern "C" __global__ void bi_start(double* sums, T* r0, T* p, T* y, const T* r, const T* scale, unsigned n,
+                                    unsigned per_block) {
+    double rr = 0;
+    FOR_MY_ELEMENTS(i) {
+        T v = r[i];
+        r0[i] = p[i] = v;
+        y[i] = v * scale[i];
+        rr += (double)v * v;
+    }
+    store_sum(sums, 0, rr);
+}
+
+extern "C" __global__ void finish_alpha(State* s, const double* sums, unsigned blocks) {
+    double r0v = total(sums, 0, blocks);
+    if (threadIdx.x != 0 || s->end != 0) return;
+    double alpha = s->rz / r0v;
+    if (r0v == 0 || !isfinite(alpha)) {
+        s->end = BREAKDOWN;
+    } else {
+        s->alpha = alpha;
+    }
+}
+
+// r -= alpha * v
+extern "C" __global__ void half_step(const State* s, T* r, T* z, const T* v, const T* scale, unsigned n,
+                                     unsigned per_block) {
+    if (s->end != 0) return;
+    T alpha = s->alpha;
+    FOR_MY_ELEMENTS(i) {
+        T w = r[i] - alpha * v[i];
+        r[i] = w;
+        z[i] = w * scale[i];
+    }
+}
+
+extern "C" __global__ void stabilize(double* sums, const T* r, const T* t, unsigned n, unsigned per_block) {
+    double tr = 0, tt = 0;
+    FOR_MY_ELEMENTS(i) {
+        tr += (double)t[i] * r[i];
+        tt += (double)t[i] * t[i];
+    }
+    store_sum(sums, 0, tr);
+    store_sum(sums, 1, tt);
+}
+
+extern "C" __global__ void finish_stabilize(State* s, const double* sums, unsigned blocks) {
+    double tr = total(sums, 0, blocks), tt = total(sums, 1, blocks);
+    if (threadIdx.x != 0 || s->end != 0) return;
+    // With `r` = 0, the first half of the step was enough.
+    s->omega = tt == 0 ? 0 : tr / tt;
+}
+
+// x += alpha * y + omega * z, r -= omega * t
+extern "C" __global__ void full_step(const State* s, double* sums, T* x, T* r, const T* r0, const T* y, const T* z,
+                                     const T* t, unsigned n, unsigned per_block) {
+    if (s->end != 0) return;
+    T alpha = s->alpha, omega = s->omega;
+    double rr = 0, r0r = 0;
+    FOR_MY_ELEMENTS(i) {
+        x[i] += alpha * y[i] + omega * z[i];
+        T w = r[i] - omega * t[i];
+        r[i] = w;
+        rr += (double)w * w;
+        r0r += (double)r0[i] * w;
+    }
+    store_sum(sums, 0, rr);
+    store_sum(sums, 1, r0r);
+}
+
+extern "C" __global__ void finish_full_step(State* s, const double* sums, unsigned blocks) {
+    double rr = total(sums, 0, blocks), r0r = total(sums, 1, blocks);
+    if (threadIdx.x != 0 || s->end != 0) return;
+    s->steps += 1;
+    s->rr = rr;
+    s->beta = r0r / s->rz * (s->alpha / s->omega);
+    s->rz = r0r;
+    if (rr <= s->enough) {
+        s->end = SMALL_ENOUGH;
+    } else if (r0r == 0 || s->omega == 0 || !isfinite(s->beta) || !isfinite(rr)) {
+        s->end = BREAKDOWN;
+    }
+}
+
+// p = r + beta * (p - omega * v)
+extern "C" __global__ void turn(const State* s, T* p, T* y, const T* r, const T* v, const T* scale, unsigned n,
+                                unsigned per_block) {
+    if (s->end != 0) return;
+    T beta = s->beta, omega = s->omega;
+    FOR_MY_ELEMENTS(i) {
+        T w = r[i] + beta * (p[i] - omega * v[i]);
+        p[i] = w;
+        y[i] = w * scale[i];
+    }
 }

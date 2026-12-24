@@ -1,7 +1,8 @@
 //! Sparse matrices through hipSPARSE, which only store the elements that are not zero.
 //!
-//! [`Sparse`] multiplies vectors, and [`conjugate_gradient`] solves large systems, such
-//! as those from simulations. Both work in `f32` and `f64`.
+//! [`Sparse`] multiplies vectors. [`conjugate_gradient`] solves large systems with
+//! symmetric positive definite matrices, such as those from heat or elasticity, and
+//! [`bicgstab`] is for other ones, such as those from flow. All work in `f32` and `f64`.
 //!
 //! ```no_run
 //! # use hpc::{*, sparse::*};
@@ -19,7 +20,7 @@
 //! ```
 
 use crate::{
-    Buffer, Grid, Kernel, Module, Stream,
+    Args, Buffer, Grid, Kernel, Module, Stream,
     error::{Error, Result, check_sparse},
     sys::hipsparse as hs,
 };
@@ -43,9 +44,11 @@ pub struct Sparse<'s, T> {
     offsets: Buffer<i32>,
     columns: Buffer<i32>,
     values: Buffer<T>,
-    /// One divided by the diagonal, if the matrix is square and all of it is positive.
+    /// One divided by the diagonal, or 1 where that is 0. Only for square matrices.
     scale: Option<Buffer<T>>,
-    /// For [`conjugate_gradient`]. Made when first needed.
+    /// Whether all of the diagonal is positive.
+    positive: bool,
+    /// For the solvers. Made when first needed.
     kernels: Option<Kernels>,
 }
 
@@ -158,14 +161,20 @@ impl<'s, T: Real> Sparse<'s, T> {
         values: &[T],
     ) -> Result<Self> {
         let rows = offsets.len() - 1;
-        let one_over = |r: usize| {
+        let diagonal = |r: usize| {
             let row = offsets[r] as usize..offsets[r + 1] as usize;
-            let at = columns[row.clone()].binary_search(&(r as i32)).ok()?;
-            let value = values[row][at].get();
-            (value > 0.0).then(|| T::new(1.0 / value))
+            let at = columns[row.clone()].binary_search(&(r as i32));
+            at.map_or(0.0, |at| values[row][at].get())
         };
-        let scale = (rows == cols).then(|| (0..rows).map(one_over).collect::<Option<Vec<T>>>());
-        let scale = scale.flatten();
+        let mut positive = true;
+        let scale = (rows == cols).then(|| {
+            let one_over = |r| {
+                let d = diagonal(r);
+                positive &= d > 0.0;
+                T::new(if d == 0.0 { 1.0 } else { 1.0 / d })
+            };
+            (0..rows).map(one_over).collect::<Vec<T>>()
+        });
         let mut matrix = Sparse {
             stream,
             shape: [rows, cols],
@@ -176,6 +185,7 @@ impl<'s, T: Real> Sparse<'s, T> {
             columns: Buffer::from_slice(stream, columns)?,
             values: Buffer::from_slice(stream, values)?,
             scale: scale.map(|s| Buffer::from_slice(stream, &s)).transpose()?,
+            positive,
             kernels: None,
         };
         stream.device().with_current(|| {
@@ -431,7 +441,7 @@ impl<T> Drop for Sparse<'_, T> {
     }
 }
 
-/// How [`conjugate_gradient`] ended.
+/// How [`conjugate_gradient`] or [`bicgstab`] ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[must_use = "`x` may not be a solution"]
 pub struct Solved {
@@ -454,7 +464,8 @@ pub struct Solved {
 /// Scales the system by the diagonal of `a` (the Jacobi preconditioner).
 ///
 /// Returns [`Error::InvalidSystem`] if it notices that `a` is not positive definite. It
-/// does **not** check whether `a` is symmetric, and does not converge if it is not.
+/// does **not** check whether `a` is symmetric, and does not converge if it is not. Use
+/// [`bicgstab`] then.
 ///
 /// The first call for a matrix loads some kernels, and compiles them if they are not in
 /// [`cache_dir`](crate::cache_dir) yet.
@@ -465,59 +476,19 @@ pub fn conjugate_gradient<T: Real>(
     tolerance: f64,
     max_steps: usize,
 ) -> Result<Solved> {
-    let (n, stream) = (a.shape[0], a.stream);
-    if a.shape != [b.len(); 2] || x.len() != n {
-        return Err(invalid(format!(
-            "conjugate_gradient: needs a square matrix and vectors of that size, not {n}x{}, \
-             {} and {}",
-            a.shape[1],
-            b.len(),
-            x.len()
-        )));
-    }
-    if tolerance.is_nan() || tolerance < 0.0 {
-        return Err(invalid(format!(
-            "conjugate_gradient: the tolerance can not be {tolerance}"
-        )));
-    }
-    let indefinite = || invalid("conjugate_gradient: the matrix is not positive definite".into());
-    b.memory().use_on(stream)?;
-    x.memory().use_on(stream)?;
-    if a.kernels.is_none() {
-        a.kernels = Some(Kernels::new::<T>(stream)?);
-    }
-    let kernels = a.kernels.clone().expect("made above");
-    // Only taken out while `a` is in use, so that both can be borrowed.
-    let scale = a.scale.take().ok_or_else(indefinite)?;
-    let result = (|| {
-        let mut v = Vectors {
-            stream,
-            kernels,
-            scale: &scale,
-            r: Buffer::zeroed(stream, n)?,
-            p: Buffer::zeroed(stream, n)?,
-            q: Buffer::zeroed(stream, n)?,
-            sums: Buffer::zeroed(stream, 2 * MOST_BLOCKS)?,
-            state: Buffer::zeroed(stream, 1)?,
-        };
-        stream.copy(b, &mut v.r)?;
-        let size = v.norm()?;
-        if size == 0.0 {
-            stream.fill_zero(x)?;
-            return Ok(Solved {
-                converged: true,
-                steps: 0,
-                residual: 0.0,
-            });
+    let what = "conjugate_gradient";
+    solve(what, a, b, x, tolerance, |a, scale, size, w, x| {
+        let indefinite = || invalid(format!("{what}: the matrix is not positive definite"));
+        if !a.positive {
+            return Err(indefinite());
         }
+        let (stream, n) = (w.stream, b.len());
+        let [mut r, mut p, mut q] = vectors(stream, n)?;
         let one = T::new(1.0);
         let mut steps = 0;
         let mut last = f64::INFINITY;
         loop {
-            // `r` is updated in each step and drifts away from the truth, so compute it.
-            stream.copy(b, &mut v.r)?;
-            a.queue(false, T::new(-1.0), x, one, &mut v.r)?;
-            let residual = v.norm()? / size;
+            let residual = w.residual(a, b, x, &mut r)? / size;
             let converged = residual <= tolerance;
             let progress = residual < last / 2.0; // false for NaN
             if converged || !progress || steps >= max_steps {
@@ -528,17 +499,28 @@ pub fn conjugate_gradient<T: Real>(
                 });
             }
             last = residual;
-            // Once `r` is that much smaller, only rounding errors are left in it.
-            let enough = tolerance.max(residual * 10.0 * T::EPS) * size;
-            v.start(enough * enough)?;
+            let k = w.kernels.clone();
+            // SAFETY of all launches: see `Work::map`.
+            unsafe {
+                w.map(&k.start, |s, n, m| (s, &mut p, &r, scale, n, m))?;
+                w.start(limit::<T>(tolerance, residual) * size)?;
+            }
             while steps < max_steps {
-                // Steps that are queued after the end do nothing but take time, so this
-                // is only a small part of those so far.
-                for _ in 0..(steps / 16).clamp(4, 32).min(max_steps - steps) {
-                    a.queue(false, one, &v.p, T::new(0.0), &mut v.q)?;
-                    v.step(x)?;
+                for _ in 0..batch(steps, max_steps) {
+                    a.queue(false, one, &p, T::new(0.0), &mut q)?;
+                    unsafe {
+                        w.map(&k.curvature, |s, n, m| (s, &p, &q, n, m))?;
+                        w.finish(&k.finish_curvature)?;
+                        w.map_with_state(&k.advance, |state, s, n, m| {
+                            (state, s, &mut *x, &mut r, &p, &q, scale, n, m)
+                        })?;
+                        w.finish(&k.finish_advance)?;
+                        w.map_with_state(&k.direction, |state, _, n, m| {
+                            (state, &mut p, &r, scale, n, m)
+                        })?;
+                    }
                 }
-                let state = v.state()?;
+                let state = w.state()?;
                 steps = state.steps as usize;
                 match state.end {
                     RUNNING => {}
@@ -547,45 +529,193 @@ pub fn conjugate_gradient<T: Real>(
                 }
             }
         }
-    })();
+    })
+}
+
+/// Solves `a * x = b` step by step, for any square matrix (the BiCGSTAB method). This
+/// waits for the GPU.
+///
+/// Like [`conjugate_gradient`], which is faster and more reliable for the matrices that it
+/// supports. A step here has two products with the matrix.
+///
+/// **This does not work for every matrix.** It usually does if the diagonal is large
+/// compared to the rest of each row. If it gets stuck, [`Solved::converged`] is false, and
+/// `x` is the best solution so far, which may be the one that you passed.
+pub fn bicgstab<T: Real>(
+    a: &mut Sparse<'_, T>,
+    b: &Buffer<T>,
+    x: &mut Buffer<T>,
+    tolerance: f64,
+    max_steps: usize,
+) -> Result<Solved> {
+    solve("bicgstab", a, b, x, tolerance, |a, scale, size, w, x| {
+        let (stream, n) = (w.stream, b.len());
+        let [mut r, mut r0, mut p, mut y, mut v, mut z, mut t, mut best] = vectors(stream, n)?;
+        let (one, zero) = (T::new(1.0), T::new(0.0));
+        let mut steps = 0;
+        // The residual of `best`.
+        let mut last = f64::INFINITY;
+        loop {
+            let residual = w.residual(a, b, x, &mut r)? / size;
+            let converged = residual <= tolerance;
+            let progress = residual < last / 2.0; // false for NaN
+            if converged || !progress || steps >= max_steps {
+                let better = converged || residual < last || last == f64::INFINITY;
+                if !better {
+                    stream.copy(&best, x)?;
+                }
+                return Ok(Solved {
+                    converged,
+                    steps,
+                    residual: if better { residual } else { last },
+                });
+            }
+            last = residual;
+            stream.copy(x, &mut best)?;
+            let k = w.kernels.clone();
+            // SAFETY of all launches: see `Work::map`.
+            unsafe {
+                w.map(&k.bi_start, |s, n, m| {
+                    (s, &mut r0, &mut p, &mut y, &r, scale, n, m)
+                })?;
+                w.start(limit::<T>(tolerance, residual) * size)?;
+            }
+            while steps < max_steps {
+                for _ in 0..batch(steps, max_steps) {
+                    a.queue(false, one, &y, zero, &mut v)?;
+                    unsafe {
+                        w.map(&k.curvature, |s, n, m| (s, &r0, &v, n, m))?;
+                        w.finish(&k.finish_alpha)?;
+                        w.map_with_state(&k.half_step, |state, _, n, m| {
+                            (state, &mut r, &mut z, &v, scale, n, m)
+                        })?;
+                    }
+                    a.queue(false, one, &z, zero, &mut t)?;
+                    unsafe {
+                        w.map(&k.stabilize, |s, n, m| (s, &r, &t, n, m))?;
+                        w.finish(&k.finish_stabilize)?;
+                        w.map_with_state(&k.full_step, |state, s, n, m| {
+                            (state, s, &mut *x, &mut r, &r0, &y, &z, &t, n, m)
+                        })?;
+                        w.finish(&k.finish_full_step)?;
+                        w.map_with_state(&k.turn, |state, _, n, m| {
+                            (state, &mut p, &mut y, &r, &v, scale, n, m)
+                        })?;
+                    }
+                }
+                let state = w.state()?;
+                steps = state.steps as usize;
+                if state.end != RUNNING {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// What both solvers have in common: checks everything, handles `b` = 0, and calls `run`
+/// with `a`, its scale, the length of `b`, a workspace and `x`.
+fn solve<T: Real>(
+    what: &str,
+    a: &mut Sparse<'_, T>,
+    b: &Buffer<T>,
+    x: &mut Buffer<T>,
+    tolerance: f64,
+    run: impl FnOnce(
+        &mut Sparse<'_, T>,
+        &Buffer<T>,
+        f64,
+        &mut Work<'_>,
+        &mut Buffer<T>,
+    ) -> Result<Solved>,
+) -> Result<Solved> {
+    let ([rows, cols], stream) = (a.shape, a.stream);
+    if [cols, b.len(), x.len()] != [rows; 3] {
+        return Err(invalid(format!(
+            "{what}: needs a square matrix and vectors of that size, not {rows}x{cols}, {} \
+             and {}",
+            b.len(),
+            x.len()
+        )));
+    }
+    if tolerance.is_nan() || tolerance < 0.0 {
+        return Err(invalid(format!(
+            "{what}: the tolerance can not be {tolerance}"
+        )));
+    }
+    b.memory().use_on(stream)?;
+    x.memory().use_on(stream)?;
+    if a.kernels.is_none() {
+        a.kernels = Some(Kernels::new::<T>(stream)?);
+    }
+    let mut work = Work {
+        stream,
+        kernels: a.kernels.clone().expect("made above"),
+        n: rows as u32,
+        sums: Buffer::zeroed(stream, 2 * MOST_BLOCKS)?,
+        state: Buffer::zeroed(stream, 1)?,
+    };
+    let size = work.norm(b)?;
+    if size == 0.0 {
+        stream.fill_zero(x)?;
+        return Ok(Solved {
+            converged: true,
+            steps: 0,
+            residual: 0.0,
+        });
+    }
+    // Only taken out while `a` is in use, so that both can be borrowed.
+    let scale = a.scale.take().expect("square matrices have one");
+    let result = run(a, &scale, size, &mut work, x);
     a.scale = Some(scale);
     result
 }
 
-/// From `sparse.hip`.
-#[derive(Debug, Clone)]
-struct Kernels {
-    squares: Kernel,
-    finish_squares: Kernel,
-    start: Kernel,
-    finish_start: Kernel,
-    curvature: Kernel,
-    finish_curvature: Kernel,
-    advance: Kernel,
-    finish_advance: Kernel,
-    direction: Kernel,
+fn vectors<T: Real, const N: usize>(stream: &Stream, n: usize) -> Result<[Buffer<T>; N]> {
+    let all = (0..N).map(|_| Buffer::zeroed(stream, n));
+    let all = all.collect::<Result<Vec<_>>>()?;
+    Ok(all.try_into().expect("made as many"))
 }
 
-impl Kernels {
-    fn new<T: Real>(stream: &Stream) -> Result<Self> {
-        let options = ["-O3", T::DEFINE];
-        let (device, source) = (stream.device(), include_str!("sparse.hip"));
-        let module = match crate::cache_dir() {
-            Some(dir) => Module::compile_cached(device, source, &options, dir)?,
-            None => Module::compile(device, source, &options)?,
-        };
-        Ok(Kernels {
-            squares: module.kernel("squares")?,
-            finish_squares: module.kernel("finish_squares")?,
-            start: module.kernel("start")?,
-            finish_start: module.kernel("finish_start")?,
-            curvature: module.kernel("curvature")?,
-            finish_curvature: module.kernel("finish_curvature")?,
-            advance: module.kernel("advance")?,
-            finish_advance: module.kernel("finish_advance")?,
-            direction: module.kernel("direction")?,
-        })
-    }
+/// The relative residual to stop at, and then compute the real one, when starting from
+/// `residual`. Once it is that much smaller, only rounding errors are left in it.
+fn limit<T: Real>(tolerance: f64, residual: f64) -> f64 {
+    tolerance.max(residual * 10.0 * T::EPS)
+}
+
+/// How many steps to queue before looking at the state. Those after the end do nothing but
+/// take time, so this is only a small part of the ones so far.
+fn batch(steps: usize, max_steps: usize) -> usize {
+    (steps / 16).clamp(4, 32).min(max_steps - steps)
+}
+
+macro_rules! kernels {
+    ($($name:ident)*) => {
+        /// From `sparse.hip`.
+        #[derive(Debug, Clone)]
+        struct Kernels {
+            $($name: Kernel,)*
+        }
+
+        impl Kernels {
+            fn new<T: Real>(stream: &Stream) -> Result<Self> {
+                let options = ["-O3", T::DEFINE];
+                let (device, source) = (stream.device(), include_str!("sparse.hip"));
+                let module = match crate::cache_dir() {
+                    Some(dir) => Module::compile_cached(device, source, &options, dir)?,
+                    None => Module::compile(device, source, &options)?,
+                };
+                Ok(Kernels {
+                    $($name: module.kernel(stringify!($name))?,)*
+                })
+            }
+        }
+    };
+}
+kernels! {
+    squares finish_squares
+    start finish_start curvature finish_curvature advance finish_advance direction
+    bi_start finish_alpha half_step stabilize finish_stabilize full_step finish_full_step turn
 }
 
 /// Like in `sparse.hip`.
@@ -600,6 +730,7 @@ struct State {
     beta: f64,
     end: f64,
     steps: f64,
+    omega: f64,
 }
 
 // SAFETY: only has `f64` fields, so there is no padding, and all bytes are valid.
@@ -614,90 +745,94 @@ const BLOCK: u32 = 256;
 /// Enough to fill the GPU, and few enough to add up their sums quickly.
 const MOST_BLOCKS: usize = 1024;
 
-/// What the solver keeps on the GPU. All vectors have the same length.
-struct Vectors<'a, T> {
+/// Runs the kernels of a solver on vectors with `n` elements.
+struct Work<'a> {
     stream: &'a Stream,
     kernels: Kernels,
-    scale: &'a Buffer<T>,
-    r: Buffer<T>,
-    p: Buffer<T>,
-    q: Buffer<T>,
+    n: u32,
+    /// Two for each block.
     sums: Buffer<f64>,
     state: Buffer<State>,
 }
 
-// SAFETY of all launches: the arguments match the kernels in `sparse.hip`. These stay within
-// `n` elements of each vector, two sums for each of at most `MOST_BLOCKS` blocks, and one
-// state.
-impl<T: Real> Vectors<'_, T> {
-    /// The grid for whole vectors, their length, and how many elements each block has.
-    fn split(&self) -> (Grid, u32, u32) {
-        let n = self.r.len() as u32;
-        let blocks = n.div_ceil(4 * BLOCK).min(MOST_BLOCKS as u32);
-        (Grid::new(blocks, BLOCK), n, n.div_ceil(blocks))
+impl Work<'_> {
+    fn blocks(&self) -> u32 {
+        self.n.div_ceil(4 * BLOCK).min(MOST_BLOCKS as u32)
     }
 
-    /// The length of `r`. Waits for the GPU.
-    fn norm(&mut self) -> Result<f64> {
-        let (grid, n, per_block) = self.split();
-        let (k, one) = (&self.kernels, Grid::new(1, BLOCK));
-        let blocks = grid.blocks[0];
+    /// Queues a kernel for whole vectors. `args` gets the sums, the number of elements, and
+    /// how many of these each block has.
+    ///
+    /// # Safety
+    /// The arguments must match the kernel in `sparse.hip`, and all vectors must have `n`
+    /// elements.
+    unsafe fn map<'w, A: Args>(
+        &'w mut self,
+        kernel: &Kernel,
+        args: impl FnOnce(&'w mut Buffer<f64>, u32, u32) -> A,
+    ) -> Result<()> {
+        unsafe { self.map_with_state(kernel, |_, sums, n, per_block| args(sums, n, per_block)) }
+    }
+
+    /// Like `map`, for kernels that also read the state.
+    ///
+    /// # Safety
+    /// As for `map`.
+    unsafe fn map_with_state<'w, A: Args>(
+        &'w mut self,
+        kernel: &Kernel,
+        args: impl FnOnce(&'w Buffer<State>, &'w mut Buffer<f64>, u32, u32) -> A,
+    ) -> Result<()> {
+        let (blocks, n) = (self.blocks(), self.n);
+        let args = args(&self.state, &mut self.sums, n, n.div_ceil(blocks));
+        // SAFETY: the caller guarantees the arguments. The kernels stay within `n` elements
+        // of each vector and two sums for each block.
+        unsafe { self.stream.launch(kernel, Grid::new(blocks, BLOCK), args) }
+    }
+
+    /// Queues a kernel that adds up the sums and updates the state.
+    ///
+    /// # Safety
+    /// It must take these, and the number of blocks.
+    unsafe fn finish(&mut self, kernel: &Kernel) -> Result<()> {
+        let blocks = self.blocks();
+        let args = (&mut self.state, &self.sums, blocks);
+        // SAFETY: guaranteed by the caller. It reads two sums for each block.
+        unsafe { self.stream.launch(kernel, Grid::new(1, BLOCK), args) }
+    }
+
+    /// Queues starting with the current sum as `rz`, until the residual is `enough`.
+    fn start(&mut self, enough: f64) -> Result<()> {
+        let blocks = self.blocks();
+        let args = (&mut self.state, &self.sums, blocks, enough * enough);
+        let kernel = &self.kernels.finish_start;
+        // SAFETY: the arguments match, and it reads two sums for each block.
+        unsafe { self.stream.launch(kernel, Grid::new(1, BLOCK), args) }
+    }
+
+    /// The length of `v`, which has `n` elements. Waits for the GPU.
+    fn norm<T: Real>(&mut self, v: &Buffer<T>) -> Result<f64> {
+        let k = self.kernels.clone();
+        // SAFETY: the arguments match.
         unsafe {
-            let args = (&mut self.sums, &self.r, n, per_block);
-            self.stream.launch(&k.squares, grid, args)?;
-            let args = (&mut self.state, &self.sums, blocks);
-            self.stream.launch(&k.finish_squares, one, args)?;
+            self.map(&k.squares, |sums, n, per_block| (sums, v, n, per_block))?;
+            self.finish(&k.finish_squares)?;
         }
         Ok(self.state()?.rr.sqrt())
     }
 
-    /// Prepares for the first step with the current `r`.
-    fn start(&mut self, enough: f64) -> Result<()> {
-        let (grid, n, per_block) = self.split();
-        let (k, one) = (&self.kernels, Grid::new(1, BLOCK));
-        let blocks = grid.blocks[0];
-        unsafe {
-            let args = (
-                &mut self.sums,
-                &mut self.p,
-                &self.r,
-                self.scale,
-                n,
-                per_block,
-            );
-            self.stream.launch(&k.start, grid, args)?;
-            let args = (&mut self.state, &self.sums, blocks, enough);
-            self.stream.launch(&k.finish_start, one, args)
-        }
-    }
-
-    /// One step, for `q` that is the matrix times `p`.
-    fn step(&mut self, x: &mut Buffer<T>) -> Result<()> {
-        let (grid, n, per_block) = self.split();
-        let (k, one) = (&self.kernels, Grid::new(1, BLOCK));
-        let blocks = grid.blocks[0];
-        unsafe {
-            let args = (&mut self.sums, &self.p, &self.q, n, per_block);
-            self.stream.launch(&k.curvature, grid, args)?;
-            let args = (&mut self.state, &self.sums, blocks);
-            self.stream.launch(&k.finish_curvature, one, args)?;
-            let args = (
-                &self.state,
-                &mut self.sums,
-                x,
-                &mut self.r,
-                &self.p,
-                &self.q,
-                self.scale,
-                n,
-                per_block,
-            );
-            self.stream.launch(&k.advance, grid, args)?;
-            let args = (&mut self.state, &self.sums, blocks);
-            self.stream.launch(&k.finish_advance, one, args)?;
-            let args = (&self.state, &mut self.p, &self.r, self.scale, n, per_block);
-            self.stream.launch(&k.direction, grid, args)
-        }
+    /// Computes `r = b - a * x` and its length. The solvers update `r` in each step, but
+    /// that drifts away from the truth. Waits for the GPU.
+    fn residual<T: Real>(
+        &mut self,
+        a: &mut Sparse<'_, T>,
+        b: &Buffer<T>,
+        x: &Buffer<T>,
+        r: &mut Buffer<T>,
+    ) -> Result<f64> {
+        self.stream.copy(b, r)?;
+        a.multiply(T::new(-1.0), x, T::new(1.0), r)?;
+        self.norm(r)
     }
 
     /// Waits for the GPU.
