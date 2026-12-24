@@ -155,6 +155,10 @@ enum Method {
     Multigrid,
 }
 
+/// Multigrid is brought up to date after this many time steps. More often takes longer than it
+/// saves, and with less, the solver needs more steps while the plate warms up.
+const REFRESH_EVERY: usize = 10;
+
 struct Simulation<'s> {
     stream: &'s Stream,
     matrix_kernel: Kernel,
@@ -175,6 +179,8 @@ struct Simulation<'s> {
     method: Method,
     /// Steps of the solver just after the last preparation of multigrid, if there was one.
     fresh: Option<usize>,
+    /// Time steps since then.
+    age: usize,
     /// How often multigrid was prepared or refreshed.
     prepared: usize,
 }
@@ -204,6 +210,7 @@ impl<'s> Simulation<'s> {
             temperature: Buffer::zeroed(stream, plate.n * plate.n)?,
             method,
             fresh: None,
+            age: 0,
             prepared: 0,
         })
     }
@@ -242,12 +249,15 @@ impl<'s> Simulation<'s> {
             let why = format!("the solver stopped at a residual of {:e}", end.residual);
             return Err(Error::InvalidSystem(why));
         }
-        // Multigrid for old values still works. Bringing it up to date takes as long as
-        // many steps of the solver, so only do that once it has become clearly worse.
+        // Multigrid for old values still works, but less and less well. Do not wait if it suddenly
+        // becomes much worse.
+        self.age += 1;
         let fresh = *self.fresh.get_or_insert(end.steps);
-        if self.method == Method::Multigrid && end.steps > 2 * fresh + 5 {
+        let old = self.age >= REFRESH_EVERY || end.steps > fresh + 5;
+        if self.method == Method::Multigrid && old {
             self.a.refresh()?;
             self.fresh = None;
+            self.age = 0;
             self.prepared += 1;
         }
         Ok(end.steps)
@@ -456,6 +466,16 @@ mod tests {
         assert_eq!(simulation.prepared, 2);
         let better = simulation.step(1e-10).unwrap();
         assert!(better < worse, "{better} and {worse}");
+    }
+
+    #[test]
+    fn multigrid_is_refreshed_regularly() {
+        let s = stream();
+        let mut simulation = Simulation::new(&s, &Plate::new(50), 0.01, Method::Multigrid).unwrap();
+        for _ in 0..3 * REFRESH_EVERY {
+            simulation.step(1e-8).unwrap();
+        }
+        assert_eq!(simulation.prepared, 4); // with the first one
     }
 
     #[test]
