@@ -128,6 +128,62 @@ fn drops_wait_for_running_kernels() {
 }
 
 #[test]
+fn compiled_kernels_are_cached() {
+    use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+    let s = stream();
+    let dir = std::env::temp_dir().join(format!("hpc-test-cache-{}", std::process::id()));
+    let run_in = |dir: &PathBuf, option: &str| {
+        let source = r#"extern "C" __global__ void f(int* x) { *x = N; }"#;
+        let module = Module::compile_cached(s.device(), source, &[option], dir).unwrap();
+        let mut x = Buffer::<i32>::zeroed(&s, 1).unwrap();
+        unsafe { s.launch(&module.kernel("f").unwrap(), Grid::new(1, 1), (&mut x,)) }.unwrap();
+        s.read(&x).unwrap()[0]
+    };
+    let run = |option: &str| run_in(&dir, option);
+    let files = || -> Vec<PathBuf> {
+        let files = fs::read_dir(&dir).unwrap();
+        files.map(|f| f.unwrap().path()).collect()
+    };
+    // Changes whenever a file is written, since that replaces it.
+    let id = |file: &PathBuf| fs::metadata(file).unwrap().ino();
+
+    assert_eq!(run("-DN=1"), 1);
+    let [one] = &files()[..] else { panic!() };
+    let first = id(one);
+    assert_eq!((run("-DN=1"), id(one)), (1, first));
+
+    // Another program gets its own file, and does not accept the first one's.
+    assert_eq!(run("-DN=2"), 2);
+    let all = files();
+    assert_eq!(all.len(), 2);
+    let two = all.iter().find(|f| *f != one).unwrap();
+    fs::copy(one, two).unwrap();
+    assert_eq!((run("-DN=2"), run("-DN=2"), run("-DN=1")), (2, 2, 1));
+
+    // Damaged files are replaced.
+    let good = fs::read(one).unwrap();
+    let mut damaged = vec![vec![], good[..7].to_vec(), good[..good.len() / 2].to_vec()];
+    for at in [0, 15, good.len() / 2, good.len() - 1] {
+        damaged.push(good.clone());
+        damaged.last_mut().unwrap()[at] ^= 1;
+    }
+    for bytes in damaged {
+        fs::write(one, bytes).unwrap();
+        assert_eq!(run("-DN=1"), 1);
+        assert!(fs::read(one).unwrap() == good);
+    }
+
+    // Works without a usable directory, and errors are not cached.
+    assert_eq!(run_in(&one.join("x"), "-DN=3"), 3);
+    for _ in 0..2 {
+        let e = Module::compile_cached(s.device(), "x", &[], &dir);
+        assert!(matches!(e, Err(Error::Compile { .. })));
+    }
+    assert_eq!(files().len(), 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn misuse_is_an_error() {
     let s = stream();
     let d = s.device();

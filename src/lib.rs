@@ -30,6 +30,7 @@
 #[cfg(feature = "rocblas")]
 pub mod blas;
 mod buffer;
+mod cache;
 mod device;
 mod error;
 mod event;
@@ -42,6 +43,7 @@ mod stream;
 
 pub use buffer::Buffer;
 pub use bytemuck::Pod;
+pub use cache::cache_dir;
 pub use device::{Device, DeviceInfo};
 pub use error::{Error, Result};
 pub use event::Event;

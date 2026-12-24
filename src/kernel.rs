@@ -1,5 +1,6 @@
 use crate::{
     Buffer, Device, Stream,
+    cache::Entry,
     error::{Error, Result, check, check_rtc},
     sys::{hip, hiprtc},
 };
@@ -7,6 +8,7 @@ use bytemuck::Pod;
 use std::{
     ffi::{CStr, CString, c_void},
     fmt,
+    path::Path,
     ptr::{null, null_mut},
     sync::Arc,
 };
@@ -34,11 +36,45 @@ impl Module {
     /// be found by name. `options` are passed to the compiler, e.g. `-O3` or
     /// `-DN=4`; the target architecture is added for you.
     ///
-    /// Compiling is slow. Do it once and keep the kernels.
+    /// Compiling is slow. Do it once and keep the kernels. To also not repeat it when
+    /// the program runs again, use [`compile_cached`](Self::compile_cached).
     pub fn compile(device: Device, source: &str, options: &[&str]) -> Result<Self> {
         let code = compile(device, source, options)?;
         // SAFETY: hipRTC produced this code object for this device.
         unsafe { Self::load(device, &code) }
+    }
+
+    /// Like [`compile`](Self::compile), but keeps the result in a file in `dir`, and
+    /// uses that the next time.
+    ///
+    /// Compiles again if the source, the options, the version of HIP or the type of GPU
+    /// is another. **Changes in files that the source includes are not noticed**, except
+    /// for those that come with HIP.
+    ///
+    /// Creates `dir` if needed. If files cannot be read or written, this only compiles.
+    /// Old files are never deleted, but you can do so at any time.
+    ///
+    /// The code in the files runs on the GPU, so only use a directory that nobody else
+    /// can write to, such as a new one in [`cache_dir`](crate::cache_dir).
+    pub fn compile_cached(
+        device: Device,
+        source: &str,
+        options: &[&str],
+        dir: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let entry = Entry::new(dir.as_ref(), device, source, options)?;
+        if let Some(code) = entry.read() {
+            // SAFETY: the file is complete, and we wrote it with code that hipRTC
+            // produced for this type of GPU.
+            if let Ok(module) = unsafe { Self::load(device, &code) } {
+                return Ok(module);
+            }
+        }
+        let code = compile(device, source, options)?;
+        // SAFETY: as in `compile`.
+        let module = unsafe { Self::load(device, &code) }?;
+        let _ = entry.write(&code); // only makes the next time slower
+        Ok(module)
     }
 
     /// Loads a code object compiled ahead of time, for example with

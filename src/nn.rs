@@ -821,7 +821,11 @@ impl<'s> Nn<'s> {
         // Allows atomics that need memory which is not shared with the host or
         // another GPU. The only ones are in our workspace.
         let options = ["-O3", "-munsafe-fp-atomics", ty, &per];
-        let module = Module::compile(self.stream.device(), include_str!("nn.hip"), &options)?;
+        let (device, source) = (self.stream.device(), include_str!("nn.hip"));
+        let module = match crate::cache_dir() {
+            Some(dir) => Module::compile_cached(device, source, &options, dir)?,
+            None => Module::compile(device, source, &options)?,
+        };
         let kernels = Kernels {
             activation: module.kernel("activation")?,
             activation_backward: module.kernel("activation_backward")?,
