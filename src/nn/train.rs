@@ -43,6 +43,35 @@ impl<T: Element> Param<T> {
         })
     }
 
+    /// Random starting values, computed on the GPU. The same seed gives the same ones, so
+    /// use another one for each parameter.
+    ///
+    /// ```no_run
+    /// # use hpc::{*, nn::*};
+    /// # fn f(nn: &mut Nn) -> Result<()> {
+    /// // For a matrix with 256 inputs and 512 outputs.
+    /// let w = Param::<bf16>::random(nn, Init::he(256), 1, 256 * 512)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn random(nn: &mut Nn<'_>, init: Init, seed: u64, len: usize) -> Result<Self> {
+        Shape::new(&[len], 0, len)?;
+        let (normal, size) = init.parts()?;
+        let kernel = nn.kernels::<T>()?.random_weights;
+        let exact = (T::TYPE != f32::TYPE).then(|| Buffer::zeroed(nn.stream, len));
+        let param = Param {
+            value: Buffer::zeroed(nn.stream, len)?,
+            exact: exact.transpose()?,
+            state: State::None,
+        };
+        let value = param.value.raw() as u64;
+        let args = (value, param.exact(), seed, normal, size, len as u32);
+        // SAFETY: the arguments match the kernel in `nn.hip`, which stays within `len`
+        // elements of each buffer.
+        unsafe { nn.stream.launch(&kernel, random::fours(len), args)? };
+        Ok(param)
+    }
+
     /// The current values, to use in layers.
     pub fn value(&self) -> &Buffer<T> {
         &self.value

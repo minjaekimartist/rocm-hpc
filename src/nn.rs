@@ -19,6 +19,7 @@ use std::{collections::HashMap, ffi::c_void, marker::PhantomData, ptr::null_mut}
 mod attention;
 mod backward;
 mod checkpoint;
+mod random;
 mod sequence;
 mod tensor_file;
 mod train;
@@ -26,6 +27,7 @@ mod train;
 pub use attention::{Attention, AttentionState, HeadNorm, KvCache, RotaryScaling};
 pub use backward::{BatchNormTrain, ConvGrads, NormGrads};
 pub use checkpoint::Checkpoint;
+pub use random::Init;
 pub use sequence::Mask;
 pub use tensor_file::TensorFile;
 pub use train::{Adam, GradMut, IGNORE, Param, Sgd};
@@ -422,6 +424,8 @@ struct Kernels {
     sgd: Kernel,
     add: Kernel,
     mul: Kernel,
+    dropout: Kernel,
+    random_weights: Kernel,
     rms_norm: Kernel,
     #[cfg_attr(not(feature = "rocblas"), allow(dead_code))]
     head_norm: Kernel,
@@ -848,6 +852,8 @@ impl<'s> Nn<'s> {
             sgd: module.kernel("sgd")?,
             add: module.kernel("add")?,
             mul: module.kernel("mul")?,
+            dropout: module.kernel("dropout")?,
+            random_weights: module.kernel("random_weights")?,
             rms_norm: module.kernel("rms_norm")?,
             head_norm: module.kernel("head_norm")?,
             head_norm_backward: module.kernel("head_norm_backward")?,

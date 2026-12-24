@@ -724,8 +724,8 @@ fn misuse_is_an_error() {
 mod backward {
     use super::*;
     use hpc::nn::{
-        self, Adam, BatchNormTrain, Checkpoint, ConvGrads, GradMut, IGNORE, Mask, NormGrads, Param,
-        Sgd, TensorFile,
+        self, Adam, BatchNormTrain, Checkpoint, ConvGrads, GradMut, IGNORE, Init, Mask, NormGrads,
+        Param, Sgd, TensorFile,
     };
 
     /// The gradient of `sum(dy * f(x))` with respect to `x`.
@@ -1697,12 +1697,12 @@ mod backward {
             [N, 4, 1, 1],
         );
         let zeros = |n: usize| Buffer::<T>::zeroed(&s, n).unwrap();
-        let mut w1 = Param::<T>::new(&s, &scaled::<f32>(72, 50, 0.3)).unwrap();
+        let mut w1 = Param::<T>::random(&mut nn, Init::he(9), 50, 72).unwrap();
         let mut scale = Param::<f32>::new(&s, &[1.0; 8]).unwrap();
         let mut shift = Param::<f32>::new(&s, &[0.0; 8]).unwrap();
         let [mut mean, mut variance] =
             [0.0f32, 1.0].map(|v| Buffer::from_slice(&s, &[v; 8]).unwrap());
-        let mut w2 = Param::<T>::new(&s, &scaled::<f32>(2048, 51, 0.02)).unwrap();
+        let mut w2 = Param::<T>::random(&mut nn, Init::xavier(512, 4), 51, 2048).unwrap();
         let mut b2 = Param::<T>::new(&s, &[0.0; 4]).unwrap();
         let [mut a, mut b, mut c, mut da, mut dbn, mut dc] = [(); 6].map(|()| zeros(N * 512));
         let (mut out, mut dout) = (zeros(N * 4), zeros(N * 4));
@@ -2502,5 +2502,180 @@ mod backward {
             };
             invalid(nn.batch_norm_train(norm, t(&shape), TensorMut::new(&mut b, &shape).unwrap()));
         }
+    }
+}
+
+mod random {
+    use super::*;
+    use hpc::nn::{Init, Param};
+
+    /// The generator of the kernels, as published.
+    fn philox(seed: u64, counter: [u32; 4]) -> [u32; 4] {
+        let [mut a, mut b, mut c, mut d] = counter;
+        let (mut k, mut l) = (seed as u32, (seed >> 32) as u32);
+        for _ in 0..10 {
+            let p = 0xD2511F53 * u64::from(a);
+            let q = 0xCD9E8D57 * u64::from(c);
+            [a, b, c, d] = [
+                (q >> 32) as u32 ^ b ^ k,
+                q as u32,
+                (p >> 32) as u32 ^ d ^ l,
+                p as u32,
+            ];
+            k = k.wrapping_add(0x9E3779B9);
+            l = l.wrapping_add(0xBB67AE85);
+        }
+        [a, b, c, d]
+    }
+
+    fn numbers(seed: u64, what: u32, n: usize) -> Vec<u32> {
+        let four = |i: usize| philox(seed, [i as u32, 0, 0, what]);
+        let all = (0..n.div_ceil(4)).flat_map(four);
+        all.take(n).collect()
+    }
+
+    #[test]
+    fn philox_is_the_published_one() {
+        // From the authors' own tests.
+        let zeros = [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8];
+        assert_eq!(philox(0, [0; 4]), zeros);
+        let ones = [0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd];
+        assert_eq!(philox(u64::MAX, [u32::MAX; 4]), ones);
+    }
+
+    fn dropouts<T: Num>() {
+        let s = stream();
+        let mut nn = Nn::new(&s).unwrap();
+        for (n, rate, seed) in [
+            (1, 0.5, 3),
+            (4, 0.5, 4),
+            (1023, 0.1, 5),
+            (4097, 0.9, u64::MAX),
+            (100_002, 0.25, 6 << 32),
+            (1000, 0.0, 7),
+        ] {
+            let x = data::<T>(n, 8);
+            let limit = f64::from(rate) * 2f64.powi(32);
+            let keep = |r: &u32| f64::from(*r) >= limit.floor();
+            let kept: Vec<bool> = numbers(seed, 0, n).iter().map(keep).collect();
+            let e: Vec<f64> = kept
+                .iter()
+                .zip(&x)
+                .map(|(&keep, x)| {
+                    if keep {
+                        x.get() / (1.0 - f64::from(rate))
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let b = Buffer::from_slice(&s, &x).unwrap();
+            compare(&s, &format!("dropout {n} {rate}"), &e, |y| {
+                nn.dropout(
+                    rate,
+                    seed,
+                    TensorRef::new(&b, &[n])?,
+                    TensorMut::new(y, &[n])?,
+                )
+            });
+            if n > 100_000 {
+                let count = kept.iter().filter(|k| !**k).count() as f64;
+                let (p, n) = (f64::from(rate), n as f64);
+                let sigmas = (count - n * p) / (n * p * (1.0 - p)).sqrt();
+                assert!(sigmas.abs() < 5.0, "{sigmas}");
+            }
+        }
+        // Part of a buffer, with an odd offset.
+        let x = data::<T>(20, 9);
+        let b = Buffer::from_slice(&s, &x).unwrap();
+        let e: Vec<f64> = x[3..].iter().map(|x| x.get()).collect();
+        compare(&s, "dropout with an offset", &e, |y| {
+            nn.dropout(
+                0.0,
+                1,
+                TensorRef::with_offset(&b, 3, &[17])?,
+                TensorMut::new(y, &[17])?,
+            )
+        });
+    }
+
+    fn weights<T: Num>() {
+        let s = stream();
+        let mut nn = Nn::new(&s).unwrap();
+        const N: usize = 200_001;
+        for (init, below) in [
+            (
+                Init::he(50),
+                Box::new(|x: f64| normal_cdf(x / 0.2)) as Box<dyn Fn(f64) -> f64>,
+            ),
+            (Init::xavier(100, 50), Box::new(|x: f64| x / 0.4 + 0.5)),
+        ] {
+            let param = Param::<T>::random(&mut nn, init, 11, N).unwrap();
+            let all = param.read(&s).unwrap();
+            // What layers see is the same, rounded.
+            let value = s.read(param.value()).unwrap();
+            let rounded = hpc::nn::from_f32::<T>(&all);
+            let same = |(a, b): (&T, &T)| a.get() == b.get();
+            assert!(value.iter().zip(&rounded).all(same));
+
+            let mut sorted: Vec<f64> = all.iter().map(|&x| x.into()).collect();
+            let first = sorted[..4].to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let far = sorted.iter().enumerate();
+            let far = far.map(|(i, &x)| (below(x) - (i as f64 + 0.5) / N as f64).abs());
+            let far = far.fold(0.0, f64::max) * (N as f64).sqrt();
+            assert!(far < 2.7, "{init:?}: {far}");
+            if let Init::Uniform { limit } = init {
+                assert!(all.iter().all(|x| x.abs() <= limit), "{init:?}");
+                for (r, x) in numbers(11, 1, 4).into_iter().zip(first) {
+                    let e = (f64::from(r) / 2f64.powi(31) - 1.0) * f64::from(limit);
+                    assert!((x - e).abs() < 1e-6, "{x}, not {e}");
+                }
+            }
+            for lag in [1, 2, 3, 4, 256, 1024] {
+                let pairs = all.iter().zip(&all[lag..]);
+                let centered = |x: f32| below(x.into()) - 0.5;
+                let sum: f64 = pairs.map(|(&a, &b)| centered(a) * centered(b)).sum();
+                let sigmas = sum * 12.0 / (N as f64).sqrt();
+                assert!(
+                    sigmas.abs() < 5.0,
+                    "{init:?} at a distance of {lag}: {sigmas}"
+                );
+            }
+            let mut same = |seed| {
+                let other = Param::<T>::random(&mut nn, init, seed, N).unwrap();
+                let other = other.read(&s).unwrap();
+                other.iter().zip(&all).filter(|(a, b)| a == b).count()
+            };
+            assert_eq!(same(11), N);
+            assert!(same(12) < 100);
+        }
+    }
+
+    each_type! {
+        dropout: dropouts f32 f16 bf16;
+        starting_weights: weights f32 f16 bf16;
+    }
+
+    #[test]
+    fn misuse_is_an_error() {
+        let s = stream();
+        let mut nn = Nn::new(&s).unwrap();
+        let (x, mut y) = (
+            Buffer::zeroed(&s, 6).unwrap(),
+            Buffer::<f32>::zeroed(&s, 6).unwrap(),
+        );
+        let x = TensorRef::new(&x, &[6]).unwrap();
+        #[track_caller]
+        fn invalid<R>(r: hpc::Result<R>) {
+            assert!(matches!(r, Err(Error::InvalidLayer(_))));
+        }
+        for rate in [-0.1, 1.0, f32::NAN, f32::INFINITY] {
+            invalid(nn.dropout(rate, 1, x, TensorMut::new(&mut y, &[6]).unwrap()));
+        }
+        invalid(nn.dropout(0.5, 1, x, TensorMut::new(&mut y, &[2, 3]).unwrap()));
+        invalid(Param::<f16>::random(&mut nn, Init::he(0), 1, 4));
+        let init = Init::Uniform { limit: -1.0 };
+        invalid(Param::<f16>::random(&mut nn, init, 1, 4));
     }
 }

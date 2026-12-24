@@ -598,3 +598,58 @@ extern "C" __global__ void store_sums(T* y, const float* sums, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = store(sums[i]);
 }
+
+// The Philox 4x32-10 generator: 4 random numbers for each counter and seed. `use` keeps
+// dropout and starting weights with the same seed apart.
+__device__ void philox(unsigned* out, unsigned long long seed, unsigned counter, unsigned use) {
+    unsigned a = counter, b = 0, c = 0, d = use, k = (unsigned)seed, l = (unsigned)(seed >> 32);
+    for (int i = 0; i < 10; i++) {
+        unsigned long long p = 0xD2511F53ull * a, q = 0xCD9E8D57ull * c;
+        a = (unsigned)(q >> 32) ^ b ^ k;
+        c = (unsigned)(p >> 32) ^ d ^ l;
+        b = (unsigned)q;
+        d = (unsigned)p;
+        k += 0x9E3779B9;
+        l += 0xBB67AE85;
+    }
+    out[0] = a; out[1] = b; out[2] = c; out[3] = d;
+}
+
+// Each thread handles 4 elements.
+extern "C" __global__ void dropout(T* y, const T* x, unsigned long long seed, unsigned limit, float scale,
+                                   unsigned n) {
+    unsigned at = blockIdx.x * blockDim.x + threadIdx.x, i = 4 * at, r[4];
+    if (i >= n) return;
+    philox(r, seed, at, 0);
+    if (i + 4 <= n) {
+        T u[4];
+        __builtin_memcpy(u, x + i, sizeof u);
+        for (int k = 0; k < 4; k++) u[k] = store(r[k] < limit ? 0 : load(u[k]) * scale);
+        __builtin_memcpy(y + i, u, sizeof u);
+    } else {
+        for (int k = 0; i + k < n; k++) y[i + k] = store(r[k] < limit ? 0 : load(x[i + k]) * scale);
+    }
+}
+
+// Starting weights, also in full precision if `exact` is not null.
+extern "C" __global__ void random_weights(T* value, float* exact, unsigned long long seed, unsigned normal,
+                                          float size, unsigned n) {
+    unsigned at = blockIdx.x * blockDim.x + threadIdx.x, i = 4 * at, r[4];
+    if (i >= n) return;
+    philox(r, seed, at, 1);
+    float v[4];
+    for (int k = 0; k < 4; k += 2) {
+        if (normal) { // Box-Muller: two numbers from two
+            float radius = size * sqrtf(-2 * logf(r[k] * 0x1p-32f + 0x1p-33f));
+            float turn = r[k + 1] * 0x1p-31f;
+            v[k] = radius * cospif(turn);
+            v[k + 1] = radius * sinpif(turn);
+        } else {
+            for (int j = k; j < k + 2; j++) v[j] = size * (((r[j] >> 9) + 0.5f) * 0x1p-22f - 1);
+        }
+    }
+    for (int k = 0; k < 4 && i + k < n; k++) {
+        value[i + k] = store(v[k]);
+        if (exact) exact[i + k] = v[k];
+    }
+}

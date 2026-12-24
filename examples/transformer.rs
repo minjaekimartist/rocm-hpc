@@ -22,8 +22,8 @@
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    self, Activation, Adam, Attention, AttentionState, Checkpoint, Element, KvCache, Mask, Nn,
-    NormGrads, Param, TensorMut, TensorRef, bf16,
+    self, Activation, Adam, Attention, AttentionState, Checkpoint, Element, Init, KvCache, Mask,
+    Nn, NormGrads, Param, TensorMut, TensorRef, bf16,
 };
 use hpc::{Buffer, Device, Result, Stream};
 use std::{collections::BTreeSet, io::Write, path::Path, time::Instant};
@@ -46,6 +46,8 @@ struct Config {
     width: usize,
     heads: usize,
     layers: usize,
+    /// The part of what each layer adds that is left out in training.
+    dropout: f32,
 }
 
 /// The types all parts need.
@@ -58,6 +60,43 @@ struct Gpu<'s> {
     blas: Blas<'s>,
     /// The length of all gradients in the last step.
     norm: Buffer<f32>,
+}
+
+/// Which values to leave out, or `None` to keep all.
+type Dropout = Option<(f32, u64)>;
+
+impl Gpu<'_> {
+    /// `y = x + dropout(added)`
+    fn add_dropped<T: Number>(
+        &mut self,
+        (rate, seed): (f32, u64),
+        x: &Buffer<T>,
+        added: &Buffer<T>,
+        shape: [usize; 2],
+        y: &mut Buffer<T>,
+    ) -> Result<()> {
+        let added = TensorRef::new(added, &shape)?;
+        let nn = &mut self.nn;
+        nn.dropout(rate, seed, added, TensorMut::new(y, &shape)?)?;
+        nn.add(TensorRef::new(x, &shape)?, TensorMut::new(y, &shape)?)
+    }
+
+    /// The gradient of what a layer added to its input, from that of the sum. Uses `to`
+    /// if it is not the same.
+    fn undo_dropout<'a, T: Number>(
+        &mut self,
+        dropout: Dropout,
+        d: &'a Buffer<T>,
+        shape: [usize; 2],
+        to: &'a mut Buffer<T>,
+    ) -> Result<&'a Buffer<T>> {
+        let Some((rate, seed)) = dropout else {
+            return Ok(d);
+        };
+        let (from, y) = (TensorRef::new(d, &shape)?, TensorMut::new(to, &shape)?);
+        self.nn.dropout(rate, seed, from, y)?;
+        Ok(to)
+    }
 }
 
 /// A parameter and its gradient.
@@ -76,6 +115,15 @@ impl<T: Number> Weight<T> {
             decay,
         })
     }
+
+    /// A matrix.
+    fn random(nn: &mut Nn, rng: &mut Rng, len: usize, deviation: f32) -> Result<Self> {
+        Ok(Weight {
+            param: Param::random(nn, Init::Normal { deviation }, rng.next(), len)?,
+            grad: Buffer::zeroed(nn.stream(), len)?,
+            decay: true,
+        })
+    }
 }
 
 /// `y = W * x` for each token.
@@ -86,8 +134,8 @@ struct Linear<T> {
 }
 
 impl<T: Number> Linear<T> {
-    fn new(s: &Stream, rng: &mut Rng, inputs: usize, outputs: usize, std: f32) -> Result<Self> {
-        let w = Weight::new(s, &rng.normal(inputs * outputs, std), true)?;
+    fn new(nn: &mut Nn, rng: &mut Rng, inputs: usize, outputs: usize, std: f32) -> Result<Self> {
+        let w = Weight::random(nn, rng, inputs * outputs, std)?;
         Ok(Linear { w, inputs, outputs })
     }
 
@@ -186,6 +234,7 @@ struct AttentionLayer<T> {
     projected: Buffer<T>,
     state: AttentionState<T>,
     mixed: Buffer<T>,
+    dropout: Dropout,
 }
 
 /// Works on each token separately.
@@ -196,6 +245,7 @@ struct Mlp<T> {
     normed: Buffer<T>,
     hidden: Buffer<T>,
     active: Buffer<T>,
+    dropout: Dropout,
 }
 
 /// Memory that layers use one after another.
@@ -210,20 +260,22 @@ struct Scratch<T> {
 }
 
 impl<T: Number> AttentionLayer<T> {
-    fn new(s: &Stream, rng: &mut Rng, c: &Config, attention: &Attention<T>) -> Result<Self> {
+    fn new(nn: &mut Nn, rng: &mut Rng, c: &Config, attention: &Attention<T>) -> Result<Self> {
+        let s = nn.stream();
         let n = c.batch * c.context;
         Ok(AttentionLayer {
             norm: Norm::new(s, c.width)?,
-            qkv: Linear::new(s, rng, c.width, 3 * c.width, 0.02)?,
-            out: Linear::new(s, rng, c.width, c.width, c.residual_std())?,
+            qkv: Linear::new(nn, rng, c.width, 3 * c.width, 0.02)?,
+            out: Linear::new(nn, rng, c.width, c.width, c.residual_std())?,
             normed: Buffer::zeroed(s, n * c.width)?,
             projected: Buffer::zeroed(s, n * 3 * c.width)?,
             state: AttentionState::new(s, attention)?,
             mixed: Buffer::zeroed(s, n * c.width)?,
+            dropout: None,
         })
     }
 
-    /// `y = x + attention(norm(x))`
+    /// `y = x + dropout(attention(norm(x)))`
     fn forward(
         &mut self,
         gpu: &mut Gpu,
@@ -244,6 +296,10 @@ impl<T: Number> AttentionLayer<T> {
             TensorMut::new(&mut self.mixed, &[batch, tokens, width])?,
             &mut self.state,
         )?;
+        if let Some(dropout) = self.dropout {
+            self.out.forward(gpu, &self.mixed, n, 0.0, &mut scratch.a)?;
+            return gpu.add_dropped(dropout, x, &scratch.a, [n, width], y);
+        }
         gpu.stream.copy(x, y)?;
         self.out.forward(gpu, &self.mixed, n, 1.0, y)
     }
@@ -289,50 +345,65 @@ impl<T: Number> AttentionLayer<T> {
             attention,
             ..
         } = scratch;
-        self.out.backward(gpu, d, &self.mixed, n, a)?;
+        let shape = [n, width];
+        let dy = gpu.undo_dropout(self.dropout, d, shape, a)?;
+        self.out.backward(gpu, dy, &self.mixed, n, b)?;
         attention.backward(
             &mut gpu.nn,
             &mut gpu.blas,
-            TensorRef::new(a, &[batch, tokens, width])?,
+            TensorRef::new(b, &[batch, tokens, width])?,
             &self.state,
             TensorMut::new(dqkv, &[batch, tokens, 3 * width])?,
         )?;
         self.qkv.backward(gpu, dqkv, &self.normed, n, a)?;
         self.norm.backward(gpu, a, x, n, b)?;
-        let shape = [n, width];
         gpu.nn
             .add(TensorRef::new(b, &shape)?, TensorMut::new(d, &shape)?)
     }
 }
 
 impl<T: Number> Mlp<T> {
-    fn new(s: &Stream, rng: &mut Rng, c: &Config) -> Result<Self> {
+    fn new(nn: &mut Nn, rng: &mut Rng, c: &Config) -> Result<Self> {
+        let s = nn.stream();
         let n = c.batch * c.context;
         Ok(Mlp {
             norm: Norm::new(s, c.width)?,
-            up: Linear::new(s, rng, c.width, 4 * c.width, 0.02)?,
-            down: Linear::new(s, rng, 4 * c.width, c.width, c.residual_std())?,
+            up: Linear::new(nn, rng, c.width, 4 * c.width, 0.02)?,
+            down: Linear::new(nn, rng, 4 * c.width, c.width, c.residual_std())?,
             normed: Buffer::zeroed(s, n * c.width)?,
             hidden: Buffer::zeroed(s, n * 4 * c.width)?,
             active: Buffer::zeroed(s, n * 4 * c.width)?,
+            dropout: None,
         })
     }
 
-    /// `y = x + mlp(norm(x))` for `n` tokens.
-    fn forward(&mut self, gpu: &mut Gpu, x: &Buffer<T>, n: usize, y: &mut Buffer<T>) -> Result<()> {
+    /// `y = x + dropout(mlp(norm(x)))` for `n` tokens.
+    fn forward(
+        &mut self,
+        gpu: &mut Gpu,
+        scratch: &mut Scratch<T>,
+        x: &Buffer<T>,
+        n: usize,
+        y: &mut Buffer<T>,
+    ) -> Result<()> {
         self.norm.forward(gpu, x, n, &mut self.normed)?;
+        if let Some(dropout) = self.dropout {
+            self.run(gpu, n, 0.0, &mut scratch.a)?;
+            let shape = [n, self.down.outputs];
+            return gpu.add_dropped(dropout, x, &scratch.a, shape, y);
+        }
         gpu.stream.copy(x, y)?;
-        self.add_to(gpu, n, y)
+        self.run(gpu, n, 1.0, y)
     }
 
     /// `x += mlp(norm(x))` for `n` tokens.
     fn extend(&mut self, gpu: &mut Gpu, n: usize, x: &mut Buffer<T>) -> Result<()> {
         self.norm.forward(gpu, x, n, &mut self.normed)?;
-        self.add_to(gpu, n, x)
+        self.run(gpu, n, 1.0, x)
     }
 
-    /// `y += mlp(normed)`
-    fn add_to(&mut self, gpu: &mut Gpu, n: usize, y: &mut Buffer<T>) -> Result<()> {
+    /// `y = mlp(normed) + keep * y`
+    fn run(&mut self, gpu: &mut Gpu, n: usize, keep: f32, y: &mut Buffer<T>) -> Result<()> {
         self.up
             .forward(gpu, &self.normed, n, 0.0, &mut self.hidden)?;
         let shape = [n, self.up.outputs];
@@ -341,7 +412,7 @@ impl<T: Number> Mlp<T> {
             TensorRef::new(&self.hidden, &shape)?,
             TensorMut::new(&mut self.active, &shape)?,
         )?;
-        self.down.forward(gpu, &self.active, n, 1.0, y)
+        self.down.forward(gpu, &self.active, n, keep, y)
     }
 
     /// Turns `d` from the gradient for `y` into the one for `x`.
@@ -360,7 +431,9 @@ impl<T: Number> Mlp<T> {
             wide_b,
             ..
         } = scratch;
-        self.down.backward(gpu, d, &self.active, n, wide_a)?;
+        let shape = [n, self.down.outputs];
+        let dy = gpu.undo_dropout(self.dropout, d, shape, a)?;
+        self.down.backward(gpu, dy, &self.active, n, wide_a)?;
         let shape = [n, self.up.outputs];
         gpu.nn.activation_backward(
             Activation::Gelu,
@@ -422,22 +495,22 @@ impl<'s, T: Number> Model<'s, T> {
         let attention = Attention::new(s, c.heads, [c.batch, c.context, c.width])?;
         let attention = attention.with_rotary(10000.0)?; // the only sign of order
         let cache = KvCache::new(s, &attention, c.layers)?;
-        let mut layers = Vec::new();
+        let (mut nn, mut layers) = (Nn::new(s)?, Vec::new());
         for _ in 0..c.layers {
-            let first = AttentionLayer::new(s, &mut rng, c, &attention)?;
-            layers.push((first, Mlp::new(s, &mut rng, c)?));
+            let first = AttentionLayer::new(&mut nn, &mut rng, c, &attention)?;
+            layers.push((first, Mlp::new(&mut nn, &mut rng, c)?));
         }
         Ok(Model {
+            tokens: Weight::random(&mut nn, &mut rng, c.vocab * c.width, 0.02)?,
+            head: Linear::new(&mut nn, &mut rng, c.width, c.vocab, 0.02)?,
             gpu: Gpu {
                 stream,
-                nn: Nn::new(s)?,
+                nn,
                 blas: Blas::new(s)?,
                 norm: Buffer::zeroed(s, 1)?,
             },
-            tokens: Weight::new(s, &rng.normal(c.vocab * c.width, 0.02), true)?,
             layers,
             norm: Norm::new(s, c.width)?,
-            head: Linear::new(s, &mut rng, c.width, c.vocab, 0.02)?,
             states: (0..=2 * c.layers)
                 .map(|_| Buffer::zeroed(s, n * c.width))
                 .collect::<Result<_>>()?,
@@ -464,8 +537,9 @@ impl<'s, T: Number> Model<'s, T> {
         })
     }
 
-    /// Runs everything but the last matrix on sequences of `tokens` tokens.
-    fn forward(&mut self, ids: &[u32], tokens: usize) -> Result<()> {
+    /// Runs everything but the last matrix on sequences of `tokens` tokens. The seed is
+    /// for dropout, which is only for training.
+    fn forward(&mut self, ids: &[u32], tokens: usize, seed: Option<u64>) -> Result<()> {
         let (c, gpu) = (self.config, &mut self.gpu);
         let (n, batch) = (ids.len(), ids.len() / tokens);
         assert!(tokens <= c.context && batch <= c.batch && batch * tokens == n);
@@ -484,8 +558,13 @@ impl<'s, T: Number> Model<'s, T> {
             let (x, rest) = self.states[2 * i..].split_at_mut(1);
             let (y, z) = rest.split_at_mut(1);
             let shape = [batch, tokens];
-            attention.forward(gpu, &mut self.scratch, &x[0], shape, &mut y[0])?;
-            mlp.forward(gpu, &y[0], n, &mut z[0])?;
+            // Another seed for each of them.
+            let seed = seed.filter(|_| c.dropout > 0.0);
+            let dropout = |i| seed.map(|s| (c.dropout, s.wrapping_add(i as u64)));
+            (attention.dropout, mlp.dropout) = (dropout(2 * i), dropout(2 * i + 1));
+            let scratch = &mut self.scratch;
+            attention.forward(gpu, scratch, &x[0], shape, &mut y[0])?;
+            mlp.forward(gpu, scratch, &y[0], n, &mut z[0])?;
         }
         let last = &self.states[2 * c.layers];
         self.norm.forward(gpu, last, n, &mut self.normed)
@@ -529,10 +608,10 @@ impl<'s, T: Number> Model<'s, T> {
     }
 
     /// Queues the loss, and leaves its gradient for the logits in `dlogits`.
-    fn queue_loss(&mut self, ids: &[u32], targets: &[u32]) -> Result<()> {
+    fn queue_loss(&mut self, ids: &[u32], targets: &[u32], seed: Option<u64>) -> Result<()> {
         let c = self.config;
         assert!(ids.len() == c.batch * c.context && targets.len() == ids.len());
-        self.forward(ids, c.context)?;
+        self.forward(ids, c.context, seed)?;
         let (gpu, n) = (&mut self.gpu, ids.len());
         gpu.stream.write(targets, &mut self.targets)?;
         self.head
@@ -680,14 +759,6 @@ impl Rng {
     fn uniform(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1u64 << 24) as f32
     }
-
-    fn normal(&mut self, n: usize, std: f32) -> Vec<f32> {
-        let one = |_| {
-            let radius = (-2.0 * (1.0 - self.uniform()).ln()).sqrt();
-            std * radius * (std::f32::consts::TAU * self.uniform()).cos()
-        };
-        (0..n).map(one).collect()
-    }
 }
 
 /// Random pieces of `text`, and for each token the one that follows.
@@ -746,7 +817,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ]
         .concat(),
     };
-    let steps: usize = args.next().map_or(Ok(400), |a| a.parse())?;
+    let steps: usize = args.next().map_or(Ok(800), |a| a.parse())?;
     let file = args.next();
 
     let chars: Vec<char> = text.chars().collect::<BTreeSet<_>>().into_iter().collect();
@@ -759,6 +830,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         width: 256,
         heads: 8,
         layers: 4,
+        dropout: 0.2,
     };
     // The model never trains on the last tenth.
     let (train, test) = ids.split_at(ids.len() / 10 * 9);
@@ -800,13 +872,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     for step in start..=steps {
         let state = rng.0;
         let (ids, targets) = sample_batch(train, &config, &mut rng);
-        model.queue_loss(&ids, &targets)?;
+        let seed = Some(rng.0);
+        model.queue_loss(&ids, &targets, seed)?;
         if step % 100 == 0 || step == steps {
             let loss = model.read_loss()?;
             busy += since.elapsed().as_secs_f64();
             let mut test_loss = 0.0;
             for (ids, targets) in &tests {
-                model.queue_loss(ids, targets)?;
+                model.queue_loss(ids, targets, None)?;
                 test_loss += model.read_loss()? / tests.len() as f32;
             }
             let norm = stream.read(&model.gpu.norm)?[0]; // of the step before
@@ -823,7 +896,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             if step == steps {
                 break;
             }
-            model.queue_loss(&ids, &targets)?; // for `backward`
+            model.queue_loss(&ids, &targets, seed)?; // for `backward`
         }
         model.backward()?;
         // Up for the first steps, then slowly down to a tenth.
@@ -892,6 +965,7 @@ mod tests {
         width: 24,
         heads: 3,
         layers: 2,
+        dropout: 0.0,
     };
 
     fn stream() -> Stream {
@@ -920,7 +994,7 @@ mod tests {
         let text = text();
         for _ in 0..steps {
             let (ids, targets) = sample_batch(&text, &SMALL, rng);
-            model.queue_loss(&ids, &targets).unwrap();
+            model.queue_loss(&ids, &targets, Some(rng.0)).unwrap();
             model.backward().unwrap();
             let adam = Adam {
                 learning_rate,
@@ -935,13 +1009,21 @@ mod tests {
     /// length of the gradient times the distance.
     #[test]
     fn gradients_match_the_loss() {
+        for dropout in [0.0, 0.3] {
+            gradients_match_with(Config { dropout, ..SMALL });
+        }
+    }
+
+    fn gradients_match_with(config: Config) {
         let s = stream();
-        let mut model = Model::<f32>::new(&s, SMALL, 1).unwrap();
+        let mut model = Model::<f32>::new(&s, config, 1).unwrap();
         train(&mut model, 20); // away from the small initial weights
         let mut rng = Rng(9);
         let ids: Vec<u32> = (0..36).map(|_| rng.below(11) as u32).collect();
         let targets: Vec<u32> = (0..36).map(|_| rng.below(11) as u32).collect();
-        model.queue_loss(&ids, &targets).unwrap();
+        // Always the same seed, so that the loss does not change by chance.
+        let seed = Some(7);
+        model.queue_loss(&ids, &targets, seed).unwrap();
         model.backward().unwrap();
         let read = |w: &mut Weight<f32>| (w.param.read(&s).unwrap(), s.read(&w.grad).unwrap());
         let all: Vec<_> = model.weights().1.into_iter().map(read).collect();
@@ -949,12 +1031,12 @@ mod tests {
         for (i, (values, grad)) in all.iter().enumerate() {
             let length = grad.iter().map(|g| g * g).sum::<f32>().sqrt();
             assert!(length > 1e-3, "parameter {i} has gradient {length}");
-            let h = 0.01;
+            let h = 0.0025; // more, and the slope itself changes on the way
             let mut loss = |h: f32| {
                 let moved = values.iter().zip(grad).map(|(v, g)| v + h * g / length);
                 let moved: Vec<f32> = moved.collect();
                 model.weights().1[i].param = Param::new(&s, &moved).unwrap();
-                model.queue_loss(&ids, &targets).unwrap();
+                model.queue_loss(&ids, &targets, seed).unwrap();
                 model.read_loss().unwrap()
             };
             let slope = (loss(h) - loss(-h)) / (2.0 * h);
@@ -972,10 +1054,10 @@ mod tests {
         let s = stream();
         let mut model = Model::<f32>::new(&s, SMALL, 1).unwrap();
         let (width, mut ids) = (SMALL.width, text()[..36].to_vec());
-        model.forward(&ids, 12).unwrap();
+        model.forward(&ids, 12, None).unwrap();
         let before = s.read(&model.normed).unwrap();
         ids[7] = (ids[7] + 1) % 11; // in the first sequence
-        model.forward(&ids, 12).unwrap();
+        model.forward(&ids, 12, None).unwrap();
         let after = s.read(&model.normed).unwrap();
         for token in 0..36 {
             let range = token * width..(token + 1) * width;
@@ -1060,7 +1142,7 @@ mod tests {
             assert!(changed(&got, &expected[8]));
             let eight = first(&texts, 8);
             model.next(&eight).unwrap();
-            model.forward(&[3; 36], 12).unwrap();
+            model.forward(&[3; 36], 12, None).unwrap();
             assert!(same(&model.next(&nine).unwrap(), &got));
             model.next(&eight).unwrap();
             model.update(&Adam::default()).unwrap();
@@ -1080,7 +1162,7 @@ mod tests {
         let ids = text()[..12].to_vec();
         let mut padded = ids.clone();
         padded.resize(36, 0);
-        model.forward(&padded, 12).unwrap();
+        model.forward(&padded, 12, None).unwrap();
         let n = 36;
         model
             .head
@@ -1143,8 +1225,12 @@ mod tests {
     #[test]
     fn continues_from_a_checkpoint() {
         let s = stream();
+        let config = Config {
+            dropout: 0.1,
+            ..SMALL
+        };
         let mut rng = Rng(5);
-        let mut model = Model::<bf16>::new(&s, SMALL, 1).unwrap();
+        let mut model = Model::<bf16>::new(&s, config, 1).unwrap();
         train_with(&mut model, 30, 3e-3, &mut rng);
         let mut checkpoint = Checkpoint::new();
         model.save(&mut checkpoint).unwrap();
@@ -1159,7 +1245,7 @@ mod tests {
         // How far the weights end up from those of the run without a break.
         let distance = |forget: bool| {
             // Another seed, so that anything not loaded shows.
-            let mut model = Model::<bf16>::new(&s, SMALL, 2).unwrap();
+            let mut model = Model::<bf16>::new(&s, config, 2).unwrap();
             model.load(&checkpoint).unwrap();
             for w in model.weights().1.into_iter().filter(|_| forget) {
                 w.param = Param::new(&s, &w.param.read(&s).unwrap()).unwrap();

@@ -52,7 +52,7 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 | `hipfft` | `hpc::fft` | Fourier transforms of complex and real numbers in 1 to 3 dimensions, also batched, in `f64` and `f32` |
 | `hipsparse` | `hpc::sparse` | Products of sparse matrices and vectors, and solvers for symmetric (conjugate gradients) and other systems (BiCGSTAB), optionally with multigrid or incomplete LU; values can change in place, in `f64` and `f32` |
 | `hiprand` | `hpc::random` | Uniform, normal and Poisson random numbers, in `f64`, `f32` or `u32` |
-| `miopen` | `hpc::nn` | Convolution, pooling, normalization, activations, softmax, embeddings, with gradients; cross-entropy, SGD, Adam, gradient clipping; checkpoints and safetensors files |
+| `miopen` | `hpc::nn` | Convolution, pooling, normalization, activations, softmax, embeddings, dropout, with gradients; random starting weights, cross-entropy, SGD, Adam, gradient clipping; checkpoints and safetensors files |
 | both | `hpc::nn` | Attention with rotary positions, shared key and value heads, and a cache for writing text |
 
 All of ROCm's functions are also available without safe wrappers: `hpc::sys` has those of
