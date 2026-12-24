@@ -48,26 +48,42 @@ pub struct Sparse<'s, T> {
     columns: Buffer<i32>,
     values: Buffer<T>,
     /// Only for square matrices.
-    helper: Option<Helper<T>>,
-    /// Whether all of the diagonal is positive.
-    positive: bool,
+    helper: Option<Helper<'s, T>>,
     /// For the solvers. Made when first needed.
     kernels: Option<Kernels>,
 }
 
 /// The preconditioner: something that is close to the inverse of the matrix.
 #[derive(Debug)]
-struct Helper<T> {
+struct Helper<'s, T> {
     /// One divided by the diagonal, or 1 where that is 0.
     scale: Buffer<T>,
-    /// Used instead, if there is one.
-    better: Option<Better<T>>,
+    /// Where each element of the diagonal is in the values, or -1.
+    diagonal: Buffer<i32>,
+    /// Whether all of the diagonal is positive. If this is not known, `bad` is, on the GPU.
+    positive: Option<bool>,
+    bad: Buffer<i32>,
+    /// Used instead of `scale`, if there is one.
+    better: Option<Better<'s, T>>,
+}
+
+impl<T> Helper<'_, T> {
+    fn is_positive(&mut self, stream: &Stream) -> Result<bool> {
+        if self.positive.is_none() {
+            self.positive = Some(stream.read(&self.bad)?[0] == 0);
+        }
+        Ok(self.positive == Some(true))
+    }
 }
 
 #[derive(Debug)]
-enum Better<T> {
-    Lu(Box<Factors<T>>),
-    Multigrid(Vec<Level>),
+enum Better<'s, T> {
+    Lu(Box<Factors<'s, T>>),
+    Multigrid {
+        levels: Vec<Level>,
+        /// What it takes to compute new values. Those of `a` and the weights are not kept.
+        setup: Vec<multigrid::Level>,
+    },
 }
 
 /// One matrix for multigrid, and the vectors for it.
@@ -81,6 +97,47 @@ struct Level {
     /// For intermediate results.
     y: Buffer<f32>,
     next: Next<Rows<f32>>,
+}
+
+impl Level {
+    fn new(stream: &Stream, from: &multigrid::Level) -> Result<Self> {
+        let n = from.a.rows();
+        let rows = |a: &Csr| Rows::new(stream, &[0, a.rows() as u32], &a.parts(), &a.columns);
+        let full = |a: &Csr| {
+            let mut to = rows(a)?;
+            to.set(stream, a)?;
+            Ok::<_, Error>(to)
+        };
+        let mut level = Level {
+            n: n as u32,
+            a: rows(&from.a)?,
+            weights: Buffer::zeroed(stream, n)?,
+            b: Buffer::zeroed(stream, n)?,
+            x: Buffer::zeroed(stream, n)?,
+            y: Buffer::zeroed(stream, n)?,
+            next: match &from.next {
+                Next::Coarser { down, up } => Next::Coarser {
+                    down: full(down)?,
+                    up: full(up)?,
+                },
+                Next::Inverse(inverse) => Next::Inverse(rows(inverse)?),
+                Next::Nothing => Next::Nothing,
+            },
+        };
+        level.set(stream, from)?;
+        Ok(level)
+    }
+
+    /// Takes over everything that depends on the values of the matrix.
+    fn set(&mut self, stream: &Stream, from: &multigrid::Level) -> Result<()> {
+        self.a.set(stream, &from.a)?;
+        let weights: Vec<f32> = from.weights.iter().map(|&w| w as f32).collect();
+        stream.write(&weights, &mut self.weights)?;
+        if let (Next::Inverse(to), Next::Inverse(from)) = (&mut self.next, &from.next) {
+            to.set(stream, from)?;
+        }
+        Ok(())
+    }
 }
 
 /// The order of rows for [`Sparse::incomplete_lu`].
@@ -98,7 +155,7 @@ pub enum Order {
 
 /// An incomplete LU factorization. See `sparse.hip` for the arrays.
 #[derive(Debug)]
-struct Factors<T> {
+struct Factors<'s, T> {
     rows: Buffer<i32>,
     /// One divided by the diagonal of the upper factor.
     inverse: Buffer<T>,
@@ -108,6 +165,128 @@ struct Factors<T> {
     groups: Vec<u32>,
     /// The solution in the order of the factors.
     w: Buffer<T>,
+    whole: Whole<'s, T>,
+}
+
+/// Both factors as one matrix with their order of rows, which is how hipSPARSE computes them.
+#[derive(Debug)]
+struct Whole<'s, T> {
+    stream: &'s Stream,
+    matrix: hs::hipsparseMatDescr_t,
+    info: hs::csrilu02Info_t,
+    work: Buffer<u8>,
+    /// Which value of the original matrix each element starts from.
+    source: Buffer<i32>,
+    offsets: Buffer<i32>,
+    diagonal: Buffer<i32>,
+    columns: Buffer<i32>,
+    values: Buffer<T>,
+}
+
+impl<T> Drop for Whole<'_, T> {
+    fn drop(&mut self) {
+        // It may still be in use.
+        let _ = self.stream.synchronize();
+        let _ = self.stream.device().with_current(|| {
+            // SAFETY: created by hipSPARSE and destroyed once.
+            unsafe {
+                if !self.info.is_null() {
+                    let code = hs::hipsparseDestroyCsrilu02Info(self.info);
+                    check_sparse("hipsparseDestroyCsrilu02Info", code)?;
+                }
+                if !self.matrix.is_null() {
+                    let code = hs::hipsparseDestroyMatDescr(self.matrix);
+                    check_sparse("hipsparseDestroyMatDescr", code)?;
+                }
+            }
+            Ok::<_, Error>(())
+        });
+    }
+}
+
+impl<T: Real> Whole<'_, T> {
+    /// Prepares for computing the factors.
+    fn analyse(&mut self, handle: hs::hipsparseHandle_t) -> Result<()> {
+        let (n, len) = (self.diagonal.len() as i32, self.values.len() as i32);
+        let offsets = self.offsets.raw().cast_const();
+        let columns = self.columns.raw().cast_const();
+        let values = self.values.raw();
+        let device = self.stream.device();
+        let mut size = 0;
+        // SAFETY of all calls: valid destinations, a valid matrix with ascending columns and
+        // a full diagonal on this device, and a workspace of the size that was asked for.
+        device.with_current(|| unsafe {
+            let code = hs::hipsparseCreateMatDescr(&mut self.matrix);
+            check_sparse("hipsparseCreateMatDescr", code)?;
+            let code = hs::hipsparseCreateCsrilu02Info(&mut self.info);
+            check_sparse("hipsparseCreateCsrilu02Info", code)?;
+            let code = T::ilu_size(
+                handle,
+                n,
+                len,
+                self.matrix,
+                values,
+                offsets,
+                columns,
+                self.info,
+                &mut size,
+            );
+            check_sparse("hipsparseXcsrilu02_bufferSize", code)
+        })?;
+        self.work = Buffer::zeroed(self.stream, size as usize)?;
+        let work = self.work.as_mut_ptr().cast();
+        device.with_current(|| unsafe {
+            let policy = hs::hipsparseSolvePolicy_t::HIPSPARSE_SOLVE_POLICY_USE_LEVEL;
+            let code = T::ilu_analysis(
+                handle,
+                n,
+                len,
+                self.matrix,
+                values,
+                offsets,
+                columns,
+                self.info,
+                policy,
+                work,
+            );
+            check_sparse("hipsparseXcsrilu02_analysis", code)
+        })
+    }
+
+    /// Replaces the values by those of the factors. Returns the first row with a 0 on the
+    /// diagonal, if there is one.
+    fn factor(&mut self, handle: hs::hipsparseHandle_t) -> Result<Option<usize>> {
+        let (n, len) = (self.diagonal.len() as i32, self.values.len() as i32);
+        let offsets = self.offsets.raw().cast_const();
+        let columns = self.columns.raw().cast_const();
+        let values = self.values.raw();
+        let work = self.work.as_mut_ptr().cast();
+        let mut zero = -1;
+        // SAFETY: as for `analyse`, which ran before with the same arguments.
+        let code = self.stream.device().with_current(|| unsafe {
+            let policy = hs::hipsparseSolvePolicy_t::HIPSPARSE_SOLVE_POLICY_USE_LEVEL;
+            let code = T::ilu(
+                handle,
+                n,
+                len,
+                self.matrix,
+                values,
+                offsets,
+                columns,
+                self.info,
+                policy,
+                work,
+            );
+            check_sparse("hipsparseXcsrilu02", code)?;
+            let code = hs::hipsparseXcsrilu02_zeroPivot(handle, self.info, &mut zero);
+            Ok::<_, Error>(code)
+        })?;
+        if code == hs::hipsparseStatus_t::HIPSPARSE_STATUS_ZERO_PIVOT {
+            return Ok(Some(zero as usize));
+        }
+        check_sparse("hipsparseXcsrilu02_zeroPivot", code)?;
+        Ok(None)
+    }
 }
 
 /// Rows of elements, in the order that is best for the GPU. See `sparse.hip`.
@@ -123,15 +302,16 @@ struct Rows<T> {
 /// How many threads run together on the GPU.
 const WAVE: usize = 64;
 
-impl<T: Real> Rows<T> {
-    /// From the elements in the given part of `columns` and `values` for each row.
-    fn new(
-        stream: &Stream,
-        groups: &[u32],
-        parts: &[Range<usize>],
-        columns: &[i32],
-        values: &[T],
-    ) -> Result<Self> {
+/// Where the elements of `Rows` are.
+struct Places {
+    starts: Vec<usize>,
+    stride: usize,
+    end: usize,
+}
+
+impl Places {
+    /// For rows with these parts of the elements.
+    fn new(groups: &[u32], parts: &[Range<usize>]) -> Self {
         // Rows that run together share a block, which is as wide as the longest of them.
         let total: usize = parts.iter().map(|p| p.len()).sum();
         let mut starts = Vec::with_capacity(parts.len());
@@ -152,41 +332,70 @@ impl<T: Real> Rows<T> {
                 next += part.len();
             }
         }
-        let mut to = (vec![0i32; end], vec![T::zeroed(); end]);
+        Places {
+            starts,
+            stride,
+            end,
+        }
+    }
+
+    /// Puts something about each element in its place.
+    fn arrange<A: Pod + Send + Sync>(&self, parts: &[Range<usize>], from: &[A]) -> Vec<A> {
+        let (starts, stride) = (&self.starts, self.stride);
+        let mut to = vec![A::zeroed(); self.end];
         // Each thread writes the blocks of some rows, which are next to each other.
         let each = parts.len().div_ceil(multigrid::threads()).max(4096);
         let mut pieces = Vec::new();
-        let mut rest = (&mut to.0[..], &mut to.1[..], 0);
+        let mut rest = (&mut to[..], 0);
         for first in (0..parts.len()).step_by(each) {
             // Blocks can begin at any row, so go on to the start of the next one.
-            let begins = |r: &usize| stride == 1 || starts[*r] == 0 || starts[*r] % WAVE == 0;
+            let begins = |r: &usize| stride == 1 || starts[*r].is_multiple_of(WAVE);
             let next = |r: usize| (r..parts.len()).find(begins).unwrap_or(parts.len());
             let rows = next(first)..next((first + each).min(parts.len()));
-            let stop = starts.get(rows.end).copied().unwrap_or(end);
-            let (c, v) = (
-                rest.0.split_at_mut(stop - rest.2),
-                rest.1.split_at_mut(stop - rest.2),
-            );
-            pieces.push((rows, rest.2, c.0, v.0));
-            rest = (c.1, v.1, stop);
+            let stop = starts.get(rows.end).copied().unwrap_or(self.end);
+            let (piece, others) = rest.0.split_at_mut(stop - rest.1);
+            pieces.push((rows, rest.1, piece));
+            rest = (others, stop);
         }
-        multigrid::in_parallel(pieces, |(rows, before, c, v)| {
+        multigrid::in_parallel(pieces, |(rows, before, piece)| {
             for r in rows {
-                for (k, from) in parts[r].clone().enumerate() {
-                    c[starts[r] - before + k * stride] = columns[from];
-                    v[starts[r] - before + k * stride] = values[from];
+                for (k, from) in from[parts[r].clone()].iter().enumerate() {
+                    piece[starts[r] - before + k * stride] = *from;
                 }
             }
         });
-        let starts: Vec<u32> = starts.into_iter().map(|s| s as u32).collect();
+        to
+    }
+}
+
+impl<T: Real> Rows<T> {
+    /// From the elements in the given part of `columns` for each row, with zeros as values.
+    fn new(
+        stream: &Stream,
+        groups: &[u32],
+        parts: &[Range<usize>],
+        columns: &[i32],
+    ) -> Result<Self> {
+        let places = Places::new(groups, parts);
+        let starts: Vec<u32> = places.starts.iter().map(|&s| s as u32).collect();
         let lengths: Vec<i32> = parts.iter().map(|p| p.len() as i32).collect();
         Ok(Rows {
             starts: Buffer::from_slice(stream, &starts)?,
             lengths: Buffer::from_slice(stream, &lengths)?,
-            columns: Buffer::from_slice(stream, &to.0)?,
-            values: Buffer::from_slice(stream, &to.1)?,
-            stride: stride as u32,
+            columns: Buffer::from_slice(stream, &places.arrange(parts, columns))?,
+            values: Buffer::zeroed(stream, places.end)?,
+            stride: places.stride as u32,
         })
+    }
+}
+
+impl Rows<f32> {
+    /// Takes over the values of the matrix that this was made for, as a single group.
+    fn set(&mut self, stream: &Stream, a: &Csr) -> Result<()> {
+        let parts = a.parts();
+        let values: Vec<f32> = a.values.iter().map(|&v| v as f32).collect();
+        let places = Places::new(&[0, a.rows() as u32], &parts);
+        stream.write(&places.arrange(&parts, &values), &mut self.values)
     }
 }
 
@@ -299,20 +508,30 @@ impl<'s, T: Real> Sparse<'s, T> {
         values: &[T],
     ) -> Result<Self> {
         let rows = offsets.len() - 1;
-        let diagonal = |r: usize| {
-            let row = offsets[r] as usize..offsets[r + 1] as usize;
-            let at = columns[row.clone()].binary_search(&(r as i32));
-            at.map_or(0.0, |at| values[row][at].get())
-        };
-        let mut positive = true;
-        let scale = (rows == cols).then(|| {
-            let one_over = |r| {
-                let d = diagonal(r);
+        let helper = if rows == cols {
+            let place = |r: usize| {
+                let row = offsets[r] as usize..offsets[r + 1] as usize;
+                let at = columns[row.clone()].binary_search(&(r as i32));
+                at.map_or(-1, |at| (row.start + at) as i32)
+            };
+            let diagonal: Vec<i32> = (0..rows).map(place).collect();
+            let mut positive = true;
+            let one_over = |&at: &i32| {
+                let d = usize::try_from(at).map_or(0.0, |at| values[at].get());
                 positive &= d > 0.0;
                 T::new(if d == 0.0 { 1.0 } else { 1.0 / d })
             };
-            (0..rows).map(one_over).collect::<Vec<T>>()
-        });
+            let scale: Vec<T> = diagonal.iter().map(one_over).collect();
+            Some(Helper {
+                scale: Buffer::from_slice(stream, &scale)?,
+                diagonal: Buffer::from_slice(stream, &diagonal)?,
+                positive: Some(positive),
+                bad: Buffer::zeroed(stream, 1)?,
+                better: None,
+            })
+        } else {
+            None
+        };
         let mut matrix = Sparse {
             stream,
             shape: [rows, cols],
@@ -322,17 +541,9 @@ impl<'s, T: Real> Sparse<'s, T> {
             offsets: Buffer::from_slice(stream, offsets)?,
             columns: Buffer::from_slice(stream, columns)?,
             values: Buffer::from_slice(stream, values)?,
-            helper: None,
-            positive,
+            helper,
             kernels: None,
         };
-        if let Some(scale) = scale {
-            let scale = Buffer::from_slice(stream, &scale)?;
-            matrix.helper = Some(Helper {
-                scale,
-                better: None,
-            });
-        }
         stream.device().with_current(|| {
             // SAFETY: a valid destination, and then a valid handle and stream. If the
             // second call fails, `drop` destroys the handle.
@@ -359,6 +570,126 @@ impl<'s, T: Real> Sparse<'s, T> {
         self.len == 0
     }
 
+    /// Replaces the values of all stored elements, row by row, in the order of
+    /// [`from_csr`](Self::from_csr). Everything else about the matrix stays, so this is much
+    /// faster than making a new one.
+    ///
+    /// The solvers go on using an earlier [`multigrid`](Self::multigrid) or
+    /// [`incomplete_lu`](Self::incomplete_lu) for the old values. That is right as long as
+    /// the values do not change much, but takes more steps the more they do. Use
+    /// [`refresh`](Self::refresh) to bring it up to date.
+    pub fn set_values(&mut self, values: &[T]) -> Result<()> {
+        self.check_values(values.len())?;
+        self.stream.write(values, &mut self.values)?;
+        self.changed()
+    }
+
+    /// Like [`set_values`](Self::set_values), from values that are already on the GPU.
+    /// Returns without waiting for it.
+    pub fn set_values_from(&mut self, values: &Buffer<T>) -> Result<()> {
+        self.check_values(values.len())?;
+        self.stream.copy(values, &mut self.values)?;
+        self.changed()
+    }
+
+    /// Like [`set_values`](Self::set_values), from elements like those for
+    /// [`from_triplets`](Self::from_triplets). Stored elements that are not among them
+    /// become 0.
+    ///
+    /// Returns [`Error::InvalidSystem`] if there is one where the matrix does not store any.
+    /// Nothing changes then.
+    pub fn set_triplets(&mut self, elements: &[(usize, usize, T)]) -> Result<()> {
+        let offsets = self.stream.read(&self.offsets)?;
+        let columns = self.stream.read(&self.columns)?;
+        let mut values = vec![T::zeroed(); self.len];
+        for &(r, c, value) in elements {
+            let inside = r < self.shape[0] && c < self.shape[1];
+            let at = inside.then(|| {
+                let start = offsets[r] as usize;
+                let row = &columns[start..offsets[r + 1] as usize];
+                row.binary_search(&(c as i32)).ok().map(|at| start + at)
+            });
+            let Some(at) = at.flatten() else {
+                return Err(invalid(format!(
+                    "the matrix does not store an element at ({r}, {c})"
+                )));
+            };
+            values[at] = values[at].plus(value);
+        }
+        self.set_values(&values)
+    }
+
+    fn check_values(&self, len: usize) -> Result<()> {
+        match len == self.len {
+            true => Ok(()),
+            false => Err(invalid(format!(
+                "the matrix stores {} elements, so it can not take {len} values",
+                self.len
+            ))),
+        }
+    }
+
+    /// Queues updating the diagonal after new values.
+    fn changed(&mut self) -> Result<()> {
+        let kernels = self.kernels()?;
+        let (stream, n) = (self.stream, self.shape[0] as u32);
+        let Some(helper) = &mut self.helper else {
+            return Ok(());
+        };
+        stream.fill_zero(&mut helper.bad)?;
+        helper.positive = None;
+        let (scale, bad) = (&mut helper.scale, &mut helper.bad);
+        let args = (scale, bad, &helper.diagonal, &self.values, n);
+        // SAFETY: the arguments match. `diagonal` has places inside of the values, or -1.
+        unsafe { stream.launch(&kernels.invert_diagonal, Grid::covering(n, BLOCK), args) }
+    }
+
+    fn kernels(&mut self) -> Result<Kernels> {
+        if self.kernels.is_none() {
+            self.kernels = Some(Kernels::new::<T>(self.stream)?);
+        }
+        Ok(self.kernels.clone().expect("made above"))
+    }
+
+    /// Computes [`multigrid`](Self::multigrid) or [`incomplete_lu`](Self::incomplete_lu),
+    /// whichever you called last, for the current values. This is faster than calling it
+    /// again, because it reuses everything that only depends on where elements are. Waits
+    /// for the GPU. If you called neither, there is nothing to do.
+    ///
+    /// Multigrid keeps the way in which it combined unknowns for the old values. That is
+    /// fine if values change by a few times. If neighbors that were alike now differ by
+    /// much more, such as 1000 times, the solvers can need several times as many steps. Call
+    /// `multigrid` again then.
+    ///
+    /// Returns the same errors as these. The solvers then only scale by the diagonal.
+    pub fn refresh(&mut self) -> Result<()> {
+        let Some(helper) = &mut self.helper else {
+            return Ok(());
+        };
+        // Put back if everything works.
+        match helper.better.take() {
+            None => Ok(()),
+            Some(Better::Lu(factors)) => self.compute_lu(factors),
+            Some(Better::Multigrid {
+                mut levels,
+                mut setup,
+            }) => {
+                let values = self.multigrid_values()?;
+                if !multigrid::refresh(&mut setup, values) {
+                    return self.multigrid();
+                }
+                for (level, from) in levels.iter_mut().zip(&mut setup) {
+                    level.set(self.stream, from)?;
+                    from.forget();
+                }
+                if let Some(helper) = &mut self.helper {
+                    helper.better = Some(Better::Multigrid { levels, setup });
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Makes both solvers use an incomplete LU factorization of this matrix, instead of
     /// only scaling by the diagonal. This waits for the GPU, and replaces an earlier one.
     ///
@@ -366,8 +697,8 @@ impl<'s, T: Real> Sparse<'s, T> {
     /// longer. **Try whether it is faster for yours**: for easy systems, it often is not.
     /// It is meant for those that otherwise take very many steps or do not converge.
     ///
-    /// The factors only have elements where the matrix has some. They need about as much
-    /// memory as the matrix.
+    /// The factors only have elements where the matrix has some. With what
+    /// [`refresh`](Self::refresh) needs, they take about 3 times the memory of the matrix.
     ///
     /// Returns [`Error::InvalidSystem`] if an element of the diagonal is not stored or
     /// becomes 0. The solvers then only scale by the diagonal.
@@ -381,7 +712,6 @@ impl<'s, T: Real> Sparse<'s, T> {
         helper.better = None;
         let offsets = self.stream.read(&self.offsets)?;
         let columns = self.stream.read(&self.columns)?;
-        let values = self.stream.read(&self.values)?;
         let row = |r: usize| offsets[r] as usize..offsets[r + 1] as usize;
         for r in 0..n {
             if columns[row(r)].binary_search(&(r as i32)).is_err() {
@@ -419,47 +749,85 @@ impl<'s, T: Real> Sparse<'s, T> {
             new[r] = i as i32;
         }
         let mut offsets = vec![0];
-        let mut sorted = (Vec::with_capacity(self.len), Vec::with_capacity(self.len));
+        let (mut sorted, mut source) = (Vec::with_capacity(self.len), Vec::new());
+        source.reserve_exact(self.len);
         let mut diagonal = Vec::with_capacity(n);
         let mut elements = Vec::new();
         for (i, &r) in old.iter().enumerate() {
             elements.clear();
-            elements.extend(row(r).map(|k| (new[columns[k] as usize], values[k])));
-            elements.sort_unstable_by_key(|e| e.0);
+            elements.extend(row(r).map(|k| (new[columns[k] as usize], k as i32)));
+            elements.sort_unstable();
             let before = elements.iter().take_while(|e| e.0 < i as i32).count();
-            diagonal.push(sorted.0.len() + before);
-            for &(c, value) in &elements {
-                sorted.0.push(c);
-                sorted.1.push(value);
+            diagonal.push((sorted.len() + before) as i32);
+            for &(c, k) in &elements {
+                sorted.push(c);
+                source.push(k);
             }
-            offsets.push(sorted.0.len() as i32);
+            offsets.push(sorted.len() as i32);
         }
-        let (columns, values) = sorted;
-        let values = self.factor(&offsets, &columns, &values)?.map_err(|i| {
-            invalid(format!(
-                "incomplete_lu: element {} of the diagonal becomes 0",
-                old[i]
-            ))
-        })?;
         let stream = self.stream;
-        let triangle = |part: &dyn Fn(usize) -> Range<usize>| {
+        let triangle = |part: &dyn Fn(usize) -> Range<i32>| {
+            let part = |i| part(i).start as usize..part(i).end as usize;
             let parts: Vec<_> = (0..n).map(part).collect();
-            Rows::new(stream, &groups, &parts, &columns, &values)
+            Rows::new(stream, &groups, &parts, &sorted)
         };
-        let lower = triangle(&|i| offsets[i] as usize..diagonal[i])?;
-        let upper = triangle(&|i| diagonal[i] + 1..offsets[i + 1] as usize)?;
-        let inverse = diagonal.iter().map(|&d| T::new(1.0 / values[d].get()));
+        let lower = triangle(&|i| offsets[i]..diagonal[i])?;
+        let upper = triangle(&|i| diagonal[i] + 1..offsets[i + 1])?;
         let rows: Vec<i32> = old.iter().map(|&r| r as i32).collect();
-        let factors = Factors {
+        let mut whole = Whole {
+            stream,
+            matrix: null_mut(),
+            info: null_mut(),
+            work: Buffer::zeroed(stream, 0)?,
+            source: Buffer::from_slice(stream, &source)?,
+            offsets: Buffer::from_slice(stream, &offsets)?,
+            diagonal: Buffer::from_slice(stream, &diagonal)?,
+            columns: Buffer::from_slice(stream, &sorted)?,
+            values: Buffer::zeroed(stream, self.len)?,
+        };
+        whole.analyse(self.handle)?;
+        self.compute_lu(Box::new(Factors {
             rows: Buffer::from_slice(stream, &rows)?,
-            inverse: Buffer::from_slice(stream, &inverse.collect::<Vec<T>>())?,
+            inverse: Buffer::zeroed(stream, n)?,
             lower,
             upper,
             groups,
             w: Buffer::zeroed(stream, n)?,
-        };
+            whole,
+        }))
+    }
+
+    /// Computes the factors for the current values, and uses them from now on.
+    fn compute_lu(&mut self, mut f: Box<Factors<'s, T>>) -> Result<()> {
+        let k = self.kernels()?;
+        let (stream, n, len) = (self.stream, self.shape[0] as u32, self.len as u32);
+        let whole = &mut f.whole;
+        let args = (&mut whole.values, &self.values, &whole.source, len);
+        // SAFETY: the arguments match, and `source` has places inside of the values.
+        unsafe { stream.launch(&k.gather, Grid::covering(len, BLOCK), args)? };
+        if let Some(i) = whole.factor(self.handle)? {
+            return Err(invalid(format!(
+                "incomplete_lu: element {} of the diagonal becomes 0",
+                stream.read(&f.rows)?[i]
+            )));
+        }
+        let args = (
+            &mut f.inverse,
+            &mut f.lower.values,
+            &mut f.upper.values,
+            &whole.values,
+            &whole.offsets,
+            &whole.diagonal,
+            &f.lower.starts,
+            f.lower.stride,
+            &f.upper.starts,
+            f.upper.stride,
+            n,
+        );
+        // SAFETY: the arguments match, and both triangles were made for these rows.
+        unsafe { stream.launch(&k.split, Grid::covering(n, BLOCK), args)? };
         if let Some(helper) = &mut self.helper {
-            helper.better = Some(Better::Lu(Box::new(factors)));
+            helper.better = Some(Better::Lu(f));
         }
         Ok(())
     }
@@ -475,7 +843,8 @@ impl<'s, T: Real> Sparse<'s, T> {
     ///
     /// The preparation is on the CPU and can take longer than solving, so keep the matrix
     /// for further solutions. On the GPU, it needs roughly 2 times the
-    /// memory of an `f64` matrix, or 3 times that of an `f32` one.
+    /// memory of an `f64` matrix, or 3 times that of an `f32` one. It also keeps some main
+    /// memory for [`refresh`](Self::refresh), about 2 to 3 times that of the matrix.
     ///
     /// Returns [`Error::InvalidSystem`] if not all of the diagonal is positive.
     ///
@@ -488,7 +857,31 @@ impl<'s, T: Real> Sparse<'s, T> {
             )));
         };
         helper.better = None;
-        if !self.positive {
+        let values = self.multigrid_values()?;
+        let offsets = stream.read(&self.offsets)?;
+        let a = Csr {
+            cols,
+            offsets: offsets.into_iter().map(|o| o as usize).collect(),
+            columns: stream.read(&self.columns)?,
+            values,
+        };
+        let mut setup = multigrid::levels(a);
+        let mut levels = Vec::new();
+        for from in &mut setup {
+            levels.push(Level::new(stream, from)?);
+            from.forget();
+        }
+        if let Some(helper) = &mut self.helper {
+            helper.better = Some(Better::Multigrid { levels, setup });
+        }
+        Ok(())
+    }
+
+    /// The current values, if multigrid can use them.
+    fn multigrid_values(&mut self) -> Result<Vec<f64>> {
+        let stream = self.stream;
+        let helper = self.helper.as_mut().expect("the matrix is square");
+        if !helper.is_positive(stream)? {
             return Err(invalid(
                 "multigrid: all of the diagonal has to be positive".into(),
             ));
@@ -497,127 +890,7 @@ impl<'s, T: Real> Sparse<'s, T> {
         if !values.iter().all(|v| v.get().is_finite()) {
             return Err(invalid("multigrid: an element is not finite".into()));
         }
-        let offsets = stream.read(&self.offsets)?;
-        let a = Csr {
-            cols,
-            offsets: offsets.into_iter().map(|o| o as usize).collect(),
-            columns: stream.read(&self.columns)?,
-            values: values.into_iter().map(T::get).collect(),
-        };
-        let upload = |a: &Csr| {
-            let parts: Vec<_> = a.offsets.windows(2).map(|r| r[0]..r[1]).collect();
-            let values: Vec<f32> = a.values.iter().map(|&v| v as f32).collect();
-            Rows::new(stream, &[0, a.rows() as u32], &parts, &a.columns, &values)
-        };
-        let level = |l: multigrid::Level| {
-            let n = l.a.rows();
-            let weights: Vec<f32> = l.weights.iter().map(|&w| w as f32).collect();
-            Ok(Level {
-                n: n as u32,
-                a: upload(&l.a)?,
-                weights: Buffer::from_slice(stream, &weights)?,
-                b: Buffer::zeroed(stream, n)?,
-                x: Buffer::zeroed(stream, n)?,
-                y: Buffer::zeroed(stream, n)?,
-                next: match &l.next {
-                    Next::Coarser { down, up } => Next::Coarser {
-                        down: upload(down)?,
-                        up: upload(up)?,
-                    },
-                    Next::Inverse(inverse) => Next::Inverse(upload(inverse)?),
-                    Next::Nothing => Next::Nothing,
-                },
-            })
-        };
-        let levels = multigrid::levels(a).into_iter().map(level);
-        helper.better = Some(Better::Multigrid(levels.collect::<Result<_>>()?));
-        Ok(())
-    }
-
-    /// The values of both factors, for a square matrix with ascending columns and a full
-    /// diagonal. The inner error is the first row with a 0 on the diagonal.
-    fn factor(
-        &self,
-        offsets: &[i32],
-        columns: &[i32],
-        values: &[T],
-    ) -> Result<std::result::Result<Vec<T>, usize>> {
-        /// Destroys these, after waiting for what uses them.
-        struct Info<'a> {
-            stream: &'a Stream,
-            matrix: hs::hipsparseMatDescr_t,
-            info: hs::csrilu02Info_t,
-        }
-        impl Drop for Info<'_> {
-            fn drop(&mut self) {
-                let _ = self.stream.synchronize();
-                let _ = self.stream.device().with_current(|| {
-                    // SAFETY: created by hipSPARSE and destroyed once.
-                    unsafe {
-                        if !self.info.is_null() {
-                            let code = hs::hipsparseDestroyCsrilu02Info(self.info);
-                            check_sparse("hipsparseDestroyCsrilu02Info", code)?;
-                        }
-                        if !self.matrix.is_null() {
-                            let code = hs::hipsparseDestroyMatDescr(self.matrix);
-                            check_sparse("hipsparseDestroyMatDescr", code)?;
-                        }
-                    }
-                    Ok::<_, Error>(())
-                });
-            }
-        }
-        let (stream, handle) = (self.stream, self.handle);
-        let device = stream.device();
-        let (n, len) = (self.shape[0] as i32, self.len as i32);
-        let offsets = Buffer::from_slice(stream, offsets)?;
-        let columns = Buffer::from_slice(stream, columns)?;
-        let result = Buffer::from_slice(stream, values)?;
-        let (offsets, columns) = (&offsets, &columns);
-        let (offsets, columns) = (offsets.raw().cast_const(), columns.raw().cast_const());
-        let values = result.raw();
-        let mut size = 0;
-        // Dropped before the workspace, which is declared first.
-        let mut work;
-        let mut all = Info {
-            stream,
-            matrix: null_mut(),
-            info: null_mut(),
-        };
-        // SAFETY of all calls: valid destinations, a valid matrix with ascending columns and
-        // a full diagonal on this device, and a workspace of the size that was asked for.
-        device.with_current(|| unsafe {
-            let code = hs::hipsparseCreateMatDescr(&mut all.matrix);
-            check_sparse("hipsparseCreateMatDescr", code)?;
-            let code = hs::hipsparseCreateCsrilu02Info(&mut all.info);
-            check_sparse("hipsparseCreateCsrilu02Info", code)?;
-            let code = T::ilu_size(
-                handle, n, len, all.matrix, values, offsets, columns, all.info, &mut size,
-            );
-            check_sparse("hipsparseXcsrilu02_bufferSize", code)
-        })?;
-        work = Buffer::<u8>::zeroed(stream, size as usize)?;
-        let to = work.as_mut_ptr().cast();
-        let mut zero = -1;
-        let code = device.with_current(|| unsafe {
-            let policy = hs::hipsparseSolvePolicy_t::HIPSPARSE_SOLVE_POLICY_USE_LEVEL;
-            let code = T::ilu_analysis(
-                handle, n, len, all.matrix, values, offsets, columns, all.info, policy, to,
-            );
-            check_sparse("hipsparseXcsrilu02_analysis", code)?;
-            let code = T::ilu(
-                handle, n, len, all.matrix, values, offsets, columns, all.info, policy, to,
-            );
-            check_sparse("hipsparseXcsrilu02", code)?;
-            Ok::<_, Error>(hs::hipsparseXcsrilu02_zeroPivot(
-                handle, all.info, &mut zero,
-            ))
-        })?;
-        if code == hs::hipsparseStatus_t::HIPSPARSE_STATUS_ZERO_PIVOT {
-            return Ok(Err(zero as usize));
-        }
-        check_sparse("hipsparseXcsrilu02_zeroPivot", code)?;
-        Ok(Ok(stream.read(&result)?))
+        Ok(values.into_iter().map(T::get).collect())
     }
 
     /// Queues `y = alpha * a * x + beta * y`, and returns without waiting for it. If
@@ -886,12 +1159,12 @@ pub fn conjugate_gradient<T: Real>(
     let what = "conjugate_gradient";
     solve(what, a, b, x, tolerance, |a, helper, size, w, x| {
         let indefinite = || invalid(format!("{what}: the matrix is not positive definite"));
-        if !a.positive {
+        let (stream, n) = (w.stream, b.len());
+        if !helper.is_positive(stream)? {
             return Err(indefinite());
         }
-        let (stream, n) = (w.stream, b.len());
         let [mut r, mut p, mut q] = vectors(stream, n)?;
-        let Helper { scale, better } = helper;
+        let Helper { scale, better, .. } = helper;
         // Only `better` needs this.
         let mut z = Buffer::zeroed(stream, if better.is_some() { n } else { 0 })?;
         let one = T::new(1.0);
@@ -978,7 +1251,7 @@ pub fn bicgstab<T: Real>(
     solve("bicgstab", a, b, x, tolerance, |a, helper, size, w, x| {
         let (stream, n) = (w.stream, b.len());
         let [mut r, mut r0, mut p, mut y, mut v, mut z, mut t, mut best] = vectors(stream, n)?;
-        let Helper { scale, better } = helper;
+        let Helper { scale, better, .. } = helper;
         let (one, zero) = (T::new(1.0), T::new(0.0));
         let mut steps = 0;
         // The residual of `best`.
@@ -1060,7 +1333,7 @@ fn solve<T: Real>(
     tolerance: f64,
     run: impl FnOnce(
         &mut Sparse<'_, T>,
-        &mut Helper<T>,
+        &mut Helper<'_, T>,
         f64,
         &mut Work<'_>,
         &mut Buffer<T>,
@@ -1082,12 +1355,10 @@ fn solve<T: Real>(
     }
     b.memory().use_on(stream)?;
     x.memory().use_on(stream)?;
-    if a.kernels.is_none() {
-        a.kernels = Some(Kernels::new::<T>(stream)?);
-    }
+    let kernels = a.kernels()?;
     let mut work = Work {
         stream,
-        kernels: a.kernels.clone().expect("made above"),
+        kernels,
         n: rows as u32,
         sums: Buffer::zeroed(stream, 2 * MOST_BLOCKS)?,
         state: Buffer::zeroed(stream, 1)?,
@@ -1158,6 +1429,7 @@ kernels! {
     bi_start finish_alpha half_step stabilize finish_stabilize full_step finish_full_step turn
     lower upper finish_residual finish_beta direction_lu
     enter leave first_smooth smooth remaining times add_times
+    invert_diagonal gather split
 }
 
 /// Like in `sparse.hip`.
@@ -1261,7 +1533,7 @@ impl Work<'_> {
     /// Both must have `n` elements and be usable on this stream.
     unsafe fn apply<T: Real>(
         &self,
-        better: &mut Better<T>,
+        better: &mut Better<'_, T>,
         r: &Buffer<T>,
         z: &mut Buffer<T>,
     ) -> Result<()> {
@@ -1269,7 +1541,7 @@ impl Work<'_> {
         unsafe {
             match better {
                 Better::Lu(factors) => self.solve_lu(factors, r, z),
-                Better::Multigrid(levels) => self.cycle(levels, r, z),
+                Better::Multigrid { levels, .. } => self.cycle(levels, r, z),
             }
         }
     }
@@ -1339,7 +1611,7 @@ impl Work<'_> {
     /// The vectors must be usable on this stream.
     unsafe fn solve_lu<T: Real>(
         &self,
-        f: &mut Factors<T>,
+        f: &mut Factors<'_, T>,
         r: &Buffer<T>,
         z: &mut Buffer<T>,
     ) -> Result<()> {

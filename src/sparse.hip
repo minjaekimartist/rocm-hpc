@@ -358,3 +358,31 @@ extern "C" __global__ void add_times(float* y, const float* x, MATRIX, unsigned 
     MY_ROW(i);
     y[i] += row_times(starts, lengths, columns, values, stride, i, x);
 }
+
+// After new values.
+
+// `at` has the place of each diagonal element, or -1. Sets `bad` if one is not positive.
+extern "C" __global__ void invert_diagonal(T* scale, int* bad, const int* at, const T* values, unsigned n) {
+    MY_ROW(i);
+    T d = at[i] < 0 ? (T)0 : values[at[i]];
+    scale[i] = d == 0 ? (T)1 : (T)1 / d;
+    if (!(d > 0)) *bad = 1;
+}
+
+extern "C" __global__ void gather(T* to, const T* from, const int* source, unsigned n) {
+    MY_ROW(i);
+    to[i] = from[source[i]];
+}
+
+// Takes the factors apart, which come as one matrix, stored row by row.
+extern "C" __global__ void split(T* inverse, T* lower, T* upper, const T* values, const int* offsets,
+                                 const int* diagonal, const unsigned* lower_starts, unsigned lower_stride,
+                                 const unsigned* upper_starts, unsigned upper_stride, unsigned n) {
+    MY_ROW(i);
+    int d = diagonal[i];
+    inverse[i] = (T)1 / values[d];
+    size_t to = lower_starts[i];
+    for (int k = offsets[i]; k < d; k++, to += lower_stride) lower[to] = values[k];
+    to = upper_starts[i];
+    for (int k = d + 1, end = offsets[i + 1]; k < end; k++, to += upper_stride) upper[to] = values[k];
+}

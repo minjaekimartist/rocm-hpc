@@ -62,6 +62,11 @@ impl Csr {
         self.offsets.len() - 1
     }
 
+    /// Where the elements of each row are.
+    pub fn parts(&self) -> Vec<Range<usize>> {
+        self.offsets.windows(2).map(|r| r[0]..r[1]).collect()
+    }
+
     pub fn row(&self, r: usize) -> impl Iterator<Item = (usize, f64)> {
         let row = self.offsets[r]..self.offsets[r + 1];
         let columns = self.columns[row.clone()].iter().map(|&c| c as usize);
@@ -127,6 +132,39 @@ impl Csr {
                 to.end_row();
             }
         })
+    }
+
+    /// Computes the values of `down * a * up` again, where this has its elements in place.
+    fn set_product(&mut self, down: &Csr, a: &Csr, up: &Csr) {
+        let (rows, cols) = (self.rows(), self.cols);
+        self.values = vec![0.0; self.columns.len()];
+        let each = rows.div_ceil(threads()).max(64);
+        let (offsets, columns) = (&self.offsets, &self.columns);
+        let mut pieces = Vec::new();
+        let mut rest = &mut self.values[..];
+        for start in (0..rows).step_by(each) {
+            let rows = start..rows.min(start + each);
+            let (piece, others) = rest.split_at_mut(offsets[rows.end] - offsets[start]);
+            pieces.push((rows, piece));
+            rest = others;
+        }
+        in_parallel(pieces, |(rows, values)| {
+            // Where the element of each column is in the current row.
+            let mut at = vec![0; cols];
+            let before = offsets[rows.start];
+            for r in rows {
+                for k in offsets[r]..offsets[r + 1] {
+                    at[columns[k] as usize] = k - before;
+                }
+                for (i, d) in down.row(r) {
+                    for (j, v) in a.row(i) {
+                        for (c, u) in up.row(j) {
+                            values[at[c]] += d * v * u;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn transposed(&self) -> Csr {
@@ -216,11 +254,46 @@ impl Part {
     }
 }
 
+impl Level {
+    /// Frees the values that `refresh` computes again.
+    pub fn forget(&mut self) {
+        self.a.values = Vec::new();
+        self.weights = Vec::new();
+    }
+}
+
+/// The GPU uses `f32` here, so avoid extreme values. The solvers do not mind a factor.
+fn without_extremes(values: &mut [f64]) {
+    let largest = values.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+    values.iter_mut().for_each(|v| *v /= largest);
+}
+
+/// Computes everything for new values of the first matrix, except for the way between
+/// levels. Returns false if that does not work.
+pub(super) fn refresh(levels: &mut [Level], mut values: Vec<f64>) -> bool {
+    without_extremes(&mut values);
+    levels[0].a.values = values;
+    for i in 0..levels.len() {
+        let (level, rest) = levels[i..].split_first_mut().expect("not empty");
+        level.weights = weights(&level.a);
+        match &mut level.next {
+            Next::Coarser { down, up } => rest[0].a.set_product(down, &level.a, up),
+            Next::Inverse(inverse) => match level.a.inverse() {
+                Some(new) => *inverse = new,
+                None => return false,
+            },
+            Next::Nothing => {}
+        }
+        if !level.weights.iter().all(|w| w.is_finite()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The hierarchy for a square matrix with a positive diagonal.
 pub(super) fn levels(mut a: Csr) -> Vec<Level> {
-    // The GPU uses `f32` here, so avoid extreme values. The solvers do not mind a factor.
-    let largest = a.values.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
-    a.values.iter_mut().for_each(|v| *v /= largest);
+    without_extremes(&mut a.values);
     let mut levels = Vec::new();
     loop {
         let weights = weights(&a);
@@ -415,6 +488,32 @@ mod tests {
                     &dense(&pair[1].a)
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn refreshing_matches_a_new_hierarchy() {
+        let mut old = levels(plate(70, 0.01));
+        let new = levels(plate(70, 0.01));
+        // Twice the values change nothing, since the largest becomes 1.
+        old.iter_mut().for_each(Level::forget);
+        let twice = plate(70, 0.01).values.iter().map(|v| 2.0 * v).collect();
+        assert!(refresh(&mut old, twice));
+        for (old, new) in old.iter().zip(&new) {
+            let close = |a: &[f64], b: &[f64]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12)
+            };
+            assert!(close(&old.a.values, &new.a.values) && close(&old.weights, &new.weights));
+        }
+        // Others give the product of the new matrix with the old way between levels.
+        let other = plate(70, 0.3);
+        assert!(refresh(&mut old, other.values));
+        for pair in old.windows(2).filter(|p| p[0].a.rows() < 1000) {
+            let Next::Coarser { down, up } = &pair[0].next else {
+                panic!("not the last level");
+            };
+            let product = times(&dense(down), &times(&dense(&pair[0].a), &dense(up)));
+            assert!(same(&product, &dense(&pair[1].a)));
         }
     }
 

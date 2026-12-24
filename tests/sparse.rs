@@ -894,3 +894,209 @@ fn multigrid_can_fail() {
         "{end:?}"
     );
 }
+
+/// The arrays for `from_csr`, for elements at different places.
+fn csr<T: Num>(rows: usize, a: &Triplets<T>) -> (Vec<i32>, Vec<i32>, Vec<T>) {
+    let mut a = a.clone();
+    a.sort_by_key(|e| (e.0, e.1));
+    let mut offsets = vec![0; rows + 1];
+    a.iter().for_each(|e| offsets[e.0 + 1] += 1);
+    (0..rows).for_each(|r| offsets[r + 1] += offsets[r]);
+    let columns = a.iter().map(|e| e.1 as i32).collect();
+    (offsets, columns, a.iter().map(|e| e.2).collect())
+}
+
+/// After new values, everything has to be exactly like for a new matrix.
+fn new_values<T: Num>() {
+    let s = stream();
+    let mut random = Random(77);
+    for (rows, cols, per_row) in [(1, 1, 1), (40, 70, 3), (900, 900, 5), (3000, 20, 2)] {
+        let mut a: Triplets<T> = (0..rows)
+            .flat_map(|r| (0..per_row).map(move |k| (r, (r * 13 + k * k * 7) % cols)))
+            .map(|(r, c)| (r, c, T::of(1.0)))
+            .collect();
+        a.sort_by_key(|e| (e.0, e.1));
+        a.dedup_by_key(|e| (e.0, e.1));
+        let (offsets, columns, old) = csr(rows, &a);
+        let mut m = Sparse::from_csr(&s, cols, &offsets, &columns, &old).unwrap();
+        let x = Buffer::from_slice(&s, &random.vector::<T>(cols)).unwrap();
+        let y = Buffer::from_slice(&s, &random.vector::<T>(rows)).unwrap();
+        let products = |m: &mut Sparse<'_, T>| {
+            let mut ax = Buffer::zeroed(&s, rows).unwrap();
+            m.multiply(T::of(1.0), &x, T::of(0.0), &mut ax).unwrap();
+            let mut ay = Buffer::zeroed(&s, cols).unwrap();
+            m.multiply_transposed(T::of(1.0), &y, T::of(0.0), &mut ay)
+                .unwrap();
+            (s.read(&ax).unwrap(), s.read(&ay).unwrap())
+        };
+        products(&mut m); // so that there is something to keep
+        for way in 0..3 {
+            let values = random.vector::<T>(old.len());
+            let mut new = Sparse::from_csr(&s, cols, &offsets, &columns, &values).unwrap();
+            match way {
+                0 => m.set_values(&values).unwrap(),
+                1 => {
+                    let values = Buffer::from_slice(&s, &values).unwrap();
+                    m.set_values_from(&values).unwrap();
+                }
+                _ => {
+                    // In two parts for each place, backwards.
+                    let half = |v: &T| T::of(v.f64() / 2.0);
+                    let halves = a.iter().zip(&values).map(|(e, v)| (e.0, e.1, half(v)));
+                    let halves: Triplets<T> = halves.clone().chain(halves).rev().collect();
+                    m.set_triplets(&halves).unwrap();
+                }
+            }
+            let (got, expected) = (products(&mut m), products(&mut new));
+            assert_eq!(got.0, expected.0, "{rows}x{cols}, {way}");
+            for (g, e) in got.1.iter().zip(&expected.1) {
+                // The order of additions can differ for the transpose.
+                let error = (g.f64() - e.f64()).abs();
+                assert!(error < 1e4 * <T as Num>::EPS, "{rows}x{cols}, {way}");
+            }
+        }
+    }
+}
+
+#[test]
+fn new_values_f32() {
+    new_values::<f32>();
+}
+
+#[test]
+fn new_values_f64() {
+    new_values::<f64>();
+}
+
+#[test]
+fn refreshing_works() {
+    let s = stream();
+    let (n, size) = (20, 20 * 20 * 20);
+    let b = Random(3).vector::<f64>(size);
+    let gb = Buffer::from_slice(&s, &b).unwrap();
+    let run = |m: &mut Sparse<'_, f64>, solver: Solver<f64>| {
+        let mut x = Buffer::zeroed(&s, size).unwrap();
+        let end = solver(m, &gb, &mut x, 1e-10, 500).unwrap();
+        assert!(end.converged, "{end:?}");
+        (end.steps, s.read(&x).unwrap())
+    };
+    type Setup = fn(&mut Sparse<'_, f64>) -> hpc::Result<()>;
+    let setups: [(&str, Setup); 4] = [
+        ("diagonal", |_| Ok(())),
+        ("original", |m| m.incomplete_lu(Order::Original)),
+        ("colored", |m| m.incomplete_lu(Order::Colored)),
+        ("multigrid", |m| m.multigrid()),
+    ];
+    // The same places each, with other values.
+    let pairs: [(_, _, Solver<f64>); 2] = [
+        (heat(n, false), heat(n, true), conjugate_gradient),
+        (upright_flow(n), heat(n, true), bicgstab),
+    ];
+    for (case, (old, new, solver)) in pairs.into_iter().enumerate() {
+        let ((offsets, columns, old), new) = (csr(size, &old), csr(size, &new).2);
+        for (name, setup) in setups {
+            let mut fresh = Sparse::from_csr(&s, size, &offsets, &columns, &new).unwrap();
+            setup(&mut fresh).unwrap();
+            let expected = run(&mut fresh, solver);
+            let mut m = Sparse::from_csr(&s, size, &offsets, &columns, &old).unwrap();
+            setup(&mut m).unwrap();
+            let before = run(&mut m, solver);
+            for round in 0..2 {
+                m.set_values(&new).unwrap();
+                m.refresh().unwrap();
+                let got = run(&mut m, solver); // converges in any case
+                if name == "multigrid" {
+                    // This keeps something from the old values, which are very different
+                    // here, so only a new setup is as good. See below for smaller changes.
+                    m.multigrid().unwrap();
+                    assert!(run(&mut m, solver) == expected, "{case}, {round}");
+                    m.set_values(&old).unwrap();
+                    m.multigrid().unwrap();
+                } else {
+                    assert!(
+                        got == expected,
+                        "{case}, {name}, {round}: {}, {}",
+                        got.0,
+                        expected.0
+                    );
+                }
+                m.set_values(&old).unwrap();
+                m.refresh().unwrap();
+                assert!(
+                    run(&mut m, solver) == before,
+                    "{case}, {name}, {round}: back again"
+                );
+            }
+            // Up to 3 times the old values, different from place to place.
+            let mixed: Vec<f64> = old.iter().zip(&new).map(|(o, n)| o + 0.002 * n).collect();
+            m.set_values(&mixed).unwrap();
+            m.refresh().unwrap();
+            let refreshed = run(&mut m, solver).0;
+            setup(&mut m).unwrap();
+            let again = run(&mut m, solver).0;
+            assert!(
+                refreshed <= again + again / 4,
+                "{case}, {name}: {refreshed}, {again}"
+            );
+            m.set_values(&old).unwrap();
+            m.refresh().unwrap();
+            // It also has to work without refreshing, if little changes.
+            let near: Vec<f64> = old.iter().map(|v| v * 1.01).collect();
+            m.set_values(&near).unwrap();
+            assert!(run(&mut m, solver).0 <= before.0 + 2, "{case}, {name}");
+        }
+    }
+}
+
+#[test]
+fn new_values_can_be_wrong() {
+    let s = stream();
+    let good = [2.0, -1.0, -1.0, 2.0];
+    let mut m = Sparse::from_csr(&s, 2, &[0, 2, 4], &[0, 1, 0, 1], &good).unwrap();
+    let mut thin = Sparse::from_triplets(&s, 2, 2, &[(0, 0, 1.0), (1, 1, 1.0)]).unwrap();
+    let fails = |r: hpc::Result<()>, part: &str| match r {
+        Err(Error::InvalidSystem(why)) => assert!(why.contains(part), "{why}"),
+        r => panic!("expected an error about {part:?}, got {r:?}"),
+    };
+    fails(m.set_values(&[1.0; 3]), "4 elements");
+    fails(m.set_values_from(&m2(&s)), "4 elements");
+    fails(thin.set_triplets(&[(0, 0, 5.0), (0, 1, 1.0)]), "(0, 1)");
+    fails(thin.set_triplets(&[(2, 0, 5.0)]), "(2, 0)");
+
+    let b = Buffer::from_slice(&s, &[0.0, 3.0]).unwrap();
+    let solve = |m: &mut Sparse<'_, f64>, solver: Solver<f64>| {
+        let mut x = m2(&s);
+        solver(m, &b, &mut x, 1e-9, 20).map(|end| (end.converged, s.read(&x).unwrap()))
+    };
+    let right = |m: &mut Sparse<'_, f64>| {
+        let (converged, x) = solve(m, conjugate_gradient).unwrap();
+        assert!(
+            converged && (x[0] - 1.0).abs() < 1e-8 && (x[1] - 2.0).abs() < 1e-8,
+            "{x:?}"
+        );
+    };
+    right(&mut m); // nothing changed
+    let negative = good.map(|v| -v);
+    m.multigrid().unwrap();
+    m.set_values(&negative).unwrap();
+    fails(
+        solve(&mut m, conjugate_gradient).map(|_| ()),
+        "positive definite",
+    );
+    fails(m.refresh(), "positive");
+    m.refresh().unwrap(); // nothing is left to refresh
+    assert!(solve(&mut m, bicgstab).unwrap().0);
+    m.set_values(&good).unwrap();
+    right(&mut m);
+    m.multigrid().unwrap();
+    m.set_values(&[2.0, -1.0, -1.0, f64::INFINITY]).unwrap();
+    fails(m.refresh(), "finite");
+    for order in ORDERS {
+        m.set_values(&good).unwrap();
+        m.incomplete_lu(order).unwrap();
+        m.set_values(&[1.0; 4]).unwrap();
+        fails(m.refresh(), "becomes 0");
+        m.set_values(&good).unwrap();
+        right(&mut m);
+    }
+}
