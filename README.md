@@ -1,8 +1,9 @@
 # hpc
 
 Rust library for computing on AMD GPUs, for HPC and machine learning. It has safe types
-for GPU memory and streams, runs your own kernels, and wraps AMD's libraries for matrix
-products and neural networks.
+for GPU memory and streams, runs your own kernels, and covers dense and sparse linear
+algebra, Fourier transforms, random numbers and neural networks, mostly through AMD's
+libraries.
 
 ```rust
 use hpc::{Buffer, Device, Grid, Module, Stream};
@@ -88,6 +89,76 @@ fn main() -> hpc::Result<()> {
 }
 ```
 
+### Linear systems
+
+`solver` works on the same matrices, and overwrites them:
+
+```rust
+use hpc::{Buffer, Device, Stream, blas::{Blas, MatMut}, solver::Lu};
+
+fn main() -> hpc::Result<()> {
+    let stream = Stream::new(Device::first_discrete()?)?;
+    let mut blas = Blas::new(&stream)?;
+
+    let mut a = Buffer::from_slice(&stream, &[2.0f64, 1.0, 1.0, 3.0])?; // [2 1; 1 3]
+    let mut b = Buffer::from_slice(&stream, &[4.0f64, 7.0])?;
+    let lu = Lu::new(&mut blas, MatMut::new(&mut a, 2, 2)?)?;
+    lu.solve(&mut blas, MatMut::new(&mut b, 2, 1)?)?;
+    let x = stream.read(&b)?;
+    assert!((x[0] - 1.0).abs() < 1e-12 && (x[1] - 2.0).abs() < 1e-12);
+    Ok(())
+}
+```
+
+### Sparse matrices
+
+These only store the elements that are not zero, so systems can have millions of unknowns.
+They are solved step by step, up to the error you ask for:
+
+```rust
+use hpc::{Buffer, Device, Stream, sparse::{Sparse, conjugate_gradient}};
+
+fn main() -> hpc::Result<()> {
+    let stream = Stream::new(Device::first_discrete()?)?;
+
+    // Heat in a rod: each point is connected to its neighbors.
+    let n = 1000;
+    let mut elements = Vec::new();
+    for i in 0..n {
+        elements.push((i, i, 2.0f64));
+        if i > 0 {
+            elements.push((i, i - 1, -1.0));
+            elements.push((i - 1, i, -1.0));
+        }
+    }
+    let mut a = Sparse::from_triplets(&stream, n, n, &elements)?;
+    a.multigrid()?; // optional
+    let b = Buffer::from_slice(&stream, &vec![1.0; n])?;
+    let mut x = Buffer::zeroed(&stream, n)?;
+    let end = conjugate_gradient(&mut a, &b, &mut x, 1e-8, 100)?;
+    assert!(end.converged);
+    Ok(())
+}
+```
+
+Which solver to use:
+
+| Matrix | Solver |
+|---|---|
+| Symmetric positive definite, such as heat, diffusion or stiffness | `conjugate_gradient` |
+| Any other square one, such as flow | `bicgstab`, and `gmres` if that fails |
+| Small, or nothing else works | `to_dense`, and then `solver::Lu` |
+
+What to prepare the matrix with, if the solver takes too many steps:
+
+| | Good for | Not for |
+|---|---|---|
+| `multigrid` | Heat, diffusion, pressure, electric fields | Diagonals with both signs |
+| `incomplete_lu` | Strong flow | More than about 30 elements in each row |
+
+Both take time to set up, so for a single easy system, neither may be faster. Always check
+`converged`.
+
 ### Neural networks
 
 Tensors are stored **row by row**, images as `[batch, channels, height, width]`.
@@ -118,6 +189,9 @@ fn main() -> hpc::Result<()> {
   Dropping a plain `Buffer` waits for the GPU, so take buffers from a `Pool` in hot loops.
 - **Only launching your own kernels is `unsafe`** among the everyday functions, because
   Rust cannot check them. Wrong sizes or shapes elsewhere return an `Error`.
+- **Mistakes in ROCm 7.1 are avoided** where we found them, such as wrong Cholesky factors on
+  a busy GPU. This only helps if you use the safe modules, not `hpc::sys`. The details are in
+  [`bugs`](bugs).
 - **The first call is slow.** rocBLAS and MIOpen load or compile kernels then. MIOpen
   keeps them on disk, and so do `nn` and `sparse`, in `~/.cache/hpc`. `HPC_CACHE_DIR`
   sets another directory, or turns this off if it is empty. For `fft`, set
@@ -163,6 +237,17 @@ Measured on one MI100, for products of two 8192×8192 matrices:
 | `bf16` | 79 |
 | `f32` | 43 |
 | `f64` | 9.2 |
+
+Other operations, on the same card:
+
+| Operation | Time |
+|---|---|
+| LU factorization, 8192×8192, `f64` | 221 ms |
+| Eigenvectors of a symmetric matrix, 4096×4096, `f64` | 592 ms |
+| Fourier transform, 512×512×512, `Complex<f32>`, in place | 12 ms |
+| Sparse matrix times vector, 3D grid with 8 million unknowns, `f64` | 0.9 ms |
+| Solving that system to an error of 1e-8 with multigrid | 116 ms |
+| Setting up multigrid for it, once for each matrix | 1,571 ms |
 
 ## Development
 
