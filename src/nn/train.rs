@@ -35,10 +35,9 @@ impl<T: Element> Param<T> {
     /// Copies the initial values to the GPU.
     pub fn new(stream: &Stream, values: &[f32]) -> Result<Self> {
         Shape::new(&[values.len()], 0, values.len())?;
-        let rounded: Vec<T> = values.iter().map(|&v| T::round(v)).collect();
         let exact = (T::TYPE != f32::TYPE).then(|| Buffer::from_slice(stream, values));
         Ok(Param {
-            value: Buffer::from_slice(stream, &rounded)?,
+            value: Buffer::from_slice(stream, &from_f32::<T>(values))?,
             exact: exact.transpose()?,
             state: State::None,
         })
@@ -56,11 +55,7 @@ impl<T: Element> Param<T> {
     pub fn read(&self, stream: &Stream) -> Result<Vec<f32>> {
         match &self.exact {
             Some(exact) => stream.read(exact),
-            None => Ok(stream
-                .read(&self.value)?
-                .into_iter()
-                .map(T::to_f32)
-                .collect()),
+            None => Ok(to_f32(stream.read(&self.value)?)),
         }
     }
 

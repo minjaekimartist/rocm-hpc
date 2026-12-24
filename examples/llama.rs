@@ -33,8 +33,8 @@
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    Activation, Attention, Element, KvCache, Nn, RotaryScaling, TensorFile, TensorMut, TensorRef,
-    bf16, f16,
+    self, Activation, Attention, Element, KvCache, Nn, RotaryScaling, TensorFile, TensorMut,
+    TensorRef, bf16, f16,
 };
 use hpc::{Buffer, Device, Stream};
 use minijinja::{Environment, context, syntax::SyntaxConfig, value::Serde};
@@ -62,7 +62,7 @@ const ANSWER: usize = 512;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The types all parts need.
-trait Number: Element + Scalar<Factor = f32> + Into<f32> {}
+trait Number: Element + Scalar<Factor = f32> {}
 impl Number for f32 {}
 impl Number for f16 {}
 impl Number for bf16 {}
@@ -512,7 +512,7 @@ impl<'s, T: Number> Model<'s, T> {
         linear(&mut self.blas, head, shape, &self.mixed, texts, 0.0, y)?;
         let mut scores = self.stream.read(&self.scores)?;
         scores.truncate(texts * c.vocab);
-        Ok(scores.into_iter().map(Into::into).collect())
+        Ok(nn::to_f32(scores))
     }
 }
 

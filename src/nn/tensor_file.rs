@@ -104,13 +104,14 @@ impl TensorFile {
         }
         // In pieces, to not have all of it twice.
         let mut piece = vec![S::zeroed(); count.min(1 << 16)];
+        let mut wide = vec![0.0; piece.len()];
         for (i, values) in values.chunks_mut(1 << 16).enumerate() {
             let piece = &mut piece[..values.len()];
             let at = from + ((i << 16) * size_of::<S>()) as u64;
             fill(bytemuck::cast_slice_mut(piece), at)?;
-            for (to, from) in values.iter_mut().zip(piece) {
-                *to = T::round(from.to_f32());
-            }
+            let wide = &mut wide[..values.len()];
+            S::widen(piece, wide);
+            T::round(wide, values);
         }
         Ok(values)
     }

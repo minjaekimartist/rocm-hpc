@@ -22,8 +22,8 @@
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    Activation, Adam, Attention, AttentionState, Checkpoint, Element, KvCache, Mask, Nn, NormGrads,
-    Param, TensorMut, TensorRef, bf16,
+    self, Activation, Adam, Attention, AttentionState, Checkpoint, Element, KvCache, Mask, Nn,
+    NormGrads, Param, TensorMut, TensorRef, bf16,
 };
 use hpc::{Buffer, Device, Result, Stream};
 use std::{collections::BTreeSet, io::Write, path::Path, time::Instant};
@@ -49,8 +49,8 @@ struct Config {
 }
 
 /// The types all parts need.
-trait Number: Element + Scalar<Factor = f32> + Into<f32> {}
-impl<T: Element + Scalar<Factor = f32> + Into<f32>> Number for T {}
+trait Number: Element + Scalar<Factor = f32> {}
+impl<T: Element + Scalar<Factor = f32>> Number for T {}
 
 struct Gpu<'s> {
     stream: &'s Stream,
@@ -655,7 +655,7 @@ impl<'s, T: Number> Model<'s, T> {
         self.head
             .forward(gpu, &self.scratch.a, n, 0.0, &mut self.scores)?;
         let scores = gpu.stream.read(&self.scores)?;
-        let scores: Vec<f32> = scores.into_iter().map(Into::into).collect();
+        let scores = nn::to_f32(scores);
         Ok(scores.chunks(c.vocab).take(n).map(<[_]>::to_vec).collect())
     }
 }

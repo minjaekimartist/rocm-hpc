@@ -43,39 +43,75 @@ pub trait FullElement: Element {}
 impl FullElement for f32 {}
 impl FullElement for f16 {}
 
+/// How many values to convert at once. Few enough to stay in the cache of the CPU.
+const PIECE: usize = 4096;
+
+/// Converts values that were read from the GPU to full precision. Returns `f32` values
+/// as they are.
+///
+/// For [`f16`](struct@f16) this is much faster than converting one at a time, because
+/// it uses the vector instructions of the CPU.
+pub fn to_f32<T: Element>(values: Vec<T>) -> Vec<f32> {
+    if T::TYPE == <f32 as sealed::Sealed>::TYPE {
+        return bytemuck::cast_vec(values);
+    }
+    let mut all = Vec::with_capacity(values.len());
+    let mut wide = [0.0; PIECE];
+    for piece in values.chunks(PIECE) {
+        let wide = &mut wide[..piece.len()];
+        T::widen(piece, wide);
+        all.extend_from_slice(wide);
+    }
+    all
+}
+
+/// Rounds each value to the nearest one of another type, for example for a
+/// [`Buffer`]. Fast in the same way as [`to_f32`].
+pub fn from_f32<T: Element>(values: &[f32]) -> Vec<T> {
+    let mut all = Vec::with_capacity(values.len());
+    let mut rounded = [T::zeroed(); PIECE];
+    for piece in values.chunks(PIECE) {
+        let rounded = &mut rounded[..piece.len()];
+        T::round(piece, rounded);
+        all.extend_from_slice(rounded);
+    }
+    all
+}
+
 mod sealed {
     use super::{bf16, f16, mi::miopenDataType_t};
+    use half::slice::HalfFloatSliceExt;
     pub trait Sealed: Sized {
         const TYPE: miopenDataType_t;
-        /// To the nearest value of this type.
-        fn round(v: f32) -> Self;
-        fn to_f32(self) -> f32;
+        /// To the nearest values of this type. Both have the same length.
+        fn round(from: &[f32], to: &mut [Self]);
+        fn widen(from: &[Self], to: &mut [f32]);
     }
     impl Sealed for f32 {
         const TYPE: miopenDataType_t = miopenDataType_t::miopenFloat;
-        fn round(v: f32) -> Self {
-            v
+        fn round(from: &[f32], to: &mut [Self]) {
+            to.copy_from_slice(from);
         }
-        fn to_f32(self) -> f32 {
-            self
+        fn widen(from: &[Self], to: &mut [f32]) {
+            to.copy_from_slice(from);
         }
     }
     impl Sealed for f16 {
         const TYPE: miopenDataType_t = miopenDataType_t::miopenHalf;
-        fn round(v: f32) -> Self {
-            f16::from_f32(v)
+        fn round(from: &[f32], to: &mut [Self]) {
+            to.convert_from_f32_slice(from);
         }
-        fn to_f32(self) -> f32 {
-            f16::to_f32(self)
+        fn widen(from: &[Self], to: &mut [f32]) {
+            from.convert_to_f32_slice(to);
         }
     }
     impl Sealed for bf16 {
         const TYPE: miopenDataType_t = miopenDataType_t::miopenBFloat16;
-        fn round(v: f32) -> Self {
-            bf16::from_f32(v)
+        fn round(from: &[f32], to: &mut [Self]) {
+            to.convert_from_f32_slice(from);
         }
-        fn to_f32(self) -> f32 {
-            bf16::to_f32(self)
+        fn widen(from: &[Self], to: &mut [f32]) {
+            from.convert_to_f32_slice(to);
         }
     }
 }

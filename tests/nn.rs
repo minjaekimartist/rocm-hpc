@@ -724,8 +724,8 @@ fn misuse_is_an_error() {
 mod backward {
     use super::*;
     use hpc::nn::{
-        Adam, BatchNormTrain, Checkpoint, ConvGrads, GradMut, IGNORE, Mask, NormGrads, Param, Sgd,
-        TensorFile,
+        self, Adam, BatchNormTrain, Checkpoint, ConvGrads, GradMut, IGNORE, Mask, NormGrads, Param,
+        Sgd, TensorFile,
     };
 
     /// The gradient of `sum(dy * f(x))` with respect to `x`.
@@ -2161,6 +2161,36 @@ mod backward {
 
     each_type! {
         resume: resumes f32 f16 bf16;
+    }
+
+    /// In bulk, this uses other instructions than for single values.
+    #[test]
+    fn converts_like_single_values() {
+        // Every half precision number, in a length that is not a multiple of 8.
+        let bits = || (0..=u16::MAX).chain(0..3);
+        let same = |a: &[f32], b: &[f32]| {
+            let equal =
+                |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+            a.len() == b.len() && a.iter().zip(b).all(equal)
+        };
+        let half: Vec<f16> = bits().map(f16::from_bits).collect();
+        let brain: Vec<bf16> = bits().map(bf16::from_bits).collect();
+        let half_wide: Vec<f32> = half.iter().map(|x| x.to_f32()).collect();
+        let brain_wide: Vec<f32> = brain.iter().map(|x| x.to_f32()).collect();
+        assert!(same(&nn::to_f32(half), &half_wide));
+        assert!(same(&nn::to_f32(brain), &brain_wide));
+        assert!(same(&nn::to_f32(half_wide.clone()), &half_wide));
+
+        // Back, with values between two others, and exactly in the middle.
+        let mut values = [half_wide, brain_wide].concat();
+        let near = |x: &f32| [x.to_bits() ^ 0x1000, x.to_bits() ^ 0x8000, x.to_bits() ^ 1];
+        let more: Vec<f32> = values.iter().flat_map(near).map(f32::from_bits).collect();
+        values.extend(more);
+        let rounded: Vec<f32> = values.iter().map(|&x| f16::from_f32(x).to_f32()).collect();
+        assert!(same(&nn::to_f32(nn::from_f32::<f16>(&values)), &rounded));
+        let rounded: Vec<f32> = values.iter().map(|&x| bf16::from_f32(x).to_f32()).collect();
+        assert!(same(&nn::to_f32(nn::from_f32::<bf16>(&values)), &rounded));
+        assert!(same(&nn::from_f32::<f32>(&values), &values));
     }
 
     /// As other tools write them: with shapes, and in half precision.
