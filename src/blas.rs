@@ -13,7 +13,10 @@ use bytemuck::Pod;
 pub use half::{bf16, f16};
 use std::{
     collections::HashMap,
+    fmt::Display,
+    fs, io,
     marker::PhantomData,
+    path::Path,
     ptr::null_mut,
     time::{Duration, Instant},
 };
@@ -305,6 +308,9 @@ pub struct Blas<'s> {
     stream: &'s Stream,
     /// The kernels that [`tune`](Self::tune) found.
     tuned: HashMap<Product, i32>,
+    /// All results of `tune`, including those from a file, and those where nothing
+    /// was faster than rocBLAS's choice, which is kernel 0.
+    known: HashMap<Product, (i32, Tuned)>,
 }
 
 /// Everything that rocBLAS chooses a kernel by.
@@ -334,6 +340,48 @@ impl Product {
     }
 }
 
+/// The first line of files with results. Has the version of the format.
+const TUNING: &str = "hpc tuning 1";
+
+impl Product {
+    fn to_text(&self) -> String {
+        let [a, b] = self.transposed.map(u8::from);
+        let sizes = self.sizes.map(|n| n.to_string()).join(" ");
+        let [alpha, beta] = self.factors.map(u64::from_le_bytes);
+        format!("{} {a} {b} {sizes} {alpha} {beta}", self.ty)
+    }
+}
+
+/// The opposite of what `save_tuning` does for each result.
+fn parse_result(line: &str) -> Option<(Product, (i32, Tuned))> {
+    let mut words = line.split(' ');
+    let mut number = || words.next()?.parse::<i128>().ok();
+    let flag = |n| (n == 0 || n == 1).then_some(n == 1);
+    let ty = number()?.try_into().ok()?;
+    let transposed = [flag(number()?)?, flag(number()?)?];
+    let mut sizes = [0; 6];
+    for size in &mut sizes {
+        *size = number()?.try_into().ok()?;
+    }
+    let mut factor = || Some(u64::try_from(number()?).ok()?.to_le_bytes());
+    let factors = [factor()?, factor()?];
+    let kernel = number()?.try_into().ok()?;
+    let mut time = || Some(Duration::from_nanos(number()?.try_into().ok()?));
+    let (before, after) = (time()?, time()?);
+    let product = Product {
+        ty,
+        transposed,
+        sizes,
+        factors,
+    };
+    let result = (product, (kernel, Tuned { before, after }));
+    words.next().is_none().then_some(result)
+}
+
+fn tuning_error(path: &Path, e: impl Display) -> Error {
+    Error::Tuning(format!("{}: {e}", path.display()))
+}
+
 /// What [`Blas::tune`] achieved: how long the product takes on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tuned {
@@ -360,6 +408,7 @@ impl<'s> Blas<'s> {
                     raw,
                     stream,
                     tuned: HashMap::new(),
+                    known: HashMap::new(),
                 };
                 check_blas(
                     "rocblas_set_stream",
@@ -476,6 +525,9 @@ impl<'s> Blas<'s> {
     ///
     /// Nothing else should use the GPU meanwhile, or the times are wrong. This uses a
     /// beta feature of rocBLAS.
+    ///
+    /// To not repeat this in every run, use [`save_tuning`](Self::save_tuning) and
+    /// [`load_tuning`](Self::load_tuning). Products with a result are not tried again.
     pub fn tune<T: Scalar>(
         &mut self,
         alpha: T::Factor,
@@ -493,6 +545,8 @@ impl<'s> Blas<'s> {
             });
         }
         let stream = self.stream;
+        let product = Product::new(&g);
+        let known = self.known.get(&product).copied();
         let (before, best) = stream.device().with_current(|| {
             // SAFETY: as in `run`.
             let list = |list, count: &mut i32| unsafe {
@@ -504,6 +558,12 @@ impl<'s> Blas<'s> {
             let mut kernels = vec![0; count as usize];
             list(kernels.as_mut_ptr(), &mut count)?;
             kernels.truncate(count as usize);
+            // A file could name one that cannot compute this.
+            if let Some((kernel, t)) = known
+                && (kernel == 0 || kernels.contains(&kernel))
+            {
+                return Ok((t.before, (t.after, Some(kernel).filter(|&k| k != 0))));
+            }
             // Time for each of several runs in a row. `None` if a kernel does not work.
             let time = |kernel: Option<i32>, runs: u32| -> Result<Option<Duration>> {
                 stream.synchronize()?;
@@ -548,21 +608,94 @@ impl<'s> Blas<'s> {
             }
             Ok::<_, Error>((before, best))
         })?;
-        let product = Product::new(&g);
         // Smaller differences may be chance.
-        match best {
+        let (kernel, after) = match best {
             (after, Some(kernel)) if after < before.mul_f64(0.95) => {
-                self.tuned.insert(product, kernel);
-                Ok(Tuned { before, after })
+                self.tuned.insert(product.clone(), kernel);
+                (kernel, after)
             }
             _ => {
                 self.tuned.remove(&product);
-                Ok(Tuned {
-                    before,
-                    after: before,
-                })
+                (0, before)
             }
+        };
+        let result = Tuned { before, after };
+        self.known.insert(product, (kernel, result));
+        Ok(result)
+    }
+
+    /// Writes all results of [`tune`](Self::tune) to a file, including those that were
+    /// [loaded](Self::load_tuning). Replaces the file if there is one.
+    pub fn save_tuning(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let mut lines: Vec<String> = self
+            .known
+            .iter()
+            .map(|(product, (kernel, t))| {
+                let times = [t.before, t.after].map(|t| t.as_nanos());
+                format!("{} {kernel} {} {}\n", product.to_text(), times[0], times[1])
+            })
+            .collect();
+        lines.sort(); // the same file for the same results
+        let text = self.tuning_header()? + &lines.concat();
+        // Under another name first, so that nobody reads half of it.
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(format!(".{}.partial", std::process::id()));
+        fs::write(&partial, text)
+            .and_then(|()| fs::rename(&partial, path))
+            .map_err(|e| {
+                let _ = fs::remove_file(&partial);
+                tuning_error(path, e)
+            })
+    }
+
+    /// Reads results that [`save_tuning`](Self::save_tuning) wrote. Then,
+    /// [`tune`](Self::tune) takes almost no time for products that are in the file. It
+    /// still has to be called for each.
+    ///
+    /// Returns `false` if there is no file, or if it is for another version of rocBLAS
+    /// or another type of GPU, where the results do not apply.
+    pub fn load_tuning(&mut self, path: impl AsRef<Path>) -> Result<bool> {
+        let path = path.as_ref();
+        let text = match fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            text => text.map_err(|e| tuning_error(path, e))?,
+        };
+        if !text.starts_with(TUNING) {
+            return Err(tuning_error(path, "not a file of `save_tuning`"));
         }
+        let Some(lines) = text.strip_prefix(&self.tuning_header()?) else {
+            return Ok(false);
+        };
+        let results = lines.lines().map(|line| {
+            let result = parse_result(line);
+            result.ok_or_else(|| tuning_error(path, format!("cannot read `{line}`")))
+        });
+        // All or nothing.
+        let results = results.collect::<Result<Vec<_>>>()?;
+        self.known.extend(results);
+        Ok(true)
+    }
+
+    /// What the numbers of the kernels depend on.
+    fn tuning_header(&self) -> Result<String> {
+        let mut size = 0;
+        // SAFETY: a valid destination.
+        check_blas("rocblas_get_version_string_size", unsafe {
+            rb::rocblas_get_version_string_size(&mut size)
+        })?;
+        let mut version = vec![0u8; size];
+        // SAFETY: has room for `size` characters.
+        check_blas("rocblas_get_version_string", unsafe {
+            rb::rocblas_get_version_string(version.as_mut_ptr().cast(), size)
+        })?;
+        let version = String::from_utf8_lossy(&version);
+        let version = version.trim_end_matches('\0');
+        let info = self.stream.device().info()?;
+        Ok(format!(
+            "{TUNING}\nrocBLAS {version}\n{}, {}\n",
+            info.name, info.arch
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]

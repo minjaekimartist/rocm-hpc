@@ -48,6 +48,8 @@ pub enum Error {
     /// A checkpoint could not be read or written, or does not contain what was
     /// asked for. Says why.
     Checkpoint(String),
+    /// A file with results of `Blas::tune` could not be read or written.
+    Tuning(String),
     /// A matrix does not fit in its buffer, or `ld` is less than `rows`.
     InvalidMatrix {
         rows: usize,
@@ -121,6 +123,7 @@ impl fmt::Display for Error {
                  elements"
             ),
             Error::InvalidLayer(reason) | Error::Checkpoint(reason) => f.write_str(reason),
+            Error::Tuning(reason) => f.write_str(reason),
             #[cfg(feature = "rocblas")]
             Error::Rocblas { call, code } => {
                 use crate::sys::rocblas::rocblas_status as S;

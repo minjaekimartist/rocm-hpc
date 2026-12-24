@@ -17,7 +17,8 @@
 //! A third argument sets how many tokens to write at most.
 //!
 //! With `--tune` at the end, it first looks for the fastest matrix products, see
-//! [`Blas::tune`]. That takes some seconds, but can pay off for long texts.
+//! [`Blas::tune`]. That takes some seconds. It saves the result next to the model, and
+//! uses it from then on, also without `--tune`.
 //!
 //! To chat, use a model that was made for it, such as
 //! [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct).
@@ -819,10 +820,13 @@ fn main() -> Result<()> {
     let stream = Stream::new(Device::first_discrete()?)?;
     let mut writer = Writer::<Real>::load(&stream, dir, CONTEXT)?;
     println!("loaded in {:.1} s", start.elapsed().as_secs_f64());
-    if tune {
+    let tuning = dir.join("tuning.txt");
+    if writer.model.blas.load_tuning(&tuning)? || tune {
         let start = Instant::now();
         writer.model.tune()?;
         println!("tuned in {:.1} s", start.elapsed().as_secs_f64());
+        // Also without `--tune`: the file may have been for other sizes.
+        writer.model.blas.save_tuning(&tuning)?;
     }
     println!();
 

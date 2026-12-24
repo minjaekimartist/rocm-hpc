@@ -316,6 +316,68 @@ fn tuned_bf16() {
 }
 
 #[test]
+fn tuning_can_be_saved() {
+    let s = stream();
+    let a = Buffer::from_slice(&s, &ints::<f32>(576 * 1536, 1, 8)).unwrap();
+    let mut c = Buffer::<f32>::zeroed(&s, 576).unwrap();
+    let mut tune = |blas: &mut Blas, k: usize, beta: f32| {
+        let w = MatRef::new(&a, k, 576).unwrap().t();
+        let x = MatRef::new(&a, k, 1).unwrap();
+        let c = MatMut::new(&mut c, 576, 1).unwrap();
+        blas.tune(1.0, w, x, beta, c).unwrap()
+    };
+    let path = std::env::temp_dir().join(format!("hpc-test-tuning-{}", std::process::id()));
+    let mut first = Blas::new(&s).unwrap();
+    assert_eq!(first.load_tuning(&path), Ok(false)); // no file
+    let results = [tune(&mut first, 1536, 0.0), tune(&mut first, 100, 1.0)];
+    first.save_tuning(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+
+    // Exactly the same times, so it did not measure again.
+    let mut second = Blas::new(&s).unwrap();
+    assert_eq!(second.load_tuning(&path), Ok(true));
+    let again = [tune(&mut second, 1536, 0.0), tune(&mut second, 100, 1.0)];
+    assert_eq!(again, results);
+    second.save_tuning(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    // With kernels that do not exist, it does.
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    assert_eq!(lines.len(), 5);
+    for line in &mut lines[3..] {
+        let mut words: Vec<&str> = line.split(' ').collect();
+        words[11] = "12345";
+        words[12] = "1";
+        *line = words.join(" ");
+    }
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let mut third = Blas::new(&s).unwrap();
+    assert_eq!(third.load_tuning(&path), Ok(true));
+    assert!(tune(&mut third, 1536, 0.0).before.as_nanos() > 1);
+
+    // Files for something else, and broken ones.
+    std::fs::write(&path, text.replace("rocBLAS ", "rocBLAS 1")).unwrap();
+    assert_eq!(third.load_tuning(&path), Ok(false));
+    for broken in [
+        "",
+        "x",
+        &text.replace(" 1536 ", " x "),
+        &format!("{text}1 2\n"),
+    ] {
+        std::fs::write(&path, broken).unwrap();
+        assert!(
+            matches!(third.load_tuning(&path), Err(Error::Tuning(_))),
+            "{broken}"
+        );
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        first.save_tuning(path.join("x")),
+        Err(Error::Tuning(_))
+    ));
+}
+
+#[test]
 fn misuse_is_an_error() {
     let s = stream();
     let mut blas = Blas::new(&s).unwrap();
