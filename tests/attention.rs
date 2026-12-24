@@ -4,7 +4,10 @@
 use hpc::{
     Buffer, Device, Error, Stream,
     blas::{Blas, Scalar},
-    nn::{Attention, AttentionState, Element, KvCache, Mask, Nn, TensorMut, TensorRef, bf16, f16},
+    nn::{
+        Attention, AttentionState, Element, KvCache, Mask, Nn, RotaryScaling, TensorMut, TensorRef,
+        bf16, f16,
+    },
 };
 
 trait Num: Element + Scalar<Factor = f32> {
@@ -42,19 +45,32 @@ const TOKENS: usize = 9;
 struct Kind {
     /// Base of rotary positions.
     base: Option<f64>,
+    scaling: Option<RotaryScaling>,
     kv_heads: usize,
 }
 
 impl Kind {
     fn all() -> [Kind; 5] {
-        let new = |base, kv_heads| Kind { base, kv_heads };
+        let new = |base, scaling, kv_heads| Kind {
+            base,
+            scaling,
+            kv_heads,
+        };
+        // With this base, the two pairs of a head make 3.2 and 0.7 turns in 20 tokens.
+        // So the first stays the same, and the second becomes a mix or slower.
         let base = Some(20.0);
+        let scaling = |low_freq_factor| RotaryScaling {
+            factor: 4.0,
+            low_freq_factor,
+            high_freq_factor: 2.0,
+            original_context: 20,
+        };
         [
-            new(None, HEADS),
-            new(base, HEADS),
-            new(None, 2),
-            new(base, 2),
-            new(base, 1),
+            new(None, None, HEADS),
+            new(base, None, HEADS),
+            new(None, None, 2),
+            new(base, Some(scaling(0.5)), 2),
+            new(base, Some(scaling(1.0)), 1),
         ]
     }
 
@@ -83,10 +99,28 @@ fn upload<T: Num>(s: &Stream, x: &[f64]) -> Buffer<T> {
 }
 
 /// Turns pairs of features as complex numbers.
-fn rotate(x: &[f64], position: usize, base: Option<f64>) -> Vec<f64> {
-    let Some(base) = base else { return x.to_vec() };
+fn rotate(x: &[f64], position: usize, kind: Kind) -> Vec<f64> {
+    let Some(base) = kind.base else {
+        return x.to_vec();
+    };
     let pair = |(i, p): (usize, &[f64])| {
-        let angle = position as f64 / base.powf(2.0 * i as f64 / x.len() as f64);
+        let mut speed = 1.0 / base.powf(2.0 * i as f64 / x.len() as f64);
+        if let Some(scaling) = kind.scaling {
+            let [factor, low, high] = [
+                scaling.factor,
+                scaling.low_freq_factor,
+                scaling.high_freq_factor,
+            ]
+            .map(f64::from);
+            let turns = scaling.original_context as f64 * speed / std::f64::consts::TAU;
+            if turns <= low {
+                speed /= factor;
+            } else if turns < high {
+                let part = (turns - low) / (high - low);
+                speed = part * speed + (1.0 - part) * speed / factor;
+            }
+        }
+        let angle = position as f64 * speed;
         let (sin, cos) = angle.sin_cos();
         [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos]
     };
@@ -96,7 +130,7 @@ fn rotate(x: &[f64], position: usize, base: Option<f64>) -> Vec<f64> {
 /// The definition, for `qkv` of shape `[texts, tokens, kind.features()]`. With a causal
 /// mask, tokens see only the last `TOKENS`.
 fn attention(qkv: &[f64], tokens: usize, mask: Mask, kind: Kind) -> Vec<f64> {
-    let (size, base) = (WIDTH / HEADS, kind.base);
+    let size = WIDTH / HEADS;
     let mut y = vec![0.0; qkv.len() / kind.features() * WIDTH];
     for (text, y) in y.chunks_mut(tokens * WIDTH).enumerate() {
         let row = |token: usize, part: usize, head: usize| {
@@ -112,9 +146,9 @@ fn attention(qkv: &[f64], tokens: usize, mask: Mask, kind: Kind) -> Vec<f64> {
                 Mask::Causal => (t + 1).saturating_sub(TOKENS)..t + 1,
                 Mask::None => 0..tokens,
             };
-            let query = rotate(row(t, 0, head), t, base);
+            let query = rotate(row(t, 0, head), t, kind);
             let fit = |other| {
-                let key = rotate(row(other, 1, head), other, base);
+                let key = rotate(row(other, 1, head), other, kind);
                 let dot: f64 = query.iter().zip(key).map(|(q, k)| q * k).sum();
                 (dot / (size as f64).sqrt()).exp()
             };
@@ -158,9 +192,10 @@ fn room<T: Num>(s: &Stream, n: usize) -> Buffer<T> {
 fn new_attention<T: Num>(s: &Stream, kind: Kind) -> Attention<T> {
     let a = Attention::new(s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
     let a = a.with_kv_heads(kind.kv_heads).unwrap();
-    match kind.base {
-        Some(base) => a.with_rotary(base as f32).unwrap(),
-        None => a,
+    match (kind.base, kind.scaling) {
+        (Some(base), Some(scaling)) => a.with_scaled_rotary(base as f32, scaling).unwrap(),
+        (Some(base), None) => a.with_rotary(base as f32).unwrap(),
+        _ => a,
     }
 }
 
@@ -325,6 +360,7 @@ fn broken_texts<T: Num>() {
     for kv_heads in [HEADS, 2] {
         broken_text_with::<T>(Kind {
             base: None,
+            scaling: None,
             kv_heads,
         });
     }
@@ -497,6 +533,33 @@ fn misuse_is_an_error() {
     sliding.advance(nn, &[1, 1]).unwrap();
     assert_eq!(sliding.lens(), [4, 5]);
     invalid(sliding.advance(nn, &[1, 2]), "in text 1");
+
+    let scaled = |factor, low_freq_factor, high_freq_factor, original_context| {
+        let scaling = RotaryScaling {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_context,
+        };
+        let a = Attention::<f32>::new(&s, 3, [2, 4, 12]).unwrap();
+        a.with_scaled_rotary(1e4, scaling)
+    };
+    for (factor, low, high, context) in [
+        (0.5, 1.0, 4.0, 8192),
+        (f32::NAN, 1.0, 4.0, 8192),
+        (8.0, 0.0, 4.0, 8192),
+        (8.0, 4.0, 4.0, 8192),
+        (8.0, 1.0, f32::INFINITY, 8192),
+        (8.0, 1.0, 4.0, 0),
+    ] {
+        invalid(
+            scaled(factor, low, high, context).map(drop),
+            "scaling needs",
+        );
+    }
+    let mut wrong = AttentionState::new(&s, &scaled(8.0, 1.0, 4.0, 8192).unwrap()).unwrap();
+    let r = a.forward(nn, blas, causal, x(&[2, 4, 36]), y!(2, 4, 12), &mut wrong);
+    invalid(r, "other sizes");
 
     let shared = |heads| Attention::<f32>::new(&s, 4, [2, 4, 16])?.with_kv_heads(heads);
     invalid(shared(0).map(drop), "share 0");

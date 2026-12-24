@@ -22,7 +22,7 @@ mod checkpoint;
 mod sequence;
 mod train;
 #[cfg(feature = "rocblas")]
-pub use attention::{Attention, AttentionState, KvCache};
+pub use attention::{Attention, AttentionState, KvCache, RotaryScaling};
 pub use backward::{BatchNormTrain, ConvGrads, NormGrads};
 pub use checkpoint::Checkpoint;
 pub use sequence::Mask;

@@ -137,8 +137,38 @@ struct Sizes {
     batch: usize,
     tokens: usize,
     width: usize,
-    /// The base of rotary positions.
-    rotary: Option<f32>,
+    rotary: Option<Rotary>,
+}
+
+/// Rotary positions, as the kernels take them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct Rotary {
+    base: f32,
+    factor: f32,
+    low: f32,
+    high: f32,
+    context: f32,
+}
+
+/// Slows down some of the rotary positions, as in Llama 3.1. That lets a model that
+/// was trained on short texts learn to use longer ones.
+///
+/// Each pair of features turns at a speed of its own. What counts is how many full
+/// turns it makes in `original_context` tokens:
+///
+/// - up to `low_freq_factor`: it becomes slower by `factor`
+/// - from `high_freq_factor`: it stays the same
+/// - in between: a mix of both
+///
+/// The names are those in the configuration files of models, except for
+/// `original_context`, which is `original_max_position_embeddings` there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotaryScaling {
+    pub factor: f32,
+    pub low_freq_factor: f32,
+    pub high_freq_factor: f32,
+    pub original_context: usize,
 }
 
 impl Sizes {
@@ -383,7 +413,20 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
     ///
     /// Call this before making an [`AttentionState`] or [`KvCache`]. The number of
     /// features per head must be even.
-    pub fn with_rotary(mut self, base: f32) -> Result<Self> {
+    pub fn with_rotary(self, base: f32) -> Result<Self> {
+        // A factor of 1 changes nothing.
+        let none = RotaryScaling {
+            factor: 1.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 2.0,
+            original_context: 1,
+        };
+        self.with_scaled_rotary(base, none)
+    }
+
+    /// Like [`with_rotary`](Self::with_rotary), with some of the positions slowed
+    /// down.
+    pub fn with_scaled_rotary(mut self, base: f32, scaling: RotaryScaling) -> Result<Self> {
         let size = self.sizes.size();
         if !size.is_multiple_of(2) || !base.is_finite() || base < 1.0 {
             return invalid(format!(
@@ -391,7 +434,22 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
                  base of at least 1, not {size} and {base}"
             ));
         }
-        self.sizes.rotary = Some(base);
+        let rotary = Rotary {
+            base,
+            factor: scaling.factor,
+            low: scaling.low_freq_factor,
+            high: scaling.high_freq_factor,
+            context: scaling.original_context as f32,
+        };
+        let finite = rotary.factor.is_finite() && rotary.high.is_finite();
+        let ordered = rotary.factor >= 1.0 && rotary.low > 0.0 && rotary.low < rotary.high;
+        if !finite || !ordered || scaling.original_context == 0 {
+            return invalid(format!(
+                "attention: rotary scaling needs a factor of at least 1, a context, and a low \
+                 factor between 0 and the high one, not {scaling:?}"
+            ));
+        }
+        self.sizes.rotary = Some(rotary);
         Ok(self)
     }
 
@@ -553,13 +611,12 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
     }
 }
 
-/// For the kernels, where 0 stands for none. Only queries and keys have positions,
-/// not a single part, which is the output.
-fn rotary_base<const PARTS: usize>(sizes: &Sizes) -> f32 {
-    if PARTS == 3 {
-        sizes.rotary.unwrap_or(0.0)
-    } else {
-        0.0
+/// For the kernels, where a base of 0 stands for none. Only queries and keys have
+/// positions, not a single part, which is the output.
+fn rotary<const PARTS: usize>(sizes: &Sizes) -> Rotary {
+    match sizes.rotary {
+        Some(rotary) if PARTS == 3 => rotary,
+        _ => bytemuck::Zeroable::zeroed(),
     }
 }
 
@@ -660,7 +717,7 @@ impl Nn<'_> {
             self.uses(&[to.memory()])?;
         }
         let kernel = self.kernels::<T>()?.split_heads;
-        let base = rotary_base::<PARTS>(sizes);
+        let rotary = rotary::<PARTS>(sizes);
         let part = |i: usize| to.get(i).map_or(0, |b| b.raw() as u64);
         let count = x.shape.count() as u32;
         // SAFETY: the arguments match the kernel in `nn.hip`. It reads `count`
@@ -682,7 +739,7 @@ impl Nn<'_> {
                     sizes.size() as u32,
                     room as u32,
                     steps.map_or(0, |s| s.raw() as u64),
-                    base,
+                    rotary,
                 ),
             )
         }
@@ -770,7 +827,7 @@ impl Nn<'_> {
         self.uses(&[y.memory])?;
         self.uses(&from.map(|b| b.memory()))?;
         let kernel = self.kernels::<T>()?.join_heads;
-        let base = rotary_base::<PARTS>(sizes);
+        let rotary = rotary::<PARTS>(sizes);
         let part = |i: usize| from.get(i).map_or(0, |b| b.raw() as u64);
         // SAFETY: the arguments match the kernel in `nn.hip`. It writes `count`
         // elements, and reads as many in total from the parts.
@@ -789,7 +846,7 @@ impl Nn<'_> {
                     sizes.heads as u32,
                     sizes.shared as u32,
                     sizes.size() as u32,
-                    base,
+                    rotary,
                 ),
             )
         }

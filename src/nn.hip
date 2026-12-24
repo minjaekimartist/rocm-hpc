@@ -454,14 +454,29 @@ struct HeadIndex {
     }
 };
 
-// Rotary positions: turns each pair of features by an angle that grows with the
-// position, and slower for later pairs. The product of a query and a key then
-// depends on how far apart they are. `other` is the other element of the pair.
+// Rotary positions, or none if `base` is 0. See `RotaryScaling` for the others,
+// which change nothing if `factor` is 1.
+struct Rotary {
+    float base, factor, low, high, context;
+
+    // The angle between neighboring positions for a pair of features.
+    __device__ float speed(unsigned pair, unsigned size) const {
+        float speed = powf(base, -(float)(2 * pair) / size);
+        if (factor == 1) return speed;
+        float turns = context * speed * 0.15915494f; // within the original context
+        float keep = (turns - low) / (high - low);
+        keep = keep < 0 ? 0 : keep > 1 ? 1 : keep;
+        return speed * (keep + (1 - keep) / factor);
+    }
+};
+
+// Turns each pair of features by an angle that grows with the position, and slower
+// for later pairs. The product of a query and a key then depends on how far apart
+// they are. `other` is the other element of the pair.
 __device__ float rotate(float x, float other, unsigned feature, unsigned size, double position,
-                        float base) {
-    float speed = powf(base, -(float)(feature / 2 * 2) / size);
+                        Rotary rotary) {
     // In double, as the angle loses its fraction in float for late positions.
-    double turns = position * speed * 0.15915494309189535;
+    double turns = position * rotary.speed(feature / 2, size) * 0.15915494309189535;
     float angle = (float)(turns - floor(turns)) * 6.2831853f;
     return feature % 2 ? x * cosf(angle) + other * sinf(angle) : x * cosf(angle) - other * sinf(angle);
 }
@@ -470,10 +485,10 @@ __device__ float rotate(float x, float other, unsigned feature, unsigned size, d
 // `heads` for all but the first. All but the first have
 // room for `room` tokens. With `steps`, texts start at their place there, and
 // tokens they do not have are left out. A full text goes on in place of its oldest
-// token. If `base` is not 0, the first two parts get rotary positions.
+// token. The first two parts get the rotary positions.
 extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n, unsigned parts,
                                        unsigned tokens, unsigned heads, unsigned shared,
-                                       unsigned size, unsigned room, const Step* steps, float base) {
+                                       unsigned size, unsigned room, const Step* steps, Rotary rotary) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     HeadIndex at(i, parts, tokens, heads, shared, size);
@@ -489,22 +504,22 @@ extern "C" __global__ void split_heads(T* a, T* b, T* c, const T* x, unsigned n,
     }
     T value = x[i];
     // `size` is even, so the pair is next to each other here as well.
-    if (base != 0 && at.part < 2) value = store(rotate(load(value), load(x[i ^ 1]), at.feature, size, position, base));
+    if (rotary.base != 0 && at.part < 2) value = store(rotate(load(value), load(x[i ^ 1]), at.feature, size, position, rotary));
     y[((size_t)at.matrix * rows + row) * size + at.feature] = value;
 }
 
-// The opposite. With `base`, it turns the first two parts back, which is also what
+// The opposite. It turns the first two parts back, which is also what
 // their gradients need.
 extern "C" __global__ void join_heads(T* y, const T* a, const T* b, const T* c, unsigned n,
                                       unsigned parts, unsigned tokens, unsigned heads,
-                                      unsigned shared, unsigned size, float base) {
+                                      unsigned shared, unsigned size, Rotary rotary) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     HeadIndex at(i, parts, tokens, heads, shared, size);
     const T* x = at.part == 0 ? a : at.part == 1 ? b : c;
     x += ((size_t)at.matrix * tokens + at.token) * size;
     T value = x[at.feature];
-    if (base != 0 && at.part < 2) value = store(rotate(load(value), load(x[at.feature ^ 1]), at.feature, size, -(double)at.token, base));
+    if (rotary.base != 0 && at.part < 2) value = store(rotate(load(value), load(x[at.feature ^ 1]), at.feature, size, -(double)at.token, rotary));
     y[i] = value;
 }
 

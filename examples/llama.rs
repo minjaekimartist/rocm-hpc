@@ -16,16 +16,24 @@
 //!
 //! A third argument sets how many tokens to write at most.
 //!
-//! Works for models that use the plain Llama architecture and come in a single
-//! `model.safetensors`. Others are refused, see `Config::read`.
+//! Works for models with the architecture of Llama 1 to 3. Others are refused, see
+//! `Config::read`. Large ones come in several files, which
+//! `model.safetensors.index.json` lists. Download that as well then.
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
 use hpc::nn::{
-    Activation, Attention, Checkpoint, Element, KvCache, Nn, TensorMut, TensorRef, bf16, f16,
+    Activation, Attention, Checkpoint, Element, KvCache, Nn, RotaryScaling, TensorMut, TensorRef,
+    bf16, f16,
 };
 use hpc::{Buffer, Device, Stream};
 use serde_json::Value;
-use std::{fs, io::Write, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::Path,
+    time::Instant,
+};
 use tokenizers::{DecodeOptions, EncodeOptions};
 
 /// Element type of the model. `f32` and `bf16` work too. For SmolLM2, `f16` is as fast
@@ -72,6 +80,7 @@ struct Config {
     kv_heads: usize,
     /// Base of the rotary positions.
     rotary: f32,
+    scaling: Option<RotaryScaling>,
     epsilon: f32,
     /// Whether the scores use the same matrix as the embedding.
     tied: bool,
@@ -86,21 +95,37 @@ impl Config {
             Some(n) if n > 0 => Ok(n as usize),
             _ => Err(format!("config: no size `{key}`")),
         };
-        // Newer files keep these two together.
-        let rotary = match &json["rope_parameters"] {
-            Value::Null => &json,
-            parameters => parameters,
+        // Newer files keep everything about rotary positions together.
+        let (rotary, scaling) = match &json["rope_parameters"] {
+            Value::Null => (&json, &json["rope_scaling"]),
+            all => (all, all),
         };
-        let kind = &rotary["rope_type"];
-        let plain = json["model_type"] == "llama"
+        let kind = match &scaling["rope_type"] {
+            Value::Null => &scaling["type"], // in old files
+            kind => kind,
+        };
+        let supported = json["model_type"] == "llama"
             && json["hidden_act"] == "silu"
             && json["attention_bias"] != true
             && json["mlp_bias"] != true
-            && json["rope_scaling"].is_null()
-            && (kind.is_null() || kind == "default");
-        if !plain {
-            return Err("config: only the plain Llama architecture is supported".into());
+            && (kind.is_null() || kind == "default" || kind == "llama3");
+        if !supported {
+            return Err("config: only the architecture of Llama 1 to 3 is supported".into());
         }
+        let scaling = if kind == "llama3" {
+            let number = |key: &str| match scaling[key].as_f64() {
+                Some(x) => Ok(x as f32),
+                None => Err(format!("config: no number `{key}` for rotary positions")),
+            };
+            Some(RotaryScaling {
+                factor: number("factor")?,
+                low_freq_factor: number("low_freq_factor")?,
+                high_freq_factor: number("high_freq_factor")?,
+                original_context: number("original_max_position_embeddings")? as usize,
+            })
+        } else {
+            None
+        };
         let heads = size("num_attention_heads")?;
         let ends = match &json["eos_token_id"] {
             Value::Array(ids) => ids.iter().filter_map(Value::as_u64).collect(),
@@ -117,6 +142,7 @@ impl Config {
                 _ => size("num_key_value_heads")?,
             },
             rotary: rotary["rope_theta"].as_f64().unwrap_or(10000.0) as f32,
+            scaling,
             epsilon: json["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
             tied: json["tie_word_embeddings"] == true,
             ends: ends.into_iter().map(|id| id as u32).collect(),
@@ -138,20 +164,37 @@ impl Config {
     }
 }
 
-/// The weights in a file, with checked shapes.
+/// The weights in one or several files, with checked shapes.
 struct Weights<'a> {
     stream: &'a Stream,
-    file: Checkpoint,
+    files: Vec<Checkpoint>,
 }
 
-impl Weights<'_> {
+impl<'a> Weights<'a> {
+    fn read(stream: &'a Stream, dir: &Path) -> Result<Self> {
+        let index = dir.join("model.safetensors.index.json");
+        let mut names = BTreeSet::from(["model.safetensors".to_string()]);
+        if index.exists() {
+            // Says which file has which weight.
+            let json: Value = serde_json::from_slice(&fs::read(index)?)?;
+            names = serde_json::from_value::<BTreeMap<String, String>>(json["weight_map"].clone())?
+                .into_values()
+                .collect();
+        }
+        let read = |name| Checkpoint::read(dir.join(name));
+        let files = names.iter().map(read).collect::<hpc::Result<_>>()?;
+        Ok(Weights { stream, files })
+    }
+
     fn values(&self, name: &str, shape: &[usize]) -> Result<&[f32]> {
         let name = format!("{name}.weight");
-        let found = self.file.shape(&name)?;
+        let file = self.files.iter().find(|f| f.values(&name).is_ok());
+        let file = file.ok_or(format!("there is no `{name}`"))?;
+        let found = file.shape(&name)?;
         if found != shape {
             return Err(format!("`{name}` has shape {found:?}, expected {shape:?}").into());
         }
-        Ok(self.file.values(&name)?)
+        Ok(file.values(&name)?)
     }
 
     fn load<T: Number>(&self, name: &str, shape: &[usize]) -> Result<Buffer<T>> {
@@ -249,11 +292,10 @@ fn linear<T: Number>(
 }
 
 impl<'s, T: Number> Model<'s, T> {
-    /// `dir` has `config.json` and `model.safetensors`.
+    /// `dir` has `config.json` and the weights.
     fn load(s: &'s Stream, dir: &Path, [batch, context]: [usize; 2]) -> Result<Self> {
         let c = Config::read(&dir.join("config.json"))?;
-        let file = Checkpoint::read(dir.join("model.safetensors"))?;
-        let w = Weights { stream: s, file };
+        let w = Weights::read(s, dir)?;
         let layer = |i| -> Result<_> {
             let name = format!("model.layers.{i}");
             let load = |part: &str, shape: &[usize]| w.load(&format!("{name}.{part}"), shape);
@@ -268,7 +310,11 @@ impl<'s, T: Number> Model<'s, T> {
             })
         };
         let attention = Attention::new(s, c.heads, [batch, context, c.width])?;
-        let attention = attention.with_kv_heads(c.kv_heads)?.with_rotary(c.rotary)?;
+        let attention = attention.with_kv_heads(c.kv_heads)?;
+        let attention = match c.scaling {
+            Some(scaling) => attention.with_scaled_rotary(c.rotary, scaling)?,
+            None => attention.with_rotary(c.rotary)?,
+        };
         let n = batch * context;
         let room = |features: usize| Buffer::zeroed(s, n * features);
         Ok(Model {
@@ -445,7 +491,7 @@ fn main() -> Result<()> {
     let prompt = prompt.unwrap_or("The three most important inventions are".into());
     let most: usize = args.next().map_or(Ok(200), |a| a.parse())?;
     let dir = Path::new(&dir);
-    if !dir.join("model.safetensors").exists() {
+    if !dir.join("config.json").exists() {
         let dir = dir.display();
         return Err(format!("no model in {dir}. See the top of examples/llama.rs").into());
     }
@@ -515,11 +561,17 @@ mod tests {
         best.unwrap().0 as u32
     }
 
-    /// A tiny model with random weights, which has two query heads for each key head
-    /// and a separate matrix for the scores.
+    /// Tiny models with random weights. The first has two query heads for each key
+    /// head and a separate matrix for the scores. The second has scaled positions and
+    /// comes in several files.
     fn tiny<T: Number>(eps: f32) {
+        tiny_model::<T>("tiny-llama", eps);
+        tiny_model::<T>("tiny-llama-scaled", eps);
+    }
+
+    fn tiny_model<T: Number>(name: &str, eps: f32) {
         let s = stream();
-        let dir = data("tiny-llama");
+        let dir = data(name);
         let expected = json(&dir.join("expected.json"));
         let ids = ids(&expected["ids"]);
         let expected: Vec<Vec<f32>> = serde_json::from_value(expected["logits"].clone()).unwrap();
@@ -528,7 +580,7 @@ mod tests {
             let pairs = got.iter().zip(&expected[last]);
             let far = pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert_eq!(got.len(), 40);
-            assert!(far < eps, "token {last}: off by {far}");
+            assert!(far < eps, "{name}, token {last}: off by {far}");
         };
         // One at a time, all at once, and two different texts.
         for i in 0..20 {
@@ -609,12 +661,26 @@ mod tests {
             ("silu", "gelu"),
             (r#""attention_bias": false"#, r#""attention_bias": true"#),
             (r#""mlp_bias": false"#, r#""mlp_bias": true"#),
-            (r#""default""#, r#""llama3""#),
+            (r#""default""#, r#""yarn""#),
             (r#""head_dim": 12"#, r#""head_dim": 16"#),
             (r#""num_key_value_heads": 2"#, r#""num_key_value_heads": 3"#),
             (r#""hidden_size": 48"#, r#""hidden_size": 0"#),
         ] {
             assert!(read(from, to).is_err(), "{to}");
         }
+        // Needs its numbers.
+        assert!(read(r#""default""#, r#""llama3""#).is_err());
+        // As in the files of Llama 3.1, which are older.
+        let old = r#""rope_theta": 7.0, "rope_scaling": {"rope_type": "llama3", "factor": 8.0,
+            "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8192}, "unused": {"#;
+        let old = read(r#""rope_parameters": {"#, old).unwrap();
+        let scaling = RotaryScaling {
+            factor: 8.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_context: 8192,
+        };
+        assert_eq!((old.rotary, old.scaling), (7.0, Some(scaling)));
     }
 }
