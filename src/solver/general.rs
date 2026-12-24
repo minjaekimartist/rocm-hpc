@@ -7,6 +7,10 @@
 //! in windows, on the CPU. What a window's reflectors do to the rest of the matrix is a product
 //! with a small matrix, on the GPU. That is most of the work. The GPU first updates what the next
 //! window needs, and then the rest, while the CPU already works on that window.
+//!
+//! For eigenvectors, both also change the rest of the matrix, and collect all reflectors in `q`. Then
+//! `a = q * t * q^H`, where `t` is triangular. The GPU solves for the vectors of `t`, a block of
+//! rows after the other, and multiplies them by `q`.
 
 use super::{
     schur::{self, Found, Shifts, Square, Window},
@@ -25,6 +29,8 @@ const ADJOINT: rb::rocblas_operation = rb::rocblas_operation::rocblas_operation_
 const WIDTH: usize = 32;
 /// Matrices of up to this size are left to the CPU, and also parts of others.
 const SMALL: usize = 300;
+/// The rows that are solved at once for eigenvectors, with a thread each.
+const BLOCK: usize = 64;
 
 /// The kernels in `general.hip`, for one type of elements.
 #[derive(Debug, Clone)]
@@ -37,6 +43,9 @@ pub(crate) struct Kernels {
     take_reflector: Kernel,
     times_t: Kernel,
     add_to_t: Kernel,
+    identity: Kernel,
+    solve_vectors: Kernel,
+    finish_vectors: Kernel,
 }
 
 impl Kernels {
@@ -47,7 +56,8 @@ impl Kernels {
             "-DREAL=float"
         };
         let width = format!("-DWIDTH={WIDTH}");
-        let mut options = vec!["-O3", real, &width];
+        let block = format!("-DBLOCK={BLOCK}");
+        let mut options = vec!["-O3", real, &width, &block];
         if T::COMPLEX {
             options.push("-DCOMPLEX");
         }
@@ -65,6 +75,9 @@ impl Kernels {
             take_reflector: module.kernel("take_reflector")?,
             times_t: module.kernel("times_t")?,
             add_to_t: module.kernel("add_to_t")?,
+            identity: module.kernel("identity")?,
+            solve_vectors: module.kernel("solve_vectors")?,
+            finish_vectors: module.kernel("finish_vectors")?,
         })
     }
 }
@@ -98,6 +111,43 @@ pub fn general_eigenvalues<T: Field>(
     T::general_eigenvalues(blas, a)
 }
 
+/// Eigenvalues with their eigenvectors, from [`general_eigenvectors`].
+#[derive(Debug)]
+pub struct GeneralEigenvectors<R> {
+    /// As from [`general_eigenvalues`].
+    pub values: Vec<Complex<R>>,
+    /// As many rows and columns as the matrix, column by column. Column `i` belongs to value `i`,
+    /// and has length 1.
+    pub vectors: Buffer<Complex<R>>,
+}
+
+/// Like [`general_eigenvalues`], and also finds the eigenvectors: `a * v = value * v`. Overwrites `a`.
+///
+/// Unlike for a symmetric matrix, they are not at right angles to each other. Some matrices have fewer
+/// different eigenvectors than rows. Then several columns are nearly or exactly the same.
+///
+/// Needs memory on the GPU for four more matrices like `a`, or three if it is complex.
+///
+/// ```no_run
+/// # use hpc::{*, blas::*, solver::*};
+/// # fn main() -> Result<()> {
+/// # let stream = Stream::new(Device::first_discrete()?)?;
+/// let mut blas = Blas::new(&stream)?;
+/// // Column by column: [1 2; 0 3]
+/// let mut a = Buffer::from_slice(&stream, &[1.0f64, 0.0, 2.0, 3.0])?;
+/// let found = general_eigenvectors(&mut blas, MatMut::new(&mut a, 2, 2)?)?;
+/// // 1 with (1, 0), and 3 with (0.707, 0.707)
+/// let vectors = stream.read(&found.vectors)?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn general_eigenvectors<T: Field>(
+    blas: &mut Blas<'_>,
+    a: MatMut<'_, T>,
+) -> Result<GeneralEigenvectors<T::Real>> {
+    T::general_eigenvectors(blas, a)
+}
+
 pub(super) mod sealed {
     use super::*;
 
@@ -108,6 +158,10 @@ pub(super) mod sealed {
             blas: &mut Blas<'_>,
             a: MatMut<'_, Self>,
         ) -> Result<Vec<Complex<Self::Real>>>;
+        fn general_eigenvectors(
+            blas: &mut Blas<'_>,
+            a: MatMut<'_, Self>,
+        ) -> Result<GeneralEigenvectors<Self::Real>>;
     }
     macro_rules! general {
         ($($t:ty),*) => {$(
@@ -116,7 +170,13 @@ pub(super) mod sealed {
                     blas: &mut Blas<'_>,
                     a: MatMut<'_, Self>,
                 ) -> Result<Vec<Complex<Self::Real>>> {
-                    find(blas, a)
+                    Ok(find("general_eigenvalues", blas, a, false)?.values)
+                }
+                fn general_eigenvectors(
+                    blas: &mut Blas<'_>,
+                    a: MatMut<'_, Self>,
+                ) -> Result<GeneralEigenvectors<Self::Real>> {
+                    find("general_eigenvectors", blas, a, true)
                 }
             }
         )*};
@@ -128,14 +188,31 @@ pub(super) mod sealed {
 trait Item: Field + schur::Element<R = <Self as Float>::Real> {}
 impl<T: Field + schur::Element<R = <T as Float>::Real>> Item for T {}
 
-fn find<T: Item>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Vec<Complex<T::Real>>> {
-    let n = square("general_eigenvalues", &a)? as usize;
+type Vectors<T> = Buffer<Complex<<T as Float>::Real>>;
+
+/// The vectors are empty if they are not wanted.
+fn find<T: Item>(
+    what: &str,
+    blas: &mut Blas<'_>,
+    a: MatMut<'_, T>,
+    vectors: bool,
+) -> Result<GeneralEigenvectors<T::Real>> {
+    let n = square(what, &a)? as usize;
     int(a.ld)?;
     a.memory.use_on(blas.stream())?;
-    if n == 0 {
-        return Ok(Vec::new());
-    }
     let stream = blas.stream();
+    // A square matrix, or nothing.
+    let len = if vectors {
+        n.checked_mul(n).ok_or(Error::SizeOverflow)?
+    } else {
+        0
+    };
+    if n == 0 {
+        return Ok(GeneralEigenvectors {
+            values: Vec::new(),
+            vectors: Buffer::zeroed(stream, 0)?,
+        });
+    }
     let known = blas.general.iter().position(|k| k.0 == T::DATA.0);
     let at = match known {
         Some(at) => at,
@@ -146,6 +223,7 @@ fn find<T: Item>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Vec<Complex<T:
     };
     let kernels = blas.general[at].1.clone();
     let largest = room(n);
+    let mut q = Buffer::<T>::zeroed(stream, len)?;
     let mut work = Work {
         handle: blas.as_raw(),
         stream,
@@ -153,6 +231,7 @@ fn find<T: Item>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Vec<Complex<T:
         a: a.ptr,
         ld: a.ld,
         n,
+        q: vectors.then_some(q.as_mut_ptr()),
         down: HostBuffer::zeroed(largest * largest)?,
         up: [
             HostBuffer::zeroed(2 * largest * largest)?,
@@ -163,13 +242,26 @@ fn find<T: Item>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Vec<Complex<T:
         element: HostBuffer::zeroed(1)?,
         event: Event::new(stream.device())?,
     };
-    let Some(power) = work.balance()? else {
-        return Ok(vec![zero(); n]);
+    let Some((power, powers)) = work.balance()? else {
+        // Any vectors will do.
+        let one = Complex::new(T::Real::from_double(1.0), T::Real::from_double(0.0));
+        let all: Vec<_> = (0..len)
+            .map(|i| if i % (n + 1) == 0 { one } else { zero() })
+            .collect();
+        return Ok(GeneralEigenvectors {
+            values: vec![zero(); n],
+            vectors: Buffer::from_slice(stream, &all)?,
+        });
     };
     if n > SMALL {
         work.reduce()?;
     }
     let mut values = work.values()?;
+    let vectors = if vectors {
+        work.vectors(&values, &powers)?
+    } else {
+        Buffer::zeroed(stream, 0)?
+    };
     let scale = |x: T::Real| {
         let powers = power.map(|p| f64::from(p).exp2());
         T::Real::from_double(x.to_double() * powers[0] * powers[1])
@@ -177,7 +269,7 @@ fn find<T: Item>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Vec<Complex<T:
     for value in &mut values {
         *value = Complex::new(scale(value.re), scale(value.im));
     }
-    Ok(values)
+    Ok(GeneralEigenvectors { values, vectors })
 }
 
 /// The most rows of a window for a matrix of size `n`.
@@ -210,6 +302,8 @@ struct Work<'s, T: Item> {
     a: *mut T,
     ld: usize,
     n: usize,
+    /// For eigenvectors: the product of all reflectors, with columns that are `n` apart.
+    q: Option<*mut T>,
     /// The last window from the GPU.
     down: HostBuffer<T>,
     /// The last two windows for it, and their reflectors.
@@ -318,13 +412,15 @@ impl<T: Item> Work<'_, T> {
     }
 
     /// Scales the matrix, such that its largest elements are around 1, and rows and columns are
-    /// of similar size. Returns two powers of 2 that undo the first, or `None` if all are zero.
-    fn balance(&mut self) -> Result<Option<[i32; 2]>> {
+    /// of similar size. Returns two powers of 2 that undo the first, and those of all rows, or `None` if
+    /// all are zero.
+    fn balance(&mut self) -> Result<Option<([i32; 2], Vec<i32>)>> {
         let (n, stream) = (self.n, self.stream);
         let tiles = n.div_ceil(64);
         let mut sums = Buffer::<f64>::zeroed(stream, 2 * tiles * n)?;
         let mut both = Buffer::<f64>::zeroed(stream, 2 * n)?;
         let mut undo = [0, 0];
+        let mut total = vec![0; n];
         for round in 0..20 {
             let grid = Grid {
                 blocks: [tiles as u32, tiles as u32, 1],
@@ -365,6 +461,9 @@ impl<T: Item> Work<'_, T> {
                 break;
             }
             let powers = powers.unwrap_or_else(|| vec![0; n]);
+            for (total, power) in total.iter_mut().zip(&powers) {
+                *total += power;
+            }
             let powers = Buffer::from_slice(stream, &powers)?;
             let grid = Grid {
                 blocks: [(n as u32).div_ceil(256), (n as u32).div_ceil(16), 1],
@@ -374,7 +473,7 @@ impl<T: Item> Work<'_, T> {
             // SAFETY: the matrix has this size, and there is a power for each row.
             unsafe { stream.launch(&self.kernels.rescale, grid, args)? };
         }
-        Ok(Some(undo))
+        Ok(Some((undo, total)))
     }
 
     /// Queues the reduction to Hessenberg form.
@@ -386,6 +485,9 @@ impl<T: Item> Work<'_, T> {
         let mut x = Buffer::<T>::zeroed(stream, WIDTH)?;
         let mut tau = Buffer::<T>::zeroed(stream, 1)?;
         let mut space = Buffer::<T>::zeroed(stream, n * WIDTH)?;
+        let wanted = if self.q.is_some() { n * WIDTH } else { 0 };
+        let mut y = Buffer::<T>::zeroed(stream, wanted)?;
+        let y = y.as_mut_ptr();
         let (v, w, t) = (v.as_mut_ptr(), w.as_mut_ptr(), t.as_mut_ptr());
         let (x, tau, space) = (x.as_mut_ptr(), tau.as_mut_ptr(), space.as_mut_ptr());
         let (one, minus, zero) = (
@@ -461,6 +563,42 @@ impl<T: Item> Work<'_, T> {
                     let (k, row) = (k as i32, v.wrapping_add(below) as u64);
                     let args = (t as u64, x as u64, tau as u64, k, row, n as i32);
                     stream.launch(&self.kernels.add_to_t, small, args)?;
+                }
+            }
+            if let Some(q) = self.q {
+                let (qt, vt) = (q.wrapping_add((first + 1) * n), v.wrapping_add(first + 1));
+                let columns = n - first - 1;
+                if first == 0 {
+                    let args = (q as u64, n as i32);
+                    // SAFETY: it has `n` rows and columns.
+                    unsafe { stream.launch(&self.kernels.identity, all, args)? };
+                }
+                // SAFETY: all have these sizes.
+                unsafe {
+                    self.product(
+                        1.0,
+                        (NONE, qt, n),
+                        (NONE, vt, n),
+                        0.0,
+                        (space, n),
+                        [n, width, columns],
+                    )?;
+                    self.product(
+                        1.0,
+                        (NONE, space, n),
+                        (NONE, t, WIDTH),
+                        0.0,
+                        (y, n),
+                        [n, width, width],
+                    )?;
+                    self.product(
+                        -1.0,
+                        (NONE, y, n),
+                        (ADJOINT, vt, n),
+                        1.0,
+                        (qt, n),
+                        [n, columns, width],
+                    )?;
                 }
             }
             // The same for the columns after the panel.
@@ -582,7 +720,7 @@ impl<T: Item> Work<'_, T> {
         }
     }
 
-    /// Queues multiplying these columns by `z` from the right.
+    /// Queues multiplying these columns by `z` from the right, and also those of `q`.
     fn change_columns(
         &self,
         rows: Range<usize>,
@@ -590,17 +728,34 @@ impl<T: Item> Work<'_, T> {
         z: *mut T,
         space: *mut T,
     ) -> Result<()> {
-        let (count, size) = (rows.len(), columns.len());
         let part = self.part(rows.start, columns.start);
+        self.multiply((part, self.ld), rows.len(), columns.len(), z, space)?;
+        match self.q {
+            Some(q) => {
+                let part = q.wrapping_add(columns.start * self.n);
+                self.multiply((part, self.n), self.n, columns.len(), z, space)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn multiply(
+        &self,
+        (part, ld): (*mut T, usize),
+        count: usize,
+        size: usize,
+        z: *mut T,
+        space: *mut T,
+    ) -> Result<()> {
         // SAFETY: as above.
         unsafe {
-            self.copy((part, self.ld), (space, count), count, size)?;
+            self.copy((part, ld), (space, count), count, size)?;
             self.product(
                 1.0,
                 (NONE, space, count),
                 (NONE, z, size),
                 0.0,
-                (part, self.ld),
+                (part, ld),
                 [count, size, size],
             )
         }
@@ -611,7 +766,15 @@ impl<T: Item> Work<'_, T> {
         let (n, stream) = (self.n, self.stream);
         if n <= SMALL {
             self.fetch(0..n)?;
-            return schur::eigenvalues(&mut self.fetched(n)?).map_err(stuck);
+            let mut a = self.fetched(n)?;
+            let Some(q) = self.q else {
+                return schur::eigenvalues(&mut a).map_err(stuck);
+            };
+            let z = schur::triangular(&mut a).map_err(stuck)?;
+            self.send(0, &a, &z, q)?;
+            let mut values = Vec::with_capacity(n);
+            schur::diagonal(&a, 0, n, &mut values);
+            return Ok(values);
         }
         let largest = room(n);
         let mut z = Buffer::<T>::zeroed(stream, largest * largest)?;
@@ -640,8 +803,20 @@ impl<T: Item> Work<'_, T> {
             let size = to - from;
             if size <= SMALL {
                 self.fetch(from..to)?;
-                let found = schur::values(&mut self.fetched(size)?).map_err(stuck)?;
-                values[from..to].copy_from_slice(&found);
+                let mut part = self.fetched(size)?;
+                if self.q.is_some() {
+                    let mut reflectors = Square::identity(size);
+                    schur::iterate(&mut part, Some(&mut reflectors)).map_err(stuck)?;
+                    self.send(from, &part, &reflectors, z)?;
+                    self.change_rows(from..to, to..n, z, space)?;
+                    self.change_columns(0..from, from..to, z, space)?;
+                    let mut found = Vec::with_capacity(size);
+                    schur::diagonal(&part, 0, size, &mut found);
+                    values[from..to].copy_from_slice(&found);
+                } else {
+                    let found = schur::values(&mut part).map_err(stuck)?;
+                    values[from..to].copy_from_slice(&found);
+                }
                 (to, tries) = (from, 0);
                 continue;
             }
@@ -663,7 +838,9 @@ impl<T: Item> Work<'_, T> {
             } = schur::deflate(&mut part, side);
             if let Some((reflectors, side)) = change {
                 self.send(at, &part, &reflectors, z)?;
-                self.change_columns(from..at, at..to, z, space)?;
+                let (above, after) = self.others(&(from..to));
+                self.change_columns(above..at, at..to, z, space)?;
+                self.change_rows(at..to, to..after, z, space)?;
                 self.element[0] = side;
                 let element = self.element.as_ptr();
                 // SAFETY: one element, and the CPU waits for the GPU before it is used again.
@@ -689,6 +866,81 @@ impl<T: Item> Work<'_, T> {
         Ok(values)
     }
 
+    /// How far changes reach: from the first row, and to the last column. Eigenvalues only need this
+    /// part of the matrix, but vectors need all.
+    fn others(&self, part: &Range<usize>) -> (usize, usize) {
+        match self.q {
+            Some(_) => (0, self.n),
+            None => (part.start, part.end),
+        }
+    }
+
+    /// Queues solving for the eigenvectors, once the matrix is triangular. `values` are on its diagonal,
+    /// and `powers` those that balanced the original.
+    fn vectors(&mut self, values: &[Complex<T::Real>], powers: &[i32]) -> Result<Vectors<T>> {
+        let (n, stream) = (self.n, self.stream);
+        let Some(q) = self.q else {
+            return Buffer::zeroed(stream, 0);
+        };
+        let len = n * n;
+        let mut x = Buffer::<T>::zeroed(stream, len)?;
+        let x = x.as_mut_ptr();
+        let on_gpu = Buffer::from_slice(stream, values)?;
+        // The second row of a 2x2 block.
+        let second = |k: usize| !T::COMPLEX && k < n && values[k].im.to_double() < 0.0;
+        let mut end = n;
+        while end > 0 {
+            let mut first = end.saturating_sub(BLOCK);
+            first += usize::from(second(first));
+            let (size, count) = (end - first, n - first);
+            let args = (
+                self.part(first, first) as u64,
+                self.ld as i32,
+                size as i32,
+                x.wrapping_add(first * n) as u64,
+                n as i32,
+                first as i32,
+                on_gpu.as_ptr().wrapping_add(first) as u64,
+            );
+            // SAFETY: there is a value and a column of `x` for each block of threads. The product is of
+            // parts of these matrices.
+            unsafe {
+                let grid = Grid::new(count as u32, BLOCK as u32);
+                stream.launch(&self.kernels.solve_vectors, grid, args)?;
+                self.product(
+                    -1.0,
+                    (NONE, self.part(0, first), self.ld),
+                    (NONE, x.wrapping_add(first + first * n), n),
+                    1.0,
+                    (x.wrapping_add(first * n), n),
+                    [first, count, size],
+                )?;
+            }
+            end = first;
+        }
+        // Only the differences matter.
+        let most = powers.iter().copied().max().unwrap_or(0);
+        let powers: Vec<i32> = powers.iter().map(|p| p - most).collect();
+        let powers = Buffer::from_slice(stream, &powers)?;
+        let mut out = Buffer::zeroed(stream, len)?;
+        // SAFETY: all of them have `n` rows and columns. The triangular matrix is not needed any more.
+        unsafe {
+            let a = (self.a, self.ld);
+            self.product(1.0, (NONE, q, n), (NONE, x, n), 0.0, a, [n, n, n])?;
+            let args = (
+                self.a as u64,
+                self.ld as i32,
+                n as i32,
+                &powers,
+                &on_gpu,
+                &mut out,
+            );
+            let grid = Grid::new(n as u32, 256);
+            stream.launch(&self.kernels.finish_vectors, grid, args)?;
+        }
+        Ok(out)
+    }
+
     /// Queues moving a bulge for each pair of shifts through this part of the matrix.
     fn sweep(
         &mut self,
@@ -698,6 +950,7 @@ impl<T: Item> Work<'_, T> {
         space: *mut T,
     ) -> Result<()> {
         let most = reach(shifts.len());
+        let (above, after) = self.others(&all);
         let mut at = all.start..(all.start + most).min(all.end);
         self.fetch(at.clone())?;
         loop {
@@ -720,14 +973,15 @@ impl<T: Item> Work<'_, T> {
             };
             self.send(at.start, &part, &reflectors, z)?;
             if at.end == all.end {
-                return self.change_columns(all.start..at.start, at, z, space);
+                self.change_rows(at.clone(), all.end..after, z, space)?;
+                return self.change_columns(above..at.start, at, z, space);
             }
             let start = at.start + last;
             let next = start..(start + most).min(all.end);
             self.change_rows(at.clone(), at.end..next.end, z, space)?;
             self.fetch(next.clone())?;
-            self.change_rows(at.clone(), next.end..all.end, z, space)?;
-            self.change_columns(all.start..at.start, at, z, space)?;
+            self.change_rows(at.clone(), next.end..after, z, space)?;
+            self.change_columns(above..at.start, at, z, space)?;
             at = next;
         }
     }

@@ -46,7 +46,7 @@ mod schur;
 mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
 pub(crate) use general::Kernels as GeneralKernels;
-pub use general::general_eigenvalues;
+pub use general::{GeneralEigenvectors, general_eigenvalues, general_eigenvectors};
 pub(crate) use lu::Kernels as LuKernels;
 use svd::sealed::Number;
 pub use svd::{Svd, singular_values};

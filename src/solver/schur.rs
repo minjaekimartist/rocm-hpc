@@ -991,6 +991,15 @@ pub fn values<T: Element>(h: &mut Square<T>) -> Result<Vec<Complex<T::R>>, Stuck
     Ok(values)
 }
 
+/// Makes any matrix triangular, in the same way as [`iterate`]. Also returns what it is
+/// multiplied by: with `z`, the original is `z * a * z^H`.
+pub fn triangular<T: Element>(a: &mut Square<T>) -> Result<Square<T>, Stuck> {
+    let mut z = Square::identity(a.n);
+    with_vectors(|| reduce(a, a.n, Some(&mut z)));
+    iterate(a, Some(&mut z))?;
+    Ok(z)
+}
+
 /// Balances a matrix: multiplying column `i` by 2 to the power of `x[i]`, and dividing row `i` by
 /// it, keeps the eigenvalues, and makes both similar in size. That loses fewer digits if they
 /// were very different. Takes the sums of the sizes of all elements that are not on the diagonal,

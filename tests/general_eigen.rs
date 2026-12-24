@@ -5,7 +5,7 @@
 use hpc::{
     Buffer, Device, Error, Stream,
     blas::{Blas, Complex, MatMut},
-    solver::{Field, eigenvalues, general_eigenvalues},
+    solver::{Field, eigenvalues, general_eigenvalues, general_eigenvectors},
 };
 
 type C = Complex<f64>;
@@ -19,6 +19,8 @@ trait Num: Field + PartialEq + std::fmt::Debug {
     const REAL: bool;
     fn new(x: C) -> Self;
     fn wide(x: Complex<Self::Real>) -> C;
+    /// As this type holds it.
+    fn rounded(x: C) -> C;
 }
 macro_rules! num {
     ($($r:ty),*) => {$(
@@ -27,12 +29,20 @@ macro_rules! num {
             const REAL: bool = true;
             fn new(x: C) -> Self { x.re as $r }
             fn wide(x: Complex<$r>) -> C { C::new(x.re.into(), x.im.into()) }
+            fn rounded(x: C) -> C {
+                let im = if Self::REAL { 0.0 } else { x.im };
+                C::new((x.re as $r).into(), (im as $r).into())
+            }
         }
         impl Num for Complex<$r> {
             const EPS: f64 = <$r>::EPSILON as f64;
             const REAL: bool = false;
             fn new(x: C) -> Self { Complex::new(x.re as $r, x.im as $r) }
             fn wide(x: Complex<$r>) -> C { C::new(x.re.into(), x.im.into()) }
+            fn rounded(x: C) -> C {
+                let im = if Self::REAL { 0.0 } else { x.im };
+                C::new((x.re as $r).into(), (im as $r).into())
+            }
         }
     )*};
 }
@@ -331,5 +341,151 @@ fn reports_problems() {
                 assert!(matches!(found, Err(Error::NoConvergence)), "{n} {bad} {at}");
             }
         }
+    }
+}
+
+/// Checks `a * v = value * v` for up to 60 of the columns, and returns the values and all vectors.
+fn solve_vectors<T: Num>(blas: &mut Blas<'_>, a: &[C], what: &str) -> (Vec<C>, Vec<C>) {
+    let n = a.len().isqrt();
+    let a: Vec<C> = a.iter().map(|&x| T::rounded(x)).collect();
+    let typed: Vec<T> = a.iter().map(|&x| T::new(x)).collect();
+    let mut b = Buffer::from_slice(blas.stream(), &typed).unwrap();
+    let found = general_eigenvectors(blas, MatMut::new(&mut b, n, n).unwrap()).unwrap();
+    let vectors = blas.stream().read(&found.vectors).unwrap();
+    assert_eq!((found.values.len(), vectors.len()), (n, n * n));
+    let values: Vec<C> = found.values.into_iter().map(T::wide).collect();
+    let vectors: Vec<C> = vectors.into_iter().map(T::wide).collect();
+    // The largest first, because squares can leave the range.
+    let length = |x: &[C]| {
+        let most = x
+            .iter()
+            .fold(0.0, |m: f64, x| m.max(x.re.abs()).max(x.im.abs()));
+        let most = if most == 0.0 { 1.0 } else { most };
+        most * x.iter().map(|x| (x / most).norm_sqr()).sum::<f64>().sqrt()
+    };
+    let size = length(&a);
+    for k in (0..n).step_by(n.div_ceil(60).max(1)) {
+        let v = &vectors[k * n..][..n];
+        let one = length(v);
+        assert!(
+            (one - 1.0).abs() < 10.0 * T::EPS,
+            "{what}, vector {k} has length {one}"
+        );
+        let mut rest: Vec<C> = v.iter().map(|x| -x * values[k]).collect();
+        for (column, x) in a.chunks_exact(n).zip(v) {
+            for (rest, a) in rest.iter_mut().zip(column) {
+                *rest += a * x;
+            }
+        }
+        let error = length(&rest);
+        assert!(
+            error <= 100.0 * T::EPS * size,
+            "{what}, vector {k}: {error:e} of {size:e}"
+        );
+    }
+    (values, vectors)
+}
+
+fn finds_vectors<T: Num>() {
+    let stream = stream();
+    let mut blas = Blas::new(&stream).unwrap();
+    for n in [0, 1, 2, 3, 7, 63, 64, 65, 130, 300, 301, 520] {
+        let (a, values) = known::<T>(n, n as u32 + 2);
+        let (found, _) = solve_vectors::<T>(&mut blas, &a, &format!("size {n}"));
+        let limit = 300.0 * (n as f64).sqrt() * T::EPS;
+        assert_same(&found, &values, limit, &format!("size {n}"));
+    }
+}
+#[test]
+fn finds_vectors_f32() {
+    finds_vectors::<f32>();
+}
+#[test]
+fn finds_vectors_f64() {
+    finds_vectors::<f64>();
+}
+#[test]
+fn finds_vectors_c32() {
+    finds_vectors::<Complex<f32>>();
+}
+#[test]
+fn finds_vectors_c64() {
+    finds_vectors::<Complex<f64>>();
+}
+
+/// Elements of the vectors grow out of the range of the type here, unless they are scaled.
+fn vectors_of_difficult_matrices<T: Num>() {
+    let stream = stream();
+    let mut blas = Blas::new(&stream).unwrap();
+    let one = C::new(1.0, 0.0);
+    for n in [2, 70, 200, 340] {
+        let mut next = numbers(9);
+        let band = |below: f64, middle: f64, above: f64| {
+            let mut a = vec![C::default(); n * n];
+            for k in 0..n {
+                a[k + k * n] = one * middle;
+                if k + 1 < n {
+                    a[k + 1 + k * n] = one * below;
+                    a[k + (k + 1) * n] = one * above;
+                }
+            }
+            a
+        };
+        // A single vector for all values.
+        solve_vectors::<T>(&mut blas, &band(0.0, 2.0, 1.0), &format!("one vector, {n}"));
+        solve_vectors::<T>(&mut blas, &band(0.0, 0.0, 1.0), &format!("only zeros, {n}"));
+        solve_vectors::<T>(
+            &mut blas,
+            &band(-1.0, 0.0, 1.0),
+            &format!("only pairs, {n}"),
+        );
+        solve_vectors::<T>(&mut blas, &band(-1.9, 2.0, -0.1), &format!("flow, {n}"));
+        // Values that are close together, below large elements.
+        let mut a = band(0.0, 0.0, 0.0);
+        for (i, x) in a.iter_mut().enumerate() {
+            let (row, column) = (i % n, i / n);
+            if row <= column {
+                *x = one
+                    * if row < column {
+                        next()
+                    } else {
+                        0.01 * row as f64 / n as f64
+                    };
+            }
+        }
+        solve_vectors::<T>(&mut blas, &a, &format!("close, {n}"));
+        let tiny: Vec<C> = a.iter().map(|x| x * 1e-30).collect();
+        solve_vectors::<T>(&mut blas, &tiny, &format!("tiny, {n}"));
+        // Every direction is an eigenvector, so they should all be different.
+        for a in [band(0.0, 0.0, 0.0), band(0.0, 5.0, 0.0)] {
+            let (_, v) = solve_vectors::<T>(&mut blas, &a, "all the same");
+            for (i, x) in v.iter().enumerate() {
+                assert_eq!(x.norm(), f64::from(i % (n + 1) == 0));
+            }
+        }
+    }
+}
+#[test]
+fn vectors_of_difficult_matrices_real() {
+    vectors_of_difficult_matrices::<f32>();
+    vectors_of_difficult_matrices::<f64>();
+}
+#[test]
+fn vectors_of_difficult_matrices_complex() {
+    vectors_of_difficult_matrices::<Complex<f32>>();
+    vectors_of_difficult_matrices::<Complex<f64>>();
+}
+
+/// They belong to the matrix as it was before it was balanced.
+#[test]
+fn vectors_of_uneven_matrices() {
+    let stream = stream();
+    let mut blas = Blas::new(&stream).unwrap();
+    for n in [50, 320] {
+        let (a, _) = known::<f64>(n, 6);
+        let power = |i: usize| ((i * 7 % 11) as f64 - 5.0).exp2();
+        let a = a.iter().enumerate();
+        let a: Vec<C> = a.map(|(i, x)| x * power(i / n) / power(i % n)).collect();
+        solve_vectors::<f64>(&mut blas, &a, &format!("uneven, {n}"));
     }
 }
