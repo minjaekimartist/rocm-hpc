@@ -1134,3 +1134,76 @@ fn condition_numbers() {
     let lu = Lu::new(&mut blas, MatMut::new(&mut empty, 0, 0).unwrap()).unwrap();
     assert_eq!(lu.condition(&mut blas).unwrap(), 1.0);
 }
+
+/// The sizes at which the factorization is put together from blocks.
+#[test]
+fn cholesky_finds_where_it_fails() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (n, bad) in [
+        (64, 63),
+        (65, 64),
+        (200, 0),
+        (200, 100),
+        (200, 199),
+        (333, 130),
+    ] {
+        let diagonal = |i: usize, bad: usize| match i % (n + 1) {
+            0 if i / n == bad => -1.0,
+            0 => 2.0,
+            _ => 0.0,
+        };
+        let one: Vec<f64> = (0..n * n).map(|i| diagonal(i, bad)).collect();
+        let mut a = Buffer::from_slice(&s, &one).unwrap();
+        let r = Cholesky::new(&mut blas, MatMut::new(&mut a, n, n).unwrap()).map(drop);
+        assert_eq!(r, Err(Error::NotPositiveDefinite { size: bad + 1 }), "{n}");
+
+        // Only the second of three.
+        let all = (0..3).flat_map(|m| (0..n * n).map(move |i| (m, i)));
+        let all = all.map(|(m, i)| diagonal(i, if m == 1 { bad } else { n }));
+        let mut a = Buffer::from_slice(&s, &all.collect::<Vec<f64>>()).unwrap();
+        let a = BatchMut::new(&mut a, n, n, 3).unwrap();
+        assert_eq!(CholeskyBatch::new(&mut blas, a).unwrap().failed(), [1]);
+    }
+}
+
+/// rocSOLVER's own factorization of large matrices goes wrong when several streams use the
+/// GPU, in up to 6 % of calls.
+#[test]
+fn cholesky_is_right_on_a_busy_gpu() {
+    let work = |seed: u32| {
+        let s = stream();
+        let mut blas = Blas::new(&s).unwrap();
+        for (n, count, runs) in [(600, 1, 60), (200, 20, 40)] {
+            let m = Mat::random::<f64>(n, n, seed);
+            // Symmetric, with a strong diagonal.
+            let t = m.t();
+            let sum = m.x.iter().zip(&t.x).map(|(a, b)| a + b);
+            let one = Mat {
+                x: sum.collect(),
+                ..m
+            };
+            let one = one.map(|r, c, x| if r == c { 3.0 * n as f64 } else { x });
+            let all = one.x.repeat(count);
+            let mut first = None;
+            for run in 0..runs {
+                let mut a = Buffer::from_slice(&s, &all).unwrap();
+                if count == 1 {
+                    Cholesky::new(&mut blas, MatMut::new(&mut a, n, n).unwrap()).unwrap();
+                } else {
+                    let a = BatchMut::new(&mut a, n, n, count).unwrap();
+                    let batch = CholeskyBatch::new(&mut blas, a).unwrap();
+                    assert!(batch.failed().is_empty(), "{n} x{count} run {run}");
+                }
+                let got = s.read(&a).unwrap();
+                let first = first.get_or_insert_with(|| got.clone());
+                assert!(*first == got, "{n} x{count} run {run}: another result");
+            }
+        }
+    };
+    std::thread::scope(|threads| {
+        for seed in 1..=4 {
+            threads.spawn(move || work(seed));
+        }
+    });
+}

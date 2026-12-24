@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod batch;
+mod cholesky;
 mod condition;
 mod noise;
 mod svd;
@@ -153,18 +154,20 @@ impl<'a, T: Field> Cholesky<'a, T> {
     ///
     /// Returns [`Error::NotPositiveDefinite`] if it is not.
     pub fn new(blas: &mut Blas<'_>, a: MatMut<'a, T>) -> Result<Self> {
-        let n = square("Cholesky", &a)?;
-        let ld = int(a.ld)?;
+        square("Cholesky", &a)?;
         a.memory.use_on(blas.stream())?;
-        let info = factor(blas, "rocsolver_potrf", n, |handle, info| {
-            // SAFETY: `a` is a valid matrix of this size on this device.
-            unsafe { T::potrf(handle, LOWER, n, a.ptr, ld, info) }
-        })?;
-        match info {
+        let (n, ld) = (a.rows, a.ld);
+        let one = cholesky::Matrices {
+            a: a.ptr,
+            n,
+            ld,
+            stride: ld.checked_mul(n).ok_or(Error::SizeOverflow)?,
+            count: 1,
+        };
+        // SAFETY: `a` is a valid matrix of this size on this device.
+        match unsafe { cholesky::factor(blas, &one)? }[0] {
             0 => Ok(Cholesky { factor: a }),
-            size => Err(Error::NotPositiveDefinite {
-                size: size as usize,
-            }),
+            size => Err(Error::NotPositiveDefinite { size }),
         }
     }
 
@@ -413,9 +416,6 @@ mod sealed {
               p: *const i32, b: *mut Self, ldb: i32)
             = rs::rocsolver_sgetrs, rs::rocsolver_dgetrs, rs::rocsolver_cgetrs,
               rs::rocsolver_zgetrs;
-        potrf(part: rb::rocblas_fill, n: i32, a: *mut Self, lda: i32, info: *mut i32)
-            = rs::rocsolver_spotrf, rs::rocsolver_dpotrf, rs::rocsolver_cpotrf,
-              rs::rocsolver_zpotrf;
         potrs(part: rb::rocblas_fill, n: i32, count: i32, a: *mut Self, lda: i32,
               b: *mut Self, ldb: i32)
             = rs::rocsolver_spotrs, rs::rocsolver_dpotrs, rs::rocsolver_cpotrs,

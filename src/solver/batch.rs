@@ -142,15 +142,18 @@ impl<'a, T: Field> CholeskyBatch<'a, T> {
     /// Matrices that are not positive definite are not an error, so that they do not
     /// get in the way of the others. **Check [`failed`](Self::failed).**
     pub fn new(blas: &mut Blas<'_>, a: BatchMut<'a, T>) -> Result<Self> {
-        let n = square("CholeskyBatch", &a.first)?;
-        let (ld, stride, count) = (int(a.first.ld)?, a.stride as i64, int(a.count)?);
+        square("CholeskyBatch", &a.first)?;
         a.first.memory.use_on(blas.stream())?;
-        let name = "rocsolver_potrf_strided_batched";
-        let failed = factor_all(blas, name, n, a.count, |handle, info| {
-            // SAFETY: `a` has valid matrices of this size on this device that do not
-            // overlap.
-            unsafe { T::potrf_batch(handle, LOWER, n, a.first.ptr, ld, stride, info, count) }
-        })?;
+        let all = cholesky::Matrices {
+            a: a.first.ptr,
+            n: a.first.rows,
+            ld: a.first.ld,
+            stride: a.stride,
+            count: a.count,
+        };
+        // SAFETY: `a` has valid matrices of this size on this device that do not overlap.
+        let info = unsafe { cholesky::factor(blas, &all)? };
+        let failed = (0..info.len()).filter(|&i| info[i] != 0).collect();
         Ok(CholeskyBatch { factors: a, failed })
     }
 
@@ -218,11 +221,21 @@ fn systems<T: Field>(
 
 pub(super) mod sealed {
     use crate::{
-        blas::functions::functions,
+        blas::{Float, functions::functions},
         sys::{rocblas as rb, rocsolver as rs},
     };
 
     functions! { Batched:
+        trsm_batch(side: rb::rocblas_side, part: rb::rocblas_fill, op: rb::rocblas_operation,
+              diagonal: rb::rocblas_diagonal, m: i32, n: i32, alpha: *const Self,
+              a: *const Self, lda: i32, sa: i64, b: *mut Self, ldb: i32, sb: i64, count: i32)
+            = rb::rocblas_strsm_strided_batched, rb::rocblas_dtrsm_strided_batched,
+              rb::rocblas_ctrsm_strided_batched, rb::rocblas_ztrsm_strided_batched;
+        herk_batch(part: rb::rocblas_fill, op: rb::rocblas_operation, n: i32, k: i32,
+              alpha: *const <Self as Float>::Real, a: *const Self, lda: i32, sa: i64,
+              beta: *const <Self as Float>::Real, c: *mut Self, ldc: i32, sc: i64, count: i32)
+            = rb::rocblas_ssyrk_strided_batched, rb::rocblas_dsyrk_strided_batched,
+              rb::rocblas_cherk_strided_batched, rb::rocblas_zherk_strided_batched;
         getrf_batch(m: i32, n: i32, a: *mut Self, lda: i32, sa: i64, p: *mut i32, sp: i64,
               info: *mut i32, count: i32)
             = rs::rocsolver_sgetrf_strided_batched, rs::rocsolver_dgetrf_strided_batched,
