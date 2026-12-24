@@ -153,19 +153,24 @@ fn gemm_bf16() {
 /// is kept in f32.
 #[test]
 fn half_precision_accumulates_in_f32() {
-    fn sum<T: Num>() -> f32 {
+    fn sum<T: Num>(tune: bool) -> f32 {
         let s = stream();
+        let mut blas = Blas::new(&s).unwrap();
         let ones = Buffer::from_slice(&s, &[T::new(1.0); 8192]).unwrap();
         let mut c = Buffer::<T>::zeroed(&s, 1).unwrap();
         let v = MatRef::new(&ones, 8192, 1).unwrap();
+        let (one, zero) = (1.0.into(), 0.0.into());
+        if tune {
+            let out = MatMut::new(&mut c, 1, 1).unwrap();
+            blas.tune(one, v.t(), v, zero, out).unwrap();
+        }
         let out = MatMut::new(&mut c, 1, 1).unwrap();
-        Blas::new(&s)
-            .unwrap()
-            .gemm(1.0.into(), v.t(), v, 0.0.into(), out)
-            .unwrap();
+        blas.gemm(one, v.t(), v, zero, out).unwrap();
         s.read(&c).unwrap()[0].get()
     }
-    assert_eq!((sum::<f16>(), sum::<bf16>()), (8192.0, 8192.0));
+    for tune in [false, true] {
+        assert_eq!((sum::<f16>(tune), sum::<bf16>(tune)), (8192.0, 8192.0));
+    }
 }
 
 #[test]
@@ -248,6 +253,68 @@ fn drops_wait_for_running_gemm() {
     assert!(s.read(&c).unwrap().iter().all(|&x| x == 4.0 * n as f32));
 }
 
+/// Tuned products must still be exact, also with other buffers, and only products
+/// that are the same may use the kernel.
+fn tunes<T: Num>(max: usize) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let (m, n, k) = (36, 3, 100);
+    let mut product = |ld: usize, alpha: f32, beta: f32, seed: usize, tune: bool| {
+        let (a, b) = (
+            ints::<T>(ld * m, seed, max),
+            ints::<T>(k * n, seed + 1, max),
+        );
+        let mut c = ints::<T>(m * n, seed + 2, max);
+        let ga = Buffer::from_slice(&s, &a).unwrap();
+        let gb = Buffer::from_slice(&s, &b).unwrap();
+        let mut gc = Buffer::from_slice(&s, &c).unwrap();
+        let va = MatRef::with_layout(&ga, 0, k, m, ld).unwrap().t();
+        let vb = MatRef::new(&gb, k, n).unwrap();
+        let vc = MatMut::new(&mut gc, m, n).unwrap();
+        if tune {
+            let t = blas.tune(alpha.into(), va, vb, beta.into(), vc).unwrap();
+            assert!(t.after <= t.before && !t.after.is_zero(), "{t:?}");
+            return;
+        }
+        blas.gemm(alpha.into(), va, vb, beta.into(), vc).unwrap();
+        for (i, c) in c.iter_mut().enumerate() {
+            let (row, col) = (i % m, i / m);
+            let sum = |l: usize| a[l + row * ld].get() * b[l + col * k].get();
+            *c = T::new(alpha * (0..k).map(sum).sum::<f32>() + beta * c.get());
+        }
+        assert!(s.read(&gc).unwrap() == c, "{ld} {alpha} {beta} {seed}");
+    };
+    product(k, 1.0, 1.0, 1, true);
+    for seed in 2..5 {
+        product(k, 1.0, 1.0, seed, false);
+        product(k + 4, 1.0, 1.0, seed, false);
+        product(k, 2.0, 1.0, seed, false);
+        product(k, 1.0, 0.0, seed, false);
+    }
+    product(k, 1.0, 0.0, 1, true);
+    product(k, 1.0, 0.0, 6, false);
+}
+
+#[test]
+fn tuned_f32() {
+    tunes::<f32>(8);
+}
+
+#[test]
+fn tuned_f64() {
+    tunes::<f64>(8);
+}
+
+#[test]
+fn tuned_f16() {
+    tunes::<f16>(2);
+}
+
+#[test]
+fn tuned_bf16() {
+    tunes::<bf16>(1);
+}
+
 #[test]
 fn misuse_is_an_error() {
     let s = stream();
@@ -269,6 +336,17 @@ fn misuse_is_an_error() {
     assert_eq!(e.to_string(), "cannot multiply 2x3 by 2x3 into 2x2");
     blas.gemm(1.0, v, v.t(), 0.0, MatMut::new(&mut c, 2, 2).unwrap())
         .unwrap();
+    let e = blas.tune(1.0, v, v, 0.0, MatMut::new(&mut c, 2, 2).unwrap());
+    assert!(matches!(e, Err(Error::ShapeMismatch { .. })));
+    let empty = MatRef::new(&a, 0, 2).unwrap();
+    let t = blas.tune(
+        1.0,
+        empty.t(),
+        empty,
+        1.0,
+        MatMut::new(&mut c, 2, 2).unwrap(),
+    );
+    assert!(t.unwrap().after.is_zero());
 
     let Some(other) = Device::all()
         .unwrap()

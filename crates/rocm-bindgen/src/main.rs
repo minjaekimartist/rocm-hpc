@@ -243,6 +243,10 @@ fn generate(lib: &Lib, rocm: &Path, out: &Path) -> Result<(), String> {
         b = b.blocklist_type("i?hip(Stream|Event)_t");
     }
 
+    if lib.name == "rocblas" {
+        // Lists the kernels that can compute a product.
+        b = b.clang_arg("-DROCBLAS_BETA_FEATURES_API");
+    }
     if lib.name == "miopen" {
         // Group/layer norm, fused Adam, RoPE, ... are exported but hidden by default.
         b = b.clang_arg("-DMIOPEN_BETA_API");

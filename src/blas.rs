@@ -11,7 +11,12 @@ use crate::{
 };
 use bytemuck::Pod;
 pub use half::{bf16, f16};
-use std::{marker::PhantomData, ptr::null_mut};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 
 /// A read-only matrix stored **column by column** in a [`Buffer`].
 #[derive(Debug, Clone, Copy)]
@@ -298,6 +303,45 @@ fn check_batch(
 pub struct Blas<'s> {
     raw: rb::rocblas_handle,
     stream: &'s Stream,
+    /// The kernels that [`tune`](Self::tune) found.
+    tuned: HashMap<Product, i32>,
+}
+
+/// Everything that rocBLAS chooses a kernel by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Product {
+    ty: u32,
+    transposed: [bool; 2],
+    /// `m`, `n`, `k`, and the distance between columns of each matrix.
+    sizes: [i64; 6],
+    factors: [[u8; 8]; 2],
+}
+
+impl Product {
+    fn new<T: Scalar>(g: &sealed::Gemm<T>) -> Self {
+        let none = rb::rocblas_operation::rocblas_operation_none;
+        let bytes = |factor: T::Factor| {
+            let mut all = [0; 8];
+            all[..size_of::<T::Factor>()].copy_from_slice(bytemuck::bytes_of(&factor));
+            all
+        };
+        Product {
+            ty: T::DATA.0,
+            transposed: [g.a.op != none, g.b.op != none],
+            sizes: [g.m, g.n, g.k, g.a.ld, g.b.ld, g.ldc],
+            factors: [bytes(g.alpha), bytes(g.beta)],
+        }
+    }
+}
+
+/// What [`Blas::tune`] achieved: how long the product takes on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuned {
+    /// With the kernel that rocBLAS chooses.
+    pub before: Duration,
+    /// With the one that is used from now on. The same as `before` if none was
+    /// clearly faster.
+    pub after: Duration,
 }
 
 // SAFETY: a handle may move between threads, but not be used by two at once,
@@ -312,7 +356,11 @@ impl<'s> Blas<'s> {
             // the current device and outlives the handle.
             unsafe {
                 check_blas("rocblas_create_handle", rb::rocblas_create_handle(&mut raw))?;
-                let blas = Blas { raw, stream };
+                let blas = Blas {
+                    raw,
+                    stream,
+                    tuned: HashMap::new(),
+                };
                 check_blas(
                     "rocblas_set_stream",
                     rb::rocblas_set_stream(raw, stream.as_raw()),
@@ -413,7 +461,110 @@ impl<'s> Blas<'s> {
         self.run(alpha, a, b, beta, &c.first, c.stride, c.count)
     }
 
-    /// Takes `c` by reference only to share code. The caller owns it mutably.
+    /// Finds the fastest kernel for a product, which [`gemm`](Self::gemm) then uses
+    /// for it.
+    ///
+    /// rocBLAS has hundreds of kernels and guesses which one is best. For some sizes,
+    /// another is several times as fast. This tries all of them, which can take
+    /// seconds, so it is for products that you compute thousands of times.
+    ///
+    /// Takes the same arguments as [`gemm`](Self::gemm), but leaves **meaningless
+    /// values in `c`**. Applies to products with the same element type, sizes, layouts,
+    /// transposes, `alpha` and `beta`, for as long as this `Blas` exists. The buffers
+    /// can be others. Results can differ in the last digit, because kernels add
+    /// numbers in different orders.
+    ///
+    /// Nothing else should use the GPU meanwhile, or the times are wrong. This uses a
+    /// beta feature of rocBLAS.
+    pub fn tune<T: Scalar>(
+        &mut self,
+        alpha: T::Factor,
+        a: MatRef<'_, T>,
+        b: MatRef<'_, T>,
+        beta: T::Factor,
+        c: MatMut<'_, T>,
+    ) -> Result<Tuned> {
+        let g = self.prepare(alpha, a.repeat(1), b.repeat(1), beta, &c, 0, 1)?;
+        if g.m == 0 || g.n == 0 || g.k == 0 {
+            let none = Duration::ZERO;
+            return Ok(Tuned {
+                before: none,
+                after: none,
+            });
+        }
+        let stream = self.stream;
+        let (before, best) = stream.device().with_current(|| {
+            // SAFETY: as in `run`.
+            let list = |list, count: &mut i32| unsafe {
+                let code = sealed::kernels(&g, list, count);
+                check_blas("rocblas_gemm_ex_get_solutions", code)
+            };
+            let mut count = 0;
+            list(null_mut(), &mut count)?;
+            let mut kernels = vec![0; count as usize];
+            list(kernels.as_mut_ptr(), &mut count)?;
+            kernels.truncate(count as usize);
+            // Time for each of several runs in a row. `None` if a kernel does not work.
+            let time = |kernel: Option<i32>, runs: u32| -> Result<Option<Duration>> {
+                stream.synchronize()?;
+                let start = Instant::now();
+                for _ in 0..runs {
+                    // SAFETY: as in `run`.
+                    let code = unsafe {
+                        match kernel {
+                            Some(kernel) => sealed::gemm_with(&g, kernel),
+                            None => T::gemm(&g),
+                        }
+                    };
+                    if check_blas("rocblas_gemm", code).is_err() {
+                        return Ok(None);
+                    }
+                }
+                stream.synchronize()?;
+                Ok(Some(start.elapsed() / runs))
+            };
+            // The GPU needs a moment to reach its full speed.
+            time(None, 50)?;
+            let mut rough = Vec::new();
+            for &kernel in &kernels {
+                time(Some(kernel), 1)?; // loads it
+                if let Some(t) = time(Some(kernel), 2)? {
+                    rough.push((t, kernel));
+                }
+            }
+            rough.sort();
+            // The best ones again, more precisely.
+            let precise = |kernel| -> Result<Duration> {
+                let mut best = Duration::MAX;
+                for _ in 0..3 {
+                    best = best.min(time(kernel, 20)?.unwrap_or(Duration::MAX));
+                }
+                Ok(best)
+            };
+            let before = precise(None)?;
+            let mut best = (before, None);
+            for &(_, kernel) in rough.iter().take(12) {
+                best = best.min((precise(Some(kernel))?, Some(kernel)));
+            }
+            Ok::<_, Error>((before, best))
+        })?;
+        let product = Product::new(&g);
+        // Smaller differences may be chance.
+        match best {
+            (after, Some(kernel)) if after < before.mul_f64(0.95) => {
+                self.tuned.insert(product, kernel);
+                Ok(Tuned { before, after })
+            }
+            _ => {
+                self.tuned.remove(&product);
+                Ok(Tuned {
+                    before,
+                    after: before,
+                })
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run<T: Scalar>(
         &mut self,
@@ -425,6 +576,39 @@ impl<'s> Blas<'s> {
         stride_c: usize,
         count: usize,
     ) -> Result<()> {
+        let g = self.prepare(alpha, a, b, beta, c, stride_c, count)?;
+        let tuned = match count {
+            1 if !self.tuned.is_empty() => self.tuned.get(&Product::new(&g)),
+            _ => None,
+        };
+        self.stream.device().with_current(|| {
+            // SAFETY: all matrices are in bounds and on this device, the shapes
+            // agree, outputs do not overlap each other, and `c` is borrowed
+            // mutably so it overlaps no input. Host scalars are read before the
+            // call returns, and dropping the buffers early is fine.
+            check_blas("rocblas_gemm", unsafe {
+                match tuned {
+                    Some(&kernel) => sealed::gemm_with(&g, kernel),
+                    None => T::gemm(&g),
+                }
+            })
+        })
+    }
+
+    /// Checks the shapes, and waits for other streams that use the matrices.
+    ///
+    /// Takes `c` by reference only to share code. The caller owns it mutably.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare<T: Scalar>(
+        &mut self,
+        alpha: T::Factor,
+        a: BatchRef<'_, T>,
+        b: BatchRef<'_, T>,
+        beta: T::Factor,
+        c: &MatMut<'_, T>,
+        stride_c: usize,
+        count: usize,
+    ) -> Result<sealed::Gemm<T>> {
         let ((m, k), (kb, n)) = (a.shape(), b.shape());
         if k != kb || c.shape() != (m, n) {
             return Err(Error::ShapeMismatch {
@@ -443,7 +627,7 @@ impl<'s> Blas<'s> {
             ld: x.first.ld as i64,
             stride: x.stride as i64,
         };
-        let args = sealed::Gemm {
+        Ok(sealed::Gemm {
             handle: self.raw,
             m: m as i64,
             n: n as i64,
@@ -456,13 +640,6 @@ impl<'s> Blas<'s> {
             ldc: c.ld as i64,
             stride_c: stride_c as i64,
             count: count as i64,
-        };
-        self.stream.device().with_current(|| {
-            // SAFETY: all matrices are in bounds and on this device, the shapes
-            // agree, outputs do not overlap each other, and `c` is borrowed
-            // mutably so it overlaps no input. Host scalars are read before the
-            // call returns, and dropping the buffers early is fine.
-            check_blas("rocblas_gemm", unsafe { T::gemm(&args) })
         })
     }
 
@@ -489,7 +666,7 @@ impl Drop for Blas<'_> {
 /// Matrix element types: `f32`, `f64`, [`f16`](struct@f16) and [`bf16`].
 pub trait Scalar: Pod + sealed::Sealed {
     /// Type of the scalars `alpha` and `beta`.
-    type Factor: Copy;
+    type Factor: Pod;
 }
 impl Scalar for f32 {
     type Factor = f32;
@@ -530,6 +707,11 @@ mod sealed {
     }
 
     pub trait Sealed: Sized {
+        const DATA: rb::rocblas_datatype;
+        /// Of sums and of the scalars.
+        const COMPUTE: rb::rocblas_datatype;
+        /// Computes with the kernel that rocBLAS chooses.
+        ///
         /// # Safety
         /// As for the rocBLAS function.
         unsafe fn gemm(g: &Gemm<Self>) -> rb::rocblas_status
@@ -538,8 +720,10 @@ mod sealed {
     }
 
     macro_rules! same_precision {
-        ($t:ty, $f:path) => {
+        ($t:ty, $dt:ident, $f:path) => {
             impl Sealed for $t {
+                const DATA: rb::rocblas_datatype = rb::rocblas_datatype::$dt;
+                const COMPUTE: rb::rocblas_datatype = Self::DATA;
                 unsafe fn gemm(g: &Gemm<Self>) -> rb::rocblas_status {
                     // SAFETY: guaranteed by the caller.
                     unsafe {
@@ -553,54 +737,128 @@ mod sealed {
             }
         };
     }
-    same_precision!(f32, rb::rocblas_sgemm_strided_batched_64);
-    same_precision!(f64, rb::rocblas_dgemm_strided_batched_64);
+    same_precision!(
+        f32,
+        rocblas_datatype_f32_r,
+        rb::rocblas_sgemm_strided_batched_64
+    );
+    same_precision!(
+        f64,
+        rocblas_datatype_f64_r,
+        rb::rocblas_dgemm_strided_batched_64
+    );
 
-    /// Stored as `$dt`, computed in f32.
     macro_rules! computed_in_f32 {
         ($t:ty, $dt:ident) => {
             impl Sealed for $t {
+                const DATA: rb::rocblas_datatype = rb::rocblas_datatype::$dt;
+                const COMPUTE: rb::rocblas_datatype = rb::rocblas_datatype::rocblas_datatype_f32_r;
                 unsafe fn gemm(g: &Gemm<Self>) -> rb::rocblas_status {
-                    let dt = rb::rocblas_datatype::$dt;
-                    // SAFETY: guaranteed by the caller. The output `d` may be
-                    // the same matrix as `c`.
-                    unsafe {
-                        rb::rocblas_gemm_strided_batched_ex_64(
-                            g.handle,
-                            g.a.op,
-                            g.b.op,
-                            g.m,
-                            g.n,
-                            g.k,
-                            (&raw const g.alpha).cast(),
-                            g.a.ptr.cast(),
-                            dt,
-                            g.a.ld,
-                            g.a.stride,
-                            g.b.ptr.cast(),
-                            dt,
-                            g.b.ld,
-                            g.b.stride,
-                            (&raw const g.beta).cast(),
-                            g.c.cast(),
-                            dt,
-                            g.ldc,
-                            g.stride_c,
-                            g.c.cast(),
-                            dt,
-                            g.ldc,
-                            g.stride_c,
-                            g.count,
-                            rb::rocblas_datatype::rocblas_datatype_f32_r,
-                            rb::rocblas_gemm_algo::rocblas_gemm_algo_standard,
-                            0,
-                            rb::rocblas_gemm_flags::rocblas_gemm_flags_none.0,
-                        )
-                    }
+                    let standard = rb::rocblas_gemm_algo::rocblas_gemm_algo_standard;
+                    // SAFETY: guaranteed by the caller.
+                    unsafe { any_type(g, standard, 0) }
                 }
             }
         };
     }
     computed_in_f32!(f16, rocblas_datatype_f16_r);
     computed_in_f32!(bf16, rocblas_datatype_bf16_r);
+
+    /// Computes with one of the [`kernels`].
+    ///
+    /// # Safety
+    /// As for the rocBLAS function.
+    pub unsafe fn gemm_with<T: Scalar>(g: &Gemm<T>, kernel: i32) -> rb::rocblas_status {
+        let by_index = rb::rocblas_gemm_algo::rocblas_gemm_algo_solution_index;
+        // SAFETY: guaranteed by the caller.
+        unsafe { any_type(g, by_index, kernel) }
+    }
+
+    unsafe fn any_type<T: Scalar>(
+        g: &Gemm<T>,
+        algo: rb::rocblas_gemm_algo,
+        kernel: i32,
+    ) -> rb::rocblas_status {
+        // SAFETY: guaranteed by the caller. The output `d` may be the same matrix as
+        // `c`.
+        unsafe {
+            rb::rocblas_gemm_strided_batched_ex_64(
+                g.handle,
+                g.a.op,
+                g.b.op,
+                g.m,
+                g.n,
+                g.k,
+                (&raw const g.alpha).cast(),
+                g.a.ptr.cast(),
+                T::DATA,
+                g.a.ld,
+                g.a.stride,
+                g.b.ptr.cast(),
+                T::DATA,
+                g.b.ld,
+                g.b.stride,
+                (&raw const g.beta).cast(),
+                g.c.cast(),
+                T::DATA,
+                g.ldc,
+                g.stride_c,
+                g.c.cast(),
+                T::DATA,
+                g.ldc,
+                g.stride_c,
+                g.count,
+                T::COMPUTE,
+                algo,
+                kernel,
+                rb::rocblas_gemm_flags::rocblas_gemm_flags_none.0,
+            )
+        }
+    }
+
+    /// Lists the kernels for one product, or only counts them if `list` is null.
+    ///
+    /// # Safety
+    /// As for the rocBLAS function. `list` has room for `count` numbers.
+    pub unsafe fn kernels<T: Scalar>(
+        g: &Gemm<T>,
+        list: *mut i32,
+        count: &mut i32,
+    ) -> rb::rocblas_status {
+        let int = |n: i64| i32::try_from(n).ok();
+        let sizes = [g.m, g.n, g.k, g.a.ld, g.b.ld, g.ldc].map(int);
+        let [Some(m), Some(n), Some(k), Some(lda), Some(ldb), Some(ldc)] = sizes else {
+            return rb::rocblas_status::rocblas_status_invalid_size;
+        };
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            rb::rocblas_gemm_ex_get_solutions(
+                g.handle,
+                g.a.op,
+                g.b.op,
+                m,
+                n,
+                k,
+                (&raw const g.alpha).cast(),
+                g.a.ptr.cast(),
+                T::DATA,
+                lda,
+                g.b.ptr.cast(),
+                T::DATA,
+                ldb,
+                (&raw const g.beta).cast(),
+                g.c.cast_const().cast(),
+                T::DATA,
+                ldc,
+                g.c.cast(),
+                T::DATA,
+                ldc,
+                T::COMPUTE,
+                rb::rocblas_gemm_algo::rocblas_gemm_algo_solution_index,
+                rb::rocblas_gemm_flags::rocblas_gemm_flags_none.0,
+                list,
+                count,
+            )
+        }
+    }
 }

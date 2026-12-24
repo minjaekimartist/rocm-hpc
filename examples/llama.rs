@@ -16,6 +16,9 @@
 //!
 //! A third argument sets how many tokens to write at most.
 //!
+//! With `--tune` at the end, it first looks for the fastest matrix products, see
+//! [`Blas::tune`]. That takes some seconds, but can pay off for long texts.
+//!
 //! To chat, use a model that was made for it, such as
 //! [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct).
 //! It also needs `tokenizer_config.json`, which has the format of its chats. A system
@@ -325,6 +328,22 @@ fn linear<T: Number>(
     blas.gemm(1.0, w, x, keep, MatMut::new(y, outputs, n)?)
 }
 
+/// Prepares for calls of [`linear`] with the same sizes. Overwrites `y`.
+fn tune<T: Number>(
+    blas: &mut Blas,
+    w: &Buffer<T>,
+    [outputs, inputs]: [usize; 2],
+    x: &Buffer<T>,
+    n: usize,
+    keep: f32,
+    y: &mut Buffer<T>,
+) -> hpc::Result<()> {
+    let w = MatRef::new(w, inputs, outputs)?.t();
+    let x = MatRef::new(x, inputs, n)?;
+    blas.tune(1.0, w, x, keep, MatMut::new(y, outputs, n)?)?;
+    Ok(())
+}
+
 impl<'s, T: Number> Model<'s, T> {
     /// `dir` has `config.json` and the weights.
     fn load(s: &'s Stream, dir: &Path, [batch, context]: [usize; 2], step: usize) -> Result<Self> {
@@ -388,6 +407,27 @@ impl<'s, T: Number> Model<'s, T> {
             scores: Buffer::zeroed(s, batch * c.vocab)?,
             config: c,
         })
+    }
+
+    /// Finds the fastest matrix products for writing `batch` texts at once.
+    fn tune(&mut self) -> hpc::Result<()> {
+        let (c, n) = (&self.config, self.batch);
+        self.cache.clear_all();
+        let Some(layer) = self.layers.first() else {
+            return Ok(());
+        };
+        let head = self.head.as_ref().unwrap_or(&self.embedding);
+        let [gate, active, _] = &mut self.wide;
+        // The same as in `extend` and `next`. All layers have the same sizes.
+        let (blas, x) = (&mut self.blas, &self.normed);
+        let keep = if c.biased { 1.0 } else { 0.0 };
+        let shape = [c.qkv(), c.width];
+        tune(blas, &layer.qkv, shape, x, n, keep, &mut self.projected)?;
+        tune(blas, &layer.gate, [c.hidden, c.width], x, n, 0.0, gate)?;
+        let (x, y) = (&self.mixed, &mut self.state);
+        tune(blas, &layer.out, [c.width, c.width], x, n, 1.0, y)?;
+        tune(blas, &layer.down, [c.width, c.hidden], active, n, 1.0, y)?;
+        tune(blas, head, [c.vocab, c.width], x, n, 0.0, &mut self.scores)
     }
 
     /// Continues each text with up to `step` new tokens, or none. Leaves a
@@ -758,7 +798,9 @@ fn show(piece: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let tune = args.pop_if(|last| last == "--tune").is_some();
+    let mut args = args.into_iter();
     let dir = args.next().unwrap_or("models/SmolLM2-135M".into());
     let prompt = args.next();
     let prompt = prompt.unwrap_or("The three most important inventions are".into());
@@ -776,7 +818,13 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let stream = Stream::new(Device::first_discrete()?)?;
     let mut writer = Writer::<Real>::load(&stream, dir, CONTEXT)?;
-    println!("loaded in {:.1} s\n", start.elapsed().as_secs_f64());
+    println!("loaded in {:.1} s", start.elapsed().as_secs_f64());
+    if tune {
+        let start = Instant::now();
+        writer.model.tune()?;
+        println!("tuned in {:.1} s", start.elapsed().as_secs_f64());
+    }
+    println!();
 
     if let Some(template) = template {
         let mut chat = Chat {
@@ -923,6 +971,7 @@ mod tests {
         let s = stream();
         let tokenizer = tokenizers::from_file(dir.join("tokenizer.json")).unwrap();
         let mut model = Model::<f32>::load(&s, &dir, [1, 64], STEP).unwrap();
+        model.tune().unwrap(); // must not change what it writes
         for case in json(&data("smollm2-135m.json")).as_array().unwrap() {
             let prompt = case["prompt"].as_str().unwrap();
             let encoded = tokenizer.encode(prompt, &EncodeOptions::default());

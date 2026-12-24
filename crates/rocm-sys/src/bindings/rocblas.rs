@@ -17922,3 +17922,118 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn rocblas_abort() -> !;
 }
+unsafe extern "C" {
+    pub fn rocblas_gemm_ex_get_solutions(
+        handle: rocblas_handle,
+        transA: rocblas_operation,
+        transB: rocblas_operation,
+        m: rocblas_int,
+        n: rocblas_int,
+        k: rocblas_int,
+        alpha: *const ::std::os::raw::c_void,
+        a: *const ::std::os::raw::c_void,
+        a_type: rocblas_datatype,
+        lda: rocblas_int,
+        b: *const ::std::os::raw::c_void,
+        b_type: rocblas_datatype,
+        ldb: rocblas_int,
+        beta: *const ::std::os::raw::c_void,
+        c: *const ::std::os::raw::c_void,
+        c_type: rocblas_datatype,
+        ldc: rocblas_int,
+        d: *mut ::std::os::raw::c_void,
+        d_type: rocblas_datatype,
+        ldd: rocblas_int,
+        compute_type: rocblas_datatype,
+        algo: rocblas_gemm_algo,
+        flags: u32,
+        list_array: *mut rocblas_int,
+        list_size: *mut rocblas_int,
+    ) -> rocblas_status;
+}
+unsafe extern "C" {
+    pub fn rocblas_gemm_ex_get_solutions_by_type(
+        handle: rocblas_handle,
+        input_type: rocblas_datatype,
+        output_type: rocblas_datatype,
+        compute_type: rocblas_datatype,
+        flags: u32,
+        list_array: *mut rocblas_int,
+        list_size: *mut rocblas_int,
+    ) -> rocblas_status;
+}
+unsafe extern "C" {
+    pub fn rocblas_gemm_batched_ex_get_solutions(
+        handle: rocblas_handle,
+        transA: rocblas_operation,
+        transB: rocblas_operation,
+        m: rocblas_int,
+        n: rocblas_int,
+        k: rocblas_int,
+        alpha: *const ::std::os::raw::c_void,
+        a: *const ::std::os::raw::c_void,
+        a_type: rocblas_datatype,
+        lda: rocblas_int,
+        b: *const ::std::os::raw::c_void,
+        b_type: rocblas_datatype,
+        ldb: rocblas_int,
+        beta: *const ::std::os::raw::c_void,
+        c: *const ::std::os::raw::c_void,
+        c_type: rocblas_datatype,
+        ldc: rocblas_int,
+        d: *mut ::std::os::raw::c_void,
+        d_type: rocblas_datatype,
+        ldd: rocblas_int,
+        batch_count: rocblas_int,
+        compute_type: rocblas_datatype,
+        algo: rocblas_gemm_algo,
+        flags: u32,
+        list_array: *mut rocblas_int,
+        list_size: *mut rocblas_int,
+    ) -> rocblas_status;
+}
+unsafe extern "C" {
+    pub fn rocblas_gemm_batched_ex_get_solutions_by_type(
+        handle: rocblas_handle,
+        input_type: rocblas_datatype,
+        output_type: rocblas_datatype,
+        compute_type: rocblas_datatype,
+        flags: u32,
+        list_array: *mut rocblas_int,
+        list_size: *mut rocblas_int,
+    ) -> rocblas_status;
+}
+unsafe extern "C" {
+    pub fn rocblas_gemm_strided_batched_ex_get_solutions(
+        handle: rocblas_handle,
+        transA: rocblas_operation,
+        transB: rocblas_operation,
+        m: rocblas_int,
+        n: rocblas_int,
+        k: rocblas_int,
+        alpha: *const ::std::os::raw::c_void,
+        a: *const ::std::os::raw::c_void,
+        a_type: rocblas_datatype,
+        lda: rocblas_int,
+        stride_a: rocblas_stride,
+        b: *const ::std::os::raw::c_void,
+        b_type: rocblas_datatype,
+        ldb: rocblas_int,
+        stride_b: rocblas_stride,
+        beta: *const ::std::os::raw::c_void,
+        c: *const ::std::os::raw::c_void,
+        c_type: rocblas_datatype,
+        ldc: rocblas_int,
+        stride_c: rocblas_stride,
+        d: *mut ::std::os::raw::c_void,
+        d_type: rocblas_datatype,
+        ldd: rocblas_int,
+        stride_d: rocblas_stride,
+        batch_count: rocblas_int,
+        compute_type: rocblas_datatype,
+        algo: rocblas_gemm_algo,
+        flags: u32,
+        list_array: *mut rocblas_int,
+        list_size: *mut rocblas_int,
+    ) -> rocblas_status;
+}
