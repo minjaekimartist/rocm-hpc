@@ -203,10 +203,6 @@ pub(super) mod sealed {
               info: *mut i32, count: i32)
             = rs::rocsolver_sgetrf_strided_batched, rs::rocsolver_dgetrf_strided_batched,
               rs::rocsolver_cgetrf_strided_batched, rs::rocsolver_zgetrf_strided_batched;
-        getrf_wide(m: i64, n: i64, a: *mut Self, lda: i64, sa: i64, p: *mut i64, sp: i64,
-              info: *mut i64, count: i64)
-            = rs::rocsolver_sgetrf_strided_batched_64, rs::rocsolver_dgetrf_strided_batched_64,
-              rs::rocsolver_cgetrf_strided_batched_64, rs::rocsolver_zgetrf_strided_batched_64;
         getrs_batch(op: rb::rocblas_operation, n: i32, columns: i32, a: *mut Self, lda: i32,
               sa: i64, p: *const i32, sp: i64, b: *mut Self, ldb: i32, sb: i64, count: i32)
             = rs::rocsolver_sgetrs_strided_batched, rs::rocsolver_dgetrs_strided_batched,

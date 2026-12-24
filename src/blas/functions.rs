@@ -38,7 +38,6 @@ arguments! {
     *const f32 => *const f32: |x| x;
     *const f64 => *const f64: |x| x;
     *mut i32 => *mut i32: |x| x;
-    *mut i64 => *mut i64: |x| x;
     crate::sys::rocsolver::rocblas_evect => crate::sys::rocsolver::rocblas_evect: |x| x;
 }
 

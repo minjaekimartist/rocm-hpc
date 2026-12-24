@@ -41,6 +41,7 @@ mod lu;
 mod noise;
 mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
+pub(crate) use lu::Kernels as LuKernels;
 use svd::sealed::Number;
 pub use svd::{Svd, singular_values};
 

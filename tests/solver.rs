@@ -1259,3 +1259,116 @@ fn lu_finds_every_pivot_f32() {
 fn lu_finds_every_pivot_f64() {
     lu_finds_every_pivot::<f64>();
 }
+
+/// Large enough for each kind of panel, with sizes far from 1.
+fn lu_of_large<T: Num>(by: &[f64]) {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (i, (n, count)) in [(257, 3), (513, 3), (700, 2), (1100, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        for &by in by {
+            let what = format!("{n} x{count}, by {by:e}");
+            let seeds = 10 * i as u32..;
+            let a: Vec<Mat> = seeds
+                .take(count)
+                .map(|i| Mat::random::<T>(n, n, i))
+                .collect();
+            let a: Vec<Mat> = a.into_iter().map(|a| a.map(|_, _, x| x * by)).collect();
+            let b: Vec<Mat> = (0..count as u32)
+                .map(|i| Mat::random::<T>(n, 2, 50 + i))
+                .collect();
+            let scaled: Vec<Mat> = b.iter().map(|b| b.clone().map(|_, _, x| x * by)).collect();
+            let (mut ga, mut gb) = (GpuBatch::<T>::new(&s, &a), GpuBatch::<T>::new(&s, &scaled));
+            let lu = LuBatch::new(&mut blas, ga.view()).unwrap();
+            assert!(lu.failed().is_empty(), "{what}");
+            lu.solve(&mut blas, gb.view()).unwrap();
+            for ((a, x), b) in a.iter().zip(gb.read(&s)).zip(&b) {
+                solves::<T>(&what, &a.clone().map(|_, _, x| x / by), &x, b);
+            }
+            let factors = ga.read(&s);
+            // One alone gives the same as in a batch.
+            let mut one = Gpu::<T>::new(&s, &a[0]);
+            Lu::new(&mut blas, one.view()).unwrap();
+            let far = one.read(&s).minus(&factors[0]).largest() / by;
+            assert!(far < 1e4 * T::EPS * n as f64, "{what}: {far:e}");
+        }
+    }
+}
+
+#[test]
+fn lu_of_large_f32() {
+    // Below about 1e-34, what is subtracted along the way is too small for `f32`.
+    lu_of_large::<f32>(&[1.0, 1e-30, 1e34]);
+}
+
+#[test]
+fn lu_of_large_f64() {
+    lu_of_large::<f64>(&[1.0, 1e-305, 1e300]);
+}
+
+#[test]
+fn lu_reports_large_singular_matrices() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for (n, column) in [
+        (65, 64),
+        (300, 0),
+        (300, 290),
+        (700, 0),
+        (700, 31),
+        (700, 32),
+        (700, 699),
+    ] {
+        let good = Mat::random::<f64>(n, n, 1);
+        let bad = good.clone().map(|_, c, x| {
+            if c >= column && c < column + 40 {
+                0.0
+            } else {
+                x
+            }
+        });
+        let mut one = Gpu::<f64>::new(&s, &bad);
+        let error = Lu::new(&mut blas, one.view()).map(drop);
+        assert_eq!(error, Err(Error::Singular { column }), "{n}");
+        let mut all = GpuBatch::<f64>::new(&s, &[good.clone(), bad, good.clone()]);
+        assert_eq!(LuBatch::new(&mut blas, all.view()).unwrap().failed(), [1]);
+        let factors = all.read(&s);
+        assert!(factors[0].minus(&factors[2]).largest() == 0.0, "{n}");
+        // NaN is not an error, but must not do any harm.
+        let mut one = Gpu::<f64>::new(&s, &good.map(|_, _, _| f64::NAN));
+        let _ = Lu::new(&mut blas, one.view());
+        one.read(&s);
+    }
+}
+
+#[test]
+fn lu_is_right_on_a_busy_gpu() {
+    let work = |seed: u32| {
+        let s = stream();
+        let mut blas = Blas::new(&s).unwrap();
+        for (n, count, runs) in [(600, 1, 40), (200, 20, 40), (60, 50, 40)] {
+            let one = Mat::random::<f64>(n, n, seed);
+            let all: Vec<Mat> = (0..count).map(|_| one.clone()).collect();
+            let mut first = None;
+            for run in 0..runs {
+                let mut a = GpuBatch::<f64>::new(&s, &all);
+                assert!(
+                    LuBatch::new(&mut blas, a.view())
+                        .unwrap()
+                        .failed()
+                        .is_empty()
+                );
+                let got: Vec<f64> = a.read(&s).into_iter().flat_map(|m| m.x).collect();
+                let first = first.get_or_insert_with(|| got.clone());
+                assert!(*first == got, "{n} x{count} run {run}: another result");
+            }
+        }
+    };
+    std::thread::scope(|threads| {
+        for seed in 1..=4 {
+            threads.spawn(move || work(seed));
+        }
+    });
+}

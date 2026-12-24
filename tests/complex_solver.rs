@@ -590,6 +590,19 @@ fn lu_finds_every_pivot<T: Num>() {
     }
 }
 
+/// Large enough for each kind of panel.
+fn large<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [257, 520, 700] {
+        let (a, b) = (Mat::random(n, n, 7), Mat::random(n, 2, 8));
+        let (mut ga, mut gb) = (a.to_gpu::<T>(&s), b.to_gpu::<T>(&s));
+        let lu = Lu::new(&mut blas, view(&mut ga, n, n)).unwrap();
+        lu.solve(&mut blas, view(&mut gb, n, 2)).unwrap();
+        solves::<T>("lu", &a, &Mat::from_gpu(&s, n, 2, &gb), &b);
+    }
+}
+
 macro_rules! both {
     ($($name:ident: $f:ident($($single:expr)?; $($double:expr)?);)*) => {$(
         mod $name {
@@ -605,6 +618,7 @@ both! {
     linear_systems: systems(;);
     many_systems: batches(;);
     pivots: lu_finds_every_pivot(;);
+    large_systems: large(;);
     hermitian_eigen: eigen(;);
     eigen_sizes: eigen_of_sizes(&[1e-30, 1e-21, 1e18, 1e25]; &[1e-280, 1e-200, 1e155, 1e200, 1e280]);
     least_squares_fit: least(&[1.0, 1e-18, 1e-21, 1e-24, 1e19]; &[1.0, 1e-150, 1e-160, 1e155]);

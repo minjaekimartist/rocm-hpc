@@ -375,6 +375,9 @@ pub struct Blas<'s> {
     known: HashMap<Product, (i32, Tuned)>,
     /// For products in pieces.
     space: pieces::Workspace,
+    /// Kernels of [`solver`](crate::solver), by the type of elements.
+    #[cfg(feature = "rocsolver")]
+    pub(crate) lu: Vec<(u32, crate::solver::LuKernels)>,
 }
 
 /// Everything that rocBLAS chooses a kernel by.
@@ -485,6 +488,8 @@ impl<'s> Blas<'s> {
                     tuned: HashMap::new(),
                     known: HashMap::new(),
                     space: pieces::Workspace::default(),
+                    #[cfg(feature = "rocsolver")]
+                    lu: Vec::new(),
                 };
                 check_blas(
                     "rocblas_set_stream",
@@ -915,7 +920,7 @@ impl Scalar for bf16 {
     type Factor = f32;
 }
 
-mod sealed {
+pub(crate) mod sealed {
     use super::{Complex, Scalar, bf16, f16, rb};
 
     pub struct Input<T> {
