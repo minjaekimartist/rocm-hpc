@@ -18,7 +18,7 @@ default = ["hip"]
 full = [
     "hip", "hiprtc", "hipblas", "hipblaslt", "hipfft", "hiprand", "hipsolver",
     "hipsparse", "hipsparselt", "hiptensor", "miopen", "rccl", "rocblas",
-    "rocsolver", "comgr", "roctx",
+    "rocsolver", "rocsparse", "comgr", "roctx",
 ]
 hip = []
 hiprtc = ["hip"]
@@ -34,6 +34,7 @@ miopen = ["hip"]
 rccl = ["hip"]
 rocblas = ["hip"]
 rocsolver = ["rocblas"]
+rocsparse = ["hip"]
 comgr = []
 roctx = []
 # librccl pulls in librocm_smi64, which exports the same C++ globals as

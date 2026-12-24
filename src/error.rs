@@ -53,6 +53,11 @@ pub enum Error {
         call: &'static str,
         code: crate::sys::hipsparse::hipsparseStatus_t,
     },
+    #[cfg(feature = "hipsparse")]
+    Rocsparse {
+        call: &'static str,
+        code: crate::sys::rocsparse::rocsparse_status,
+    },
     /// A tensor does not fit in its buffer, is empty, has more than 5 dimensions,
     /// or has more than `i32::MAX` elements.
     InvalidTensor {
@@ -160,6 +165,19 @@ impl fmt::Display for Error {
                     S::HIPSPARSE_STATUS_INVALID_VALUE => "invalid value",
                     S::HIPSPARSE_STATUS_INTERNAL_ERROR => "internal error",
                     S::HIPSPARSE_STATUS_NOT_SUPPORTED => "not supported",
+                    _ => "error",
+                };
+                write!(f, "{call} failed: {msg} (status {})", code.0)
+            }
+            #[cfg(feature = "hipsparse")]
+            Error::Rocsparse { call, code } => {
+                use crate::sys::rocsparse::rocsparse_status as S;
+                let msg = match *code {
+                    S::rocsparse_status_memory_error => "out of memory",
+                    S::rocsparse_status_invalid_size => "invalid size",
+                    S::rocsparse_status_invalid_value => "invalid value",
+                    S::rocsparse_status_internal_error => "internal error",
+                    S::rocsparse_status_not_implemented => "not supported",
                     _ => "error",
                 };
                 write!(f, "{call} failed: {msg} (status {})", code.0)
@@ -316,6 +334,17 @@ pub(crate) fn check_sparse(
     match code {
         crate::sys::hipsparse::hipsparseStatus_t::HIPSPARSE_STATUS_SUCCESS => Ok(()),
         _ => Err(Error::Hipsparse { call, code }),
+    }
+}
+
+#[cfg(feature = "hipsparse")]
+pub(crate) fn check_rocsparse(
+    call: &'static str,
+    code: crate::sys::rocsparse::rocsparse_status,
+) -> Result<()> {
+    match code {
+        crate::sys::rocsparse::rocsparse_status::rocsparse_status_success => Ok(()),
+        _ => Err(Error::Rocsparse { call, code }),
     }
 }
 

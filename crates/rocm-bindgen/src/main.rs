@@ -129,6 +129,13 @@ const LIBS: &[Lib] = &[
         cpp: false,
     },
     Lib {
+        name: "rocsparse",
+        headers: &["rocsparse/rocsparse.h"],
+        own: &["rocsparse/"],
+        uses: &["hip"],
+        cpp: false,
+    },
+    Lib {
         name: "comgr",
         headers: &["amd_comgr/amd_comgr.h"],
         own: &["amd_comgr/"],

@@ -1,5 +1,6 @@
 //! Products of two sparse matrices, and transposes.
 
+use super::update::{Origin, Pattern};
 use super::{BLOCK, Field, Helper, Kernels, MOST_BLOCKS, Sparse, check_shape, invalid};
 use crate::{
     Buffer, Device, Grid, Stream,
@@ -66,6 +67,7 @@ impl<'s, T: Field> Sparse<'s, T> {
         let stream = self.stream;
         other.available_on(stream)?;
         let mut result = Self::empty(stream, rows, cols)?;
+        result.origin = Origin::Product(self.pattern, other.pattern);
         if self.is_empty() || other.is_empty() {
             result.complete()?;
             return Ok(result);
@@ -201,6 +203,10 @@ impl<'s, T: Field> Sparse<'s, T> {
     fn transpose(&self, conjugate: bool) -> Result<Sparse<'s, T>> {
         let ([rows, cols], stream) = (self.shape, self.stream);
         let mut result = Self::empty(stream, cols, rows)?;
+        result.origin = Origin::Transposed {
+            of: self.pattern,
+            conjugate,
+        };
         if self.is_empty() {
             result.complete()?;
             return Ok(result);
@@ -208,10 +214,20 @@ impl<'s, T: Field> Sparse<'s, T> {
         result.columns = Buffer::zeroed(stream, self.len)?;
         result.values = Buffer::zeroed(stream, self.len)?;
         result.len = self.len;
+        result.fill_transposed(self, conjugate)?;
+        result.complete()?;
+        stream.synchronize()?;
+        Ok(result)
+    }
+
+    /// Queues computing all arrays, which must have the right sizes, from those of `from`, which
+    /// must be available on this stream and have elements.
+    pub(super) fn fill_transposed(&mut self, from: &Sparse<'_, T>, conjugate: bool) -> Result<()> {
+        let ([rows, cols], stream) = (from.shape, self.stream);
         let numeric = hs::hipsparseAction_t::HIPSPARSE_ACTION_NUMERIC;
         let base = hs::hipsparseIndexBase_t::HIPSPARSE_INDEX_BASE_ZERO;
         let method = hs::hipsparseCsr2CscAlg_t::HIPSPARSE_CSR2CSC_ALG_DEFAULT;
-        let (handle, device) = (result.handle, stream.device());
+        let (handle, device) = (self.handle, stream.device());
         let mut size = 0;
         // SAFETY of both calls: a valid matrix, room for as many elements and an offset for each
         // column, and work memory of the size that was asked for.
@@ -221,13 +237,13 @@ impl<'s, T: Field> Sparse<'s, T> {
                     handle,
                     rows as i32,
                     cols as i32,
-                    self.len as i32,
+                    from.len as i32,
+                    from.values.raw().cast(),
+                    from.offsets.raw(),
+                    from.columns.raw(),
                     self.values.raw().cast(),
                     self.offsets.raw(),
                     self.columns.raw(),
-                    result.values.raw().cast(),
-                    result.offsets.raw(),
-                    result.columns.raw(),
                     T::DATA_TYPE,
                     numeric,
                     base,
@@ -243,13 +259,13 @@ impl<'s, T: Field> Sparse<'s, T> {
                     handle,
                     rows as i32,
                     cols as i32,
-                    self.len as i32,
+                    from.len as i32,
+                    from.values.raw().cast(),
+                    from.offsets.raw(),
+                    from.columns.raw(),
                     self.values.raw().cast(),
                     self.offsets.raw(),
                     self.columns.raw(),
-                    result.values.raw().cast(),
-                    result.offsets.raw(),
-                    result.columns.raw(),
                     T::DATA_TYPE,
                     numeric,
                     base,
@@ -259,20 +275,19 @@ impl<'s, T: Field> Sparse<'s, T> {
             })
         })?;
         if conjugate {
-            let (kernels, n) = (result.kernels()?, self.len as u32);
+            let (kernels, n) = (self.kernels()?, from.len as u32);
             // SAFETY: there are this many values.
             unsafe {
-                let args = (&mut result.values, n);
+                let args = (&mut self.values, n);
                 stream.launch(&kernels.conjugate, Grid::covering(n, BLOCK), args)?;
             }
         }
-        result.complete()?;
-        stream.synchronize()?;
-        Ok(result)
+        // For the work memory.
+        stream.synchronize()
     }
 
     /// Waits for what may still change this matrix, if that is on another stream.
-    fn available_on(&self, stream: &Stream) -> Result<()> {
+    pub(super) fn available_on(&self, stream: &Stream) -> Result<()> {
         for memory in [
             self.offsets.memory(),
             self.columns.memory(),
@@ -311,6 +326,9 @@ impl<'s, T: Field> Sparse<'s, T> {
             values: Buffer::zeroed(stream, 0)?,
             helper,
             kernels: None,
+            pattern: Pattern::new(),
+            origin: Origin::Elements,
+            update: None,
         };
         matrix.connect()?;
         Ok(matrix)

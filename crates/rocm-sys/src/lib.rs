@@ -85,6 +85,11 @@ pub mod rocblas;
 #[path = "bindings/rocsolver.rs"]
 pub mod rocsolver;
 
+/// Native library behind hipSPARSE (`librocsparse`).
+#[cfg(feature = "rocsparse")]
+#[path = "bindings/rocsparse.rs"]
+pub mod rocsparse;
+
 /// Code object manager (`libamd_comgr`).
 #[cfg(feature = "comgr")]
 #[path = "bindings/comgr.rs"]

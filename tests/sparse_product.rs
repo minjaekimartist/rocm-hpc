@@ -203,6 +203,183 @@ fn products_c64() {
     products::<C>();
 }
 
+/// New values for what `products` tests, with zeros and numbers of other sizes among them.
+fn updates<T: Num>() {
+    let s = stream();
+    let mut r = Random(5);
+    for (rows, inner, cols, len, long) in [
+        (1, 1, 1, 1, 0),
+        (300, 1, 300, 200, 0),
+        (200, 200, 200, 0, 0),
+        (700, 500, 900, 9000, 0),
+        (3000, 2000, 4000, 20000, 1500),
+        (300, 300, 300, 30000, 0),
+        (2, 70000, 70000, 100000, 0),
+    ] {
+        let mut a = random::<T>(&mut r, [rows, inner], len, long);
+        let mut b = random::<T>(&mut r, [inner, cols], len, long);
+        let mut ga = upload::<T>(&s, [rows, inner], &a);
+        let mut gb = upload::<T>(&s, [inner, cols], &b);
+        let mut product = ga.product(&gb).unwrap();
+        let mut plain = ga.transposed().unwrap();
+        let mut conjugate = ga.conjugate_transposed().unwrap();
+        for step in 0..3 {
+            let what = format!("{rows}x{inner}x{cols}, {len}, step {step}");
+            for (m, gm) in [(&mut a, &mut ga), (&mut b, &mut gb)] {
+                for v in m.values_mut() {
+                    let new = C::new(r.real(), r.real()) * [0.0, 1.0, 100.0][r.below(3)];
+                    *v = T::of(new).c();
+                }
+                let values: Vec<T> = m.values().map(|&v| T::of(v)).collect();
+                let values = Buffer::from_slice(&s, &values).unwrap();
+                gm.set_values_from(&values).unwrap();
+            }
+            product.set_product(&ga, &gb).unwrap();
+            assert_same(&s, &mut product, &multiply(&a, &b), &what);
+            plain.set_transposed(&ga).unwrap();
+            conjugate.set_transposed(&ga).unwrap();
+            let turned = a.iter().map(|(&(r, c), &v)| ((c, r), v)).collect();
+            assert_same(&s, &mut plain, &exact(&turned), &what);
+            let turned = turned.into_iter().map(|(at, v)| (at, v.conj())).collect();
+            assert_same(&s, &mut conjugate, &exact(&turned), &what);
+        }
+    }
+}
+#[test]
+fn updates_f32() {
+    updates::<f32>();
+}
+#[test]
+fn updates_f64() {
+    updates::<f64>();
+}
+#[test]
+fn updates_c32() {
+    updates::<Complex<f32>>();
+}
+#[test]
+fn updates_c64() {
+    updates::<C>();
+}
+
+/// The solvers must see new values too, also through chains of products and other streams.
+#[test]
+fn solves_with_updates() {
+    let (s, other) = (stream(), stream());
+    let n = 500;
+    let elements = |step: usize| -> Vec<(usize, usize, f64)> {
+        let d = move |i: usize| 1.0 + ((i * (step + 1)) % 7) as f64;
+        let own = (0..n).map(move |i| (i, i, d(i)));
+        own.chain((1..n).map(|i| (i, i - 1, -0.5))).collect()
+    };
+    let mut a = Sparse::from_triplets(&other, n, n, &elements(0)).unwrap();
+    let mut t = a.transposed().unwrap();
+    let mut square = {
+        // On the other stream than the factors.
+        let one: Vec<_> = (0..n).map(|i| (i, i, 1.0)).collect();
+        let one = Sparse::from_triplets(&s, n, n, &one).unwrap();
+        let mut left = one.product(&t).unwrap();
+        left.set_product(&one, &t).unwrap();
+        left.product(&a).unwrap()
+    };
+    // `left` is gone, so this can only be updated from what it was made of.
+    assert!(square.set_product(&t, &a).is_err());
+    square = t.product(&a).unwrap();
+    square.multigrid().unwrap();
+    for step in 1..4 {
+        a.set_triplets(&elements(step)).unwrap();
+        t.set_transposed(&a).unwrap();
+        square.set_product(&t, &a).unwrap();
+        if step == 2 {
+            square.refresh().unwrap();
+        }
+        let truth: Vec<f64> = (0..n).map(|i| (i as f64 * 0.1).sin()).collect();
+        let x = Buffer::from_slice(&other, &truth).unwrap();
+        let (mut y, mut b) = (
+            Buffer::zeroed(&other, n).unwrap(),
+            Buffer::zeroed(&other, n).unwrap(),
+        );
+        a.multiply(1.0, &x, 0.0, &mut y).unwrap();
+        t.multiply(1.0, &y, 0.0, &mut b).unwrap();
+        let mut x = Buffer::zeroed(&other, n).unwrap();
+        let end = conjugate_gradient(&mut square, &b, &mut x, 1e-12, 5000).unwrap();
+        assert!(end.converged, "{step}: {end:?}");
+        for (x, y) in other.read(&x).unwrap().iter().zip(&truth) {
+            assert!((x - y).abs() < 1e-8, "{step}: {x} instead of {y}");
+        }
+    }
+}
+
+/// With the right diagonal, the solver needs a single step for a diagonal matrix.
+#[test]
+fn updates_the_diagonal() {
+    let s = stream();
+    let n = 1000;
+    let mut a = Sparse::from_triplets(
+        &s,
+        n,
+        n,
+        &(0..n).map(|i| (i, i, 1.0f64)).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut t = a.transposed().unwrap();
+    let mut square = t.product(&a).unwrap();
+    let new: Vec<f64> = (0..n).map(|i| 1.0 + i as f64).collect();
+    a.set_values(&new).unwrap();
+    t.set_transposed(&a).unwrap();
+    square.set_product(&t, &a).unwrap();
+    let b = Buffer::from_slice(&s, &vec![1.0; n]).unwrap();
+    for m in [&mut t, &mut square] {
+        let mut x = Buffer::zeroed(&s, n).unwrap();
+        let end = conjugate_gradient(m, &b, &mut x, 1e-10, 100).unwrap();
+        assert!(end.converged && end.steps == 1, "{end:?}");
+    }
+}
+
+/// The factors can go while the GPU still computes.
+#[test]
+fn outlives_its_factors() {
+    let s = stream();
+    let n = 300_000;
+    let elements: Vec<_> = (0..n)
+        .flat_map(|i| [(i, i, 2.0f64), (i, (i + 9) % n, 1.0)])
+        .collect();
+    let mut a = Sparse::from_triplets(&s, n, n, &elements).unwrap();
+    let mut square = a.product(&a).unwrap();
+    square.set_product(&a, &a).unwrap();
+    a.set_values(&vec![1.0; 2 * n]).unwrap();
+    square.set_product(&a, &a).unwrap();
+    drop(a);
+    let _reused = Buffer::from_slice(&s, &vec![f64::NAN; 2 * n]).unwrap();
+    let x = Buffer::from_slice(&s, &vec![1.0; n]).unwrap();
+    let mut y = Buffer::zeroed(&s, n).unwrap();
+    square.multiply(1.0, &x, 0.0, &mut y).unwrap();
+    assert_eq!(s.read(&y).unwrap(), vec![4.0; n]);
+}
+
+/// rocSPARSE would trust that the elements are at the same places.
+#[test]
+fn updates_only_from_the_same_matrices() {
+    let s = stream();
+    let new = || Sparse::from_triplets(&s, 2, 2, &[(0, 0, 1.0f32), (1, 0, 2.0)]).unwrap();
+    let (a, b) = (new(), new());
+    let mut product = a.product(&b).unwrap();
+    let mut turned = a.transposed().unwrap();
+    product.set_product(&a, &b).unwrap();
+    turned.set_transposed(&a).unwrap();
+    for result in [
+        product.set_product(&b, &a),
+        product.set_product(&a, &a),
+        product.set_transposed(&a),
+        turned.set_transposed(&b),
+        turned.set_product(&a, &b),
+        new().set_product(&a, &b),
+        new().set_transposed(&a),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidSystem(_))));
+    }
+}
+
 /// The results are full members: they have a diagonal, and columns in the right order.
 #[test]
 fn solves_with_products() {

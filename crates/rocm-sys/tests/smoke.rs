@@ -362,6 +362,13 @@ fn remaining_libraries_initialise() {
 
         let mut h = null_mut();
         assert_eq!(
+            rocsparse::rocsparse_create_handle(&mut h),
+            rocsparse::rocsparse_status::rocsparse_status_success
+        );
+        rocsparse::rocsparse_destroy_handle(h);
+
+        let mut h = null_mut();
+        assert_eq!(
             hiptensor::hiptensorCreate(&mut h),
             hiptensor::hiptensorStatus_t::HIPTENSOR_STATUS_SUCCESS
         );

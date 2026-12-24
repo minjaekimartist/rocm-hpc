@@ -18,6 +18,7 @@ const LIBS: &[(&str, &str)] = &[
     ("RCCL", "rccl"),
     ("ROCBLAS", "rocblas"),
     ("ROCSOLVER", "rocsolver"),
+    ("ROCSPARSE", "rocsparse"),
     ("COMGR", "amd_comgr"),
     ("ROCTX", "rocprofiler-sdk-roctx"),
     ("AMDSMI", "amd_smi"),

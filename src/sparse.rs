@@ -38,6 +38,7 @@ use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 mod eigen;
 mod multigrid;
 mod product;
+mod update;
 #[cfg(feature = "rocsolver")]
 pub use eigen::{Eigen, lowest_eigenvectors};
 
@@ -69,6 +70,10 @@ pub struct Sparse<'s, T> {
     helper: Option<Helper<'s, T>>,
     /// For the solvers. Made when first needed.
     kernels: Option<Kernels>,
+    pattern: update::Pattern,
+    origin: update::Origin,
+    /// Only for products, made when first needed.
+    update: Option<update::Update>,
 }
 
 /// The preconditioner: something that is close to the inverse of the matrix.
@@ -564,6 +569,9 @@ impl<'s, T: Field> Sparse<'s, T> {
             values: Buffer::from_slice(stream, values)?,
             helper,
             kernels: None,
+            pattern: update::Pattern::new(),
+            origin: update::Origin::Elements,
+            update: None,
         };
         matrix.connect()?;
         Ok(matrix)

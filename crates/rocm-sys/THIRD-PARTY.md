@@ -5,7 +5,7 @@ with ROCm 7.1. They declare the functions, types and constants, and contain no o
 The libraries themselves are not part of this crate. These are their licenses, as
 installed with ROCm.
 
-## `hip`, `hiprtc`, `hipblaslt`, `hiprand`, `hipsparse`, `hipsparselt`, `roctx`
+## `hip`, `hiprtc`, `hipblaslt`, `hiprand`, `hipsparse`, `hipsparselt`, `rocsparse`, `roctx`
 
 ````text
 MIT License
