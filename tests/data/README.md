@@ -12,3 +12,5 @@
   [TinyLlama-1.1B-Chat-v1.0](https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0),
   which are published under the Apache License 2.0. The one called `own` was written for
   these tests.
+- `sampling.json`: made-up scores, and the probabilities that transformers gives the tokens
+  for some settings.

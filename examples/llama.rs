@@ -23,7 +23,8 @@
 //! To chat, use a model that was made for it, such as
 //! [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct).
 //! It also needs `tokenizer_config.json`, which has the format of its chats. A system
-//! message can follow:
+//! message can follow. If there is a `generation_config.json`, tokens are drawn the way
+//! it recommends:
 //!
 //! ```bash
 //! cargo run --release --features rocblas,miopen --example llama -- \
@@ -32,7 +33,8 @@
 //!
 //! Works for models with the architecture of Llama 1 to 3, Qwen2 or Qwen3, such as
 //! [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B). That one thinks before it
-//! answers, unless the message ends with `/no_think`. Others are refused, see `Config::read`. Large ones come in several files, which
+//! answers, unless the message ends with `/no_think`. Others are refused, see
+//! `Config::read`. Large ones come in several files, which
 //! `model.safetensors.index.json` lists. Download that as well then.
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
@@ -619,33 +621,116 @@ impl Rng {
     }
 }
 
-/// Draws one of the 40 tokens with the highest scores. A temperature of 0 always
-/// takes the first.
-fn pick(scores: &[f32], temperature: f32, rng: &mut Rng) -> u32 {
-    let mut best: Vec<u32> = (0..scores.len() as u32).collect();
-    if temperature == 0.0 {
-        let score = |id: &u32| scores[*id as usize];
-        return best
-            .into_iter()
-            .max_by(|a, b| score(a).total_cmp(&score(b)))
-            .unwrap();
+/// How to draw the next token from the scores. Works as in Hugging Face transformers.
+#[derive(Debug, Clone, PartialEq)]
+struct Sampling {
+    /// Higher ones choose unlikely tokens more often. 0 always takes the best.
+    temperature: f64,
+    /// Only draws from this many of the best tokens. 0 is for all.
+    top_k: usize,
+    /// Only draws from the best tokens that have this probability together.
+    top_p: f64,
+    /// Makes tokens less likely that the text already has, if greater than 1.
+    penalty: f32,
+}
+
+impl Sampling {
+    #[cfg(test)]
+    const GREEDY: Sampling = Sampling {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        penalty: 1.0,
+    };
+
+    /// What `generation_config.json` recommends, if there is one that does.
+    fn read(dir: &Path) -> Result<Self> {
+        let json = match fs::read(dir.join("generation_config.json")) {
+            Ok(json) => serde_json::from_slice(&json)?,
+            Err(_) => Value::Null,
+        };
+        Self::from_json(&json)
     }
-    let score = |id: u32| scores[id as usize];
-    let count = best.len().min(40);
-    if count < best.len() {
-        best.select_nth_unstable_by(count, |&a, &b| score(b).total_cmp(&score(a)));
-        best.truncate(count);
-    }
-    let top = best.iter().map(|&id| score(id)).fold(f32::MIN, f32::max);
-    let weight = |id: u32| ((score(id) - top) / temperature).exp();
-    let mut left = rng.uniform() * best.iter().map(|&id| weight(id)).sum::<f32>();
-    for &id in &best {
-        left -= weight(id);
-        if left < 0.0 {
-            return id;
+
+    fn from_json(json: &Value) -> Result<Self> {
+        let number = |key: &str, default: f64| match &json[key] {
+            Value::Null => Ok(default),
+            value => value
+                .as_f64()
+                .ok_or(format!("generation_config: `{key}` is not a number")),
+        };
+        // Always taking the best makes small models repeat themselves, so that is not
+        // the default here.
+        let temperature = if json["do_sample"] == true { 1.0 } else { 0.7 };
+        let sampling = Sampling {
+            temperature: number("temperature", temperature)?,
+            top_k: number("top_k", 50.0)? as usize,
+            top_p: number("top_p", 1.0)?,
+            penalty: number("repetition_penalty", 1.0)? as f32,
+        };
+        if sampling.temperature < 0.0 || sampling.top_p <= 0.0 || sampling.penalty <= 0.0 {
+            return Err(format!("generation_config: cannot use {sampling:?}").into());
         }
+        Ok(sampling)
     }
-    best[0]
+
+    /// The tokens to draw from and their probabilities, the best first. `seen` tells
+    /// for each token whether the text has it.
+    fn choices(&self, scores: &mut [f32], seen: &[bool]) -> Vec<(u32, f64)> {
+        if self.penalty != 1.0 {
+            for (score, _) in scores.iter_mut().zip(seen).filter(|(_, seen)| **seen) {
+                *score *= if *score < 0.0 {
+                    self.penalty
+                } else {
+                    1.0 / self.penalty
+                };
+            }
+        }
+        let scores = &*scores;
+        let ids = 0..scores.len() as u32;
+        let score = |id: u32| scores[id as usize];
+        if self.temperature == 0.0 {
+            let best = ids.max_by(|&a, &b| score(a).total_cmp(&score(b)));
+            return best.map(|id| (id, 1.0)).into_iter().collect();
+        }
+        let better = |a: &u32, b: &u32| score(*b).total_cmp(&score(*a));
+        let mut best: Vec<u32> = ids.collect();
+        if (1..best.len()).contains(&self.top_k) {
+            best.select_nth_unstable_by(self.top_k, better);
+            best.truncate(self.top_k);
+        }
+        best.sort_unstable_by(better);
+        let top = f64::from(score(best[0]));
+        let weight = |id: u32| ((f64::from(score(id)) - top) / self.temperature).exp();
+        let mut choices: Vec<_> = best.into_iter().map(|id| (id, weight(id))).collect();
+        if self.top_p < 1.0 {
+            let enough = self.top_p * choices.iter().map(|c| c.1).sum::<f64>();
+            let mut sum = 0.0;
+            let count = choices.iter().take_while(|c| {
+                let needed = sum < enough;
+                sum += c.1;
+                needed
+            });
+            let count = count.count();
+            choices.truncate(count);
+        }
+        let sum: f64 = choices.iter().map(|c| c.1).sum();
+        choices.iter_mut().for_each(|c| c.1 /= sum);
+        choices
+    }
+
+    /// Draws one token.
+    fn pick(&self, scores: &mut [f32], seen: &[bool], rng: &mut Rng) -> u32 {
+        let choices = self.choices(scores, seen);
+        let mut left = f64::from(rng.uniform());
+        for &(id, probability) in &choices {
+            left -= probability;
+            if left < 0.0 {
+                return id;
+            }
+        }
+        choices[0].0 // after a rounding error
+    }
 }
 
 /// Continues one text after another.
@@ -653,7 +738,7 @@ struct Writer<'s, T> {
     model: Model<'s, T>,
     tokenizer: Tokenizer,
     rng: Rng,
-    temperature: f32,
+    sampling: Sampling,
     /// The tokens in the cache of the model.
     seen: Vec<u32>,
 }
@@ -670,7 +755,7 @@ impl<'s, T: Number> Writer<'s, T> {
             model: Model::load(s, dir, [1, context], STEP)?,
             tokenizer: tokenizers::from_file(dir.join("tokenizer.json"))?,
             rng: Rng(1),
-            temperature: 0.7,
+            sampling: Sampling::read(dir)?,
             seen: Vec::new(),
         })
     }
@@ -711,13 +796,17 @@ impl<'s, T: Number> Writer<'s, T> {
         let options = DecodeOptions::default();
         let mut text = self.tokenizer.decode_stream(ids.to_vec(), options);
         let mut written = Vec::new();
+        let mut used = vec![false; self.model.config.vocab];
+        // The rest follows with the tokens to read.
+        ids[..same].iter().for_each(|&id| used[id as usize] = true);
         let mut start = Instant::now();
         while written.len() < most {
             let mut seen = std::mem::take(&mut self.seen); // empty in case of an error
-            let scores = self.model.next(&[&new])?;
+            new.iter().for_each(|&id| used[id as usize] = true);
+            let mut scores = self.model.next(&[&new])?;
             seen.extend(&new);
             self.seen = seen;
-            let id = pick(&scores, self.temperature, &mut self.rng);
+            let id = self.sampling.pick(&mut scores, &used, &mut self.rng);
             if written.is_empty() {
                 start = Instant::now();
             }
@@ -1053,6 +1142,50 @@ mod tests {
         }
     }
 
+    /// Compares the probabilities with those of transformers.
+    #[test]
+    fn draws_tokens_like_the_original() {
+        let expected = json(&data("sampling.json"));
+        let numbers = expected["scores"].as_array().unwrap();
+        let scores: Vec<f32> = numbers.iter().map(|x| x.as_f64().unwrap() as f32).collect();
+        let mut seen = vec![false; scores.len()];
+        for id in ids(&expected["seen"]) {
+            seen[id as usize] = true;
+        }
+        for case in expected["cases"].as_array().unwrap() {
+            let sampling = Sampling::from_json(case).unwrap();
+            let choices = sampling.choices(&mut scores.clone(), &seen);
+            let all = case["probabilities"].as_object().unwrap();
+            assert_eq!(choices.len(), all.len(), "{sampling:?}");
+            assert!(choices.is_sorted_by(|a, b| a.1 >= b.1));
+            for (id, p) in &choices {
+                let e = all[&id.to_string()].as_f64().unwrap();
+                assert!((p - e).abs() < 1e-6, "{sampling:?}, {id}: {p}, not {e}");
+            }
+            // Draws them that often. The error is about 5 standard deviations.
+            let (mut rng, mut counts) = (Rng(7), vec![0; scores.len()]);
+            for _ in 0..20000 {
+                counts[sampling.pick(&mut scores.clone(), &seen, &mut rng) as usize] += 1;
+            }
+            for (id, p) in choices {
+                let share = f64::from(std::mem::take(&mut counts[id as usize])) / 20000.0;
+                assert!(
+                    (share - p).abs() < 0.018,
+                    "{sampling:?}, {id}: {share}, not {p}"
+                );
+            }
+            assert!(counts.iter().all(|&n| n == 0));
+        }
+
+        let best = (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]));
+        let greedy = Sampling::GREEDY.pick(&mut scores.clone(), &seen, &mut Rng(1));
+        assert_eq!(Some(greedy as usize), best);
+        let read = |text: &str| Sampling::from_json(&serde_json::from_str(text).unwrap());
+        assert_eq!(read("{}").unwrap(), read("null").unwrap());
+        assert!(read(r#"{"top_p": 0}"#).is_err());
+        assert!(read(r#"{"temperature": "high"}"#).is_err());
+    }
+
     #[test]
     fn refuses_other_architectures() {
         let config = fs::read_to_string(data("tiny-llama/config.json")).unwrap();
@@ -1147,7 +1280,7 @@ mod tests {
         let s = stream();
         let new_chat = |context| {
             let mut writer = Writer::<f32>::load(&s, &dir, context).unwrap();
-            writer.temperature = 0.0;
+            writer.sampling = Sampling::GREEDY;
             Chat {
                 writer,
                 template: Template::read(&dir).unwrap(),
