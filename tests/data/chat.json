@@ -1,0 +1,252 @@
+{
+ "templates": [
+  {
+   "name": "SmolLM2",
+   "template": "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}",
+   "bos": "<|im_start|>",
+   "eos": "<|im_end|>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "expected": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+  },
+  {
+   "name": "SmolLM2",
+   "template": "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}",
+   "bos": "<|im_start|>",
+   "eos": "<|im_end|>",
+   "messages": [
+    {
+     "role": "system",
+     "content": " Be brief. "
+    },
+    {
+     "role": "user",
+     "content": "What is 2 < 3 & \"why\"?\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Because.  "
+    },
+    {
+     "role": "user",
+     "content": "가나 🙂"
+    }
+   ],
+   "expected": "<|im_start|>system\n Be brief. <|im_end|>\n<|im_start|>user\nWhat is 2 < 3 & \"why\"?\n<|im_end|>\n<|im_start|>assistant\n Because.  <|im_end|>\n<|im_start|>user\n가나 🙂<|im_end|>\n<|im_start|>assistant\n"
+  },
+  {
+   "name": "TinyLlama",
+   "template": "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ '<|user|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'system' %}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'assistant' %}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n{% endif %}\n{% if loop.last and add_generation_prompt %}\n{{ '<|assistant|>' }}\n{% endif %}\n{% endfor %}",
+   "bos": "<s>",
+   "eos": "</s>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "expected": "<|user|>\nHi</s>\n<|assistant|>\n"
+  },
+  {
+   "name": "TinyLlama",
+   "template": "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ '<|user|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'system' %}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'assistant' %}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n{% endif %}\n{% if loop.last and add_generation_prompt %}\n{{ '<|assistant|>' }}\n{% endif %}\n{% endfor %}",
+   "bos": "<s>",
+   "eos": "</s>",
+   "messages": [
+    {
+     "role": "system",
+     "content": " Be brief. "
+    },
+    {
+     "role": "user",
+     "content": "What is 2 < 3 & \"why\"?\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Because.  "
+    },
+    {
+     "role": "user",
+     "content": "가나 🙂"
+    }
+   ],
+   "expected": "<|system|>\n Be brief. </s>\n<|user|>\nWhat is 2 < 3 & \"why\"?\n</s>\n<|assistant|>\n Because.  </s>\n<|user|>\n가나 🙂</s>\n<|assistant|>\n"
+  },
+  {
+   "name": "own",
+   "template": "{{- bos_token }}\n{%- if strftime_now is defined and false %}\n    {%- set date = strftime_now(\"%d %b %Y\") %}\n{%- else %}\n    {%- set date = \"26 Jul 2024\" %}\n{%- endif %}\n{%- if messages[0]['role'] == 'system' %}\n    {%- set system_message = messages[0]['content'].strip() %}\n    {%- set messages = messages[1:] %}\n{%- else %}\n    {%- set system_message = \"\" %}\n{%- endif %}\n{%- if not tools is defined %}\n    {%- set tools = none %}\n{%- endif %}\n{{- \"<|start|>system<|end|>\\n\\n\" }}\n{{- \"Today: \" + date + \"\\n\\n\" }}\n{{- system_message }}\n{{- eos_token }}\n{%- for message in messages %}\n    {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}\n        {{- raise_exception('Roles must alternate') }}\n    {%- endif %}\n    {%- if not (message.role == 'ipython' or 'tool_calls' in message) %}\n        {{- '<|start|>' + message['role'] + '<|end|>\\n\\n' + message['content'] | trim + eos_token }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|start|>assistant<|end|>\\n\\n' }}\n{%- endif %}\n",
+   "bos": "<|im_start|>",
+   "eos": "<|im_end|>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "expected": "<|im_start|><|start|>system<|end|>\n\nToday: 26 Jul 2024\n\n<|im_end|><|start|>user<|end|>\n\nHi<|im_end|><|start|>assistant<|end|>\n\n"
+  },
+  {
+   "name": "own",
+   "template": "{{- bos_token }}\n{%- if strftime_now is defined and false %}\n    {%- set date = strftime_now(\"%d %b %Y\") %}\n{%- else %}\n    {%- set date = \"26 Jul 2024\" %}\n{%- endif %}\n{%- if messages[0]['role'] == 'system' %}\n    {%- set system_message = messages[0]['content'].strip() %}\n    {%- set messages = messages[1:] %}\n{%- else %}\n    {%- set system_message = \"\" %}\n{%- endif %}\n{%- if not tools is defined %}\n    {%- set tools = none %}\n{%- endif %}\n{{- \"<|start|>system<|end|>\\n\\n\" }}\n{{- \"Today: \" + date + \"\\n\\n\" }}\n{{- system_message }}\n{{- eos_token }}\n{%- for message in messages %}\n    {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}\n        {{- raise_exception('Roles must alternate') }}\n    {%- endif %}\n    {%- if not (message.role == 'ipython' or 'tool_calls' in message) %}\n        {{- '<|start|>' + message['role'] + '<|end|>\\n\\n' + message['content'] | trim + eos_token }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|start|>assistant<|end|>\\n\\n' }}\n{%- endif %}\n",
+   "bos": "<|im_start|>",
+   "eos": "<|im_end|>",
+   "messages": [
+    {
+     "role": "system",
+     "content": " Be brief. "
+    },
+    {
+     "role": "user",
+     "content": "What is 2 < 3 & \"why\"?\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Because.  "
+    },
+    {
+     "role": "user",
+     "content": "가나 🙂"
+    }
+   ],
+   "expected": "<|im_start|><|start|>system<|end|>\n\nToday: 26 Jul 2024\n\nBe brief.<|im_end|><|start|>user<|end|>\n\nWhat is 2 < 3 & \"why\"?<|im_end|><|start|>assistant<|end|>\n\nBecause.<|im_end|><|start|>user<|end|>\n\n가나 🙂<|im_end|><|start|>assistant<|end|>\n\n"
+  }
+ ],
+ "turns": [
+  {
+   "question": "What is the capital of France?",
+   "prompt": [
+    1,
+    9690,
+    198,
+    2683,
+    359,
+    253,
+    5356,
+    5646,
+    11173,
+    3365,
+    3511,
+    308,
+    34519,
+    28,
+    7018,
+    411,
+    407,
+    19712,
+    8182,
+    2,
+    198,
+    1,
+    4093,
+    198,
+    1780,
+    314,
+    260,
+    3575,
+    282,
+    4649,
+    47,
+    2,
+    198,
+    1,
+    520,
+    9531,
+    198
+   ],
+   "reply": [
+    504,
+    3575,
+    282,
+    4649,
+    314,
+    7042,
+    30
+   ],
+   "text": "The capital of France is Paris."
+  },
+  {
+   "question": "Name one famous building there.",
+   "prompt": [
+    1,
+    9690,
+    198,
+    2683,
+    359,
+    253,
+    5356,
+    5646,
+    11173,
+    3365,
+    3511,
+    308,
+    34519,
+    28,
+    7018,
+    411,
+    407,
+    19712,
+    8182,
+    2,
+    198,
+    1,
+    4093,
+    198,
+    1780,
+    314,
+    260,
+    3575,
+    282,
+    4649,
+    47,
+    2,
+    198,
+    1,
+    520,
+    9531,
+    198,
+    504,
+    3575,
+    282,
+    4649,
+    314,
+    7042,
+    30,
+    2,
+    198,
+    1,
+    4093,
+    198,
+    5820,
+    582,
+    4248,
+    2194,
+    665,
+    30,
+    2,
+    198,
+    1,
+    520,
+    9531,
+    198
+   ],
+   "reply": [
+    2705,
+    4248,
+    2194,
+    281,
+    7042,
+    314,
+    260,
+    414,
+    46682,
+    18669,
+    30
+   ],
+   "text": "One famous building in Paris is the Eiffel Tower."
+  }
+ ]
+}

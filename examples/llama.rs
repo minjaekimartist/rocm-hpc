@@ -16,6 +16,16 @@
 //!
 //! A third argument sets how many tokens to write at most.
 //!
+//! To chat, use a model that was made for it, such as
+//! [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct).
+//! It also needs `tokenizer_config.json`, which has the format of its chats. A system
+//! message can follow:
+//!
+//! ```bash
+//! cargo run --release --features rocblas,miopen --example llama -- \
+//!     models/SmolLM2-360M-Instruct --chat "You are a friendly pirate."
+//! ```
+//!
 //! Works for models with the architecture of Llama 1 to 3. Others are refused, see
 //! `Config::read`. Large ones come in several files, which
 //! `model.safetensors.index.json` lists. Download that as well then.
@@ -26,19 +36,25 @@ use hpc::nn::{
     bf16, f16,
 };
 use hpc::{Buffer, Device, Stream};
+use minijinja::{Environment, context, syntax::SyntaxConfig, value::Serde};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{BufRead, Write},
     path::Path,
     time::Instant,
 };
-use tokenizers::{DecodeOptions, EncodeOptions};
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 /// Element type of the model. `f32` and `bf16` work too. For SmolLM2, `f16` is as fast
 /// as `bf16` and much closer to `f32`, but larger values than 65504 would overflow.
 type Real = f16;
+
+/// The most tokens of a text, or of a chat with its answer.
+const CONTEXT: usize = 2048;
+/// Room for an answer. Longer chats forget their first messages.
+const ANSWER: usize = 512;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -88,6 +104,15 @@ struct Config {
     ends: Vec<u32>,
 }
 
+/// One token or a list.
+fn ends(json: &Value) -> Vec<u32> {
+    let ids = match json {
+        Value::Array(ids) => ids.iter().filter_map(Value::as_u64).collect(),
+        id => Vec::from_iter(id.as_u64()),
+    };
+    ids.into_iter().map(|id| id as u32).collect()
+}
+
 impl Config {
     fn read(path: &Path) -> Result<Self> {
         let json: Value = serde_json::from_slice(&fs::read(path)?)?;
@@ -127,10 +152,6 @@ impl Config {
             None
         };
         let heads = size("num_attention_heads")?;
-        let ends = match &json["eos_token_id"] {
-            Value::Array(ids) => ids.iter().filter_map(Value::as_u64).collect(),
-            id => Vec::from_iter(id.as_u64()),
-        };
         let config = Config {
             vocab: size("vocab_size")?,
             width: size("hidden_size")?,
@@ -145,7 +166,7 @@ impl Config {
             scaling,
             epsilon: json["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
             tied: json["tie_word_embeddings"] == true,
-            ends: ends.into_iter().map(|id| id as u32).collect(),
+            ends: ends(&json["eos_token_id"]),
         };
         let size = config.width / heads;
         let fits = config.width.is_multiple_of(heads)
@@ -294,7 +315,12 @@ fn linear<T: Number>(
 impl<'s, T: Number> Model<'s, T> {
     /// `dir` has `config.json` and the weights.
     fn load(s: &'s Stream, dir: &Path, [batch, context]: [usize; 2]) -> Result<Self> {
-        let c = Config::read(&dir.join("config.json"))?;
+        let mut c = Config::read(&dir.join("config.json"))?;
+        // Models for chats may only have the end of an answer here.
+        if let Ok(json) = fs::read(dir.join("generation_config.json")) {
+            let json: Value = serde_json::from_slice(&json)?;
+            c.ends.extend(ends(&json["eos_token_id"]));
+        }
         let w = Weights::read(s, dir)?;
         let layer = |i| -> Result<_> {
             let name = format!("model.layers.{i}");
@@ -463,9 +489,17 @@ impl Rng {
     }
 }
 
-/// Draws one of the 40 tokens with the highest scores.
+/// Draws one of the 40 tokens with the highest scores. A temperature of 0 always
+/// takes the first.
 fn pick(scores: &[f32], temperature: f32, rng: &mut Rng) -> u32 {
     let mut best: Vec<u32> = (0..scores.len() as u32).collect();
+    if temperature == 0.0 {
+        let score = |id: &u32| scores[*id as usize];
+        return best
+            .into_iter()
+            .max_by(|a, b| score(a).total_cmp(&score(b)))
+            .unwrap();
+    }
     let score = |id: u32| scores[id as usize];
     let count = best.len().min(40);
     if count < best.len() {
@@ -484,52 +518,257 @@ fn pick(scores: &[f32], temperature: f32, rng: &mut Rng) -> u32 {
     best[0]
 }
 
+/// Continues one text after another.
+struct Writer<'s, T> {
+    model: Model<'s, T>,
+    tokenizer: Tokenizer,
+    rng: Rng,
+    temperature: f32,
+    /// The tokens in the cache of the model.
+    seen: Vec<u32>,
+}
+
+struct Written {
+    ids: Vec<u32>,
+    /// Tokens per second after the first, which includes reading the text before.
+    speed: f64,
+}
+
+impl<'s, T: Number> Writer<'s, T> {
+    fn load(s: &'s Stream, dir: &Path, context: usize) -> Result<Self> {
+        Ok(Writer {
+            model: Model::load(s, dir, [1, context])?,
+            tokenizer: tokenizers::from_file(dir.join("tokenizer.json"))?,
+            rng: Rng(1),
+            temperature: 0.7,
+            seen: Vec::new(),
+        })
+    }
+
+    fn encode(&self, text: &str, options: &EncodeOptions) -> Result<Vec<u32>> {
+        Ok(self.tokenizer.encode(text, options).wait()?[0]
+            .ids()
+            .to_vec())
+    }
+
+    /// Writes what follows `ids`, up to `most` tokens, and passes on the text piece
+    /// by piece. Only reads what is new since the last call, if `ids` starts with
+    /// that.
+    fn write(
+        &mut self,
+        ids: &[u32],
+        most: usize,
+        mut show: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Written> {
+        let mut new = match ids.strip_prefix(&self.seen[..]) {
+            Some(new) if !new.is_empty() => new.to_vec(),
+            _ => {
+                self.seen.clear();
+                ids.to_vec()
+            }
+        };
+        if self.seen.is_empty() {
+            self.model.cache.clear_all();
+        }
+        let options = DecodeOptions::default();
+        let mut text = self.tokenizer.decode_stream(ids.to_vec(), options);
+        let mut written = Vec::new();
+        let mut start = Instant::now();
+        while written.len() < most {
+            let mut seen = std::mem::take(&mut self.seen); // empty in case of an error
+            let scores = self.model.next(&[&new])?;
+            seen.extend(&new);
+            self.seen = seen;
+            let id = pick(&scores, self.temperature, &mut self.rng);
+            if written.is_empty() {
+                start = Instant::now();
+            }
+            if self.model.config.ends.contains(&id) {
+                break;
+            }
+            written.push(id);
+            // Nothing while a character is incomplete.
+            if let Some(piece) = text.step(&[id])? {
+                show(&piece)?;
+            }
+            new = vec![id];
+        }
+        let count = written.len().saturating_sub(1) as f64;
+        Ok(Written {
+            ids: written,
+            speed: count / start.elapsed().as_secs_f64(),
+        })
+    }
+}
+
+/// How a model expects chats to be written, as a Jinja template.
+struct Template {
+    source: String,
+    bos: String,
+    eos: String,
+}
+
+impl Template {
+    fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join("tokenizer_config.json");
+        let json = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let json: Value = serde_json::from_slice(&json)?;
+        let token = |key: &str| {
+            let token = json[key].as_str().or(json[key]["content"].as_str());
+            token.unwrap_or_default().to_string()
+        };
+        // Some models have it in a file of its own, and some have several.
+        let own = dir.join("chat_template.jinja");
+        let several = json["chat_template"].as_array();
+        let default = several.and_then(|all| all.iter().find(|t| t["name"] == "default"));
+        let source = if own.exists() {
+            Some(fs::read_to_string(own)?)
+        } else {
+            let source = default.map_or(&json["chat_template"], |t| &t["template"]);
+            source.as_str().map(String::from)
+        };
+        Ok(Template {
+            source: source.ok_or("this model has no format for chats")?,
+            bos: token("bos_token"),
+            eos: token("eos_token"),
+        })
+    }
+
+    /// The whole chat as text, up to where the next answer starts. Messages have a
+    /// `role` and `content`.
+    fn render(&self, messages: &[Value]) -> Result<String> {
+        // As in Hugging Face transformers, which the templates are written for.
+        let mut env = Environment::new();
+        let syntax = SyntaxConfig::builder()
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .build()?;
+        env.set_syntax(syntax);
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", |why: String| {
+            let kind = minijinja::ErrorKind::InvalidOperation;
+            Err::<String, _>(minijinja::Error::new(kind, why))
+        });
+        let values = context! {
+            messages => minijinja::Value::from(Serde(messages)),
+            bos_token => self.bos.as_str(),
+            eos_token => self.eos.as_str(),
+            add_generation_prompt => true,
+        };
+        Ok(env.render_str(&self.source, values)?)
+    }
+}
+
+struct Chat<'s, T> {
+    writer: Writer<'s, T>,
+    template: Template,
+    messages: Vec<Value>,
+}
+
+impl<T: Number> Chat<'_, T> {
+    fn add(&mut self, role: &str, content: &str) {
+        let message = serde_json::json!({ "role": role, "content": content });
+        self.messages.push(message);
+    }
+
+    /// The tokens of the chat so far. Forgets the oldest questions and answers if
+    /// there is no room. `None` if that is not enough.
+    fn prompt(&mut self) -> Result<Option<Vec<u32>>> {
+        loop {
+            let text = self.template.render(&self.messages)?;
+            // The template has added the special tokens.
+            let ids = self.writer.encode(&text, &EncodeOptions::no_specials())?;
+            if ids.len() + ANSWER.min(self.writer.model.context / 2) <= self.writer.model.context {
+                return Ok(Some(ids));
+            }
+            let first = usize::from(self.messages[0]["role"] == "system");
+            if self.messages.len() < first + 3 {
+                return Ok(None);
+            }
+            self.messages.drain(first..first + 2);
+        }
+    }
+
+    /// `None` if the question is too long. It is not part of the chat then.
+    fn answer(
+        &mut self,
+        question: &str,
+        show: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Option<Written>> {
+        self.add("user", question);
+        let Some(ids) = self.prompt()? else {
+            self.messages.pop();
+            return Ok(None);
+        };
+        let room = self.writer.model.context - ids.len();
+        let written = self.writer.write(&ids, room, show)?;
+        let options = DecodeOptions::default();
+        let text = self.writer.tokenizer.decode(&written.ids, &options)?;
+        self.add("assistant", &text);
+        Ok(Some(written))
+    }
+}
+
+fn show(piece: &str) -> Result<()> {
+    print!("{piece}");
+    Ok(std::io::stdout().flush()?)
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = args.next().unwrap_or("models/SmolLM2-135M".into());
     let prompt = args.next();
     let prompt = prompt.unwrap_or("The three most important inventions are".into());
-    let most: usize = args.next().map_or(Ok(200), |a| a.parse())?;
+    let last = args.next();
     let dir = Path::new(&dir);
     if !dir.join("config.json").exists() {
         let dir = dir.display();
         return Err(format!("no model in {dir}. See the top of examples/llama.rs").into());
     }
-
-    let tokenizer = tokenizers::from_file(dir.join("tokenizer.json"))?;
-    let encoded = tokenizer.encode(prompt.as_str(), &EncodeOptions::default());
-    let ids = encoded.wait()?[0].ids().to_vec();
-    let context = 1024;
-    if ids.is_empty() || ids.len() > context {
-        return Err(format!("the prompt has {} tokens, not 1 to {context}", ids.len()).into());
-    }
+    let template = match prompt.as_str() {
+        "--chat" => Some(Template::read(dir)?),
+        _ => None,
+    };
 
     let start = Instant::now();
     let stream = Stream::new(Device::first_discrete()?)?;
-    let mut model = Model::<Real>::load(&stream, dir, [1, context])?;
+    let mut writer = Writer::<Real>::load(&stream, dir, CONTEXT)?;
     println!("loaded in {:.1} s\n", start.elapsed().as_secs_f64());
 
-    print!("{prompt}");
-    let mut text = tokenizer.decode_stream(ids.clone(), DecodeOptions::default());
-    let mut rng = Rng(1);
-    let (mut new, mut written) = (ids, 0);
-    let mut start = Instant::now();
-    while written < most {
-        let id = pick(&model.next(&[&new])?, 0.7, &mut rng);
-        if written == 0 {
-            start = Instant::now(); // the first one includes compiling kernels
+    if let Some(template) = template {
+        let mut chat = Chat {
+            writer,
+            template,
+            messages: Vec::new(),
+        };
+        if let Some(system) = last {
+            chat.add("system", &system);
         }
-        if model.config.ends.contains(&id) {
-            break;
+        println!("Write a message, or press Ctrl+D to leave.");
+        show("\n> ")?;
+        for line in std::io::stdin().lock().lines() {
+            let line = line?;
+            if !line.trim().is_empty() {
+                println!();
+                match chat.answer(line.trim(), show)? {
+                    Some(_) => println!(),
+                    None => println!("That message is too long."),
+                }
+            }
+            show("\n> ")?;
         }
-        written += 1;
-        // Nothing while a character is incomplete.
-        print!("{}", text.step(&[id])?.unwrap_or_default());
-        std::io::stdout().flush()?;
-        new = vec![id];
+        println!();
+        return Ok(());
     }
-    let speed = written.saturating_sub(1) as f64 / start.elapsed().as_secs_f64();
-    println!("\n\n{written} tokens, {speed:.0} per second");
+
+    let most: usize = last.map_or(Ok(200), |a| a.parse())?;
+    let ids = writer.encode(&prompt, &EncodeOptions::default())?;
+    if ids.is_empty() || ids.len() > CONTEXT {
+        return Err(format!("the prompt has {} tokens, not 1 to {CONTEXT}", ids.len()).into());
+    }
+    print!("{prompt}");
+    let Written { ids, speed } = writer.write(&ids, most, show)?;
+    println!("\n\n{} tokens, {speed:.0} per second", ids.len());
     Ok(())
 }
 
@@ -682,5 +921,83 @@ mod tests {
             original_context: 8192,
         };
         assert_eq!((old.rotary, old.scaling), (7.0, Some(scaling)));
+    }
+
+    #[test]
+    fn formats_chats() {
+        let cases = json(&data("chat.json"));
+        for case in cases["templates"].as_array().unwrap() {
+            let text = |key: &str| case[key].as_str().unwrap().to_string();
+            let template = Template {
+                source: text("template"),
+                bos: text("bos"),
+                eos: text("eos"),
+            };
+            let messages = case["messages"].as_array().unwrap();
+            let got = template.render(messages).unwrap();
+            assert_eq!(got, text("expected"), "{}", case["name"]);
+            if case["name"] == "own" {
+                // Two answers in a row, which the template refuses.
+                let twice = serde_json::json!([{ "role": "assistant", "content": "" }]);
+                let error = template.render(twice.as_array().unwrap()).unwrap_err();
+                assert!(error.to_string().contains("must alternate"), "{error}");
+            }
+        }
+    }
+
+    /// The download is not part of the repository.
+    #[test]
+    fn answers_the_same_as_the_original() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models/SmolLM2-360M-Instruct");
+        if !dir.join("model.safetensors").exists() {
+            eprintln!("skipped: no model in {}", dir.display());
+            return;
+        }
+        let s = stream();
+        let new_chat = |context| {
+            let mut writer = Writer::<f32>::load(&s, &dir, context).unwrap();
+            writer.temperature = 0.0;
+            Chat {
+                writer,
+                template: Template::read(&dir).unwrap(),
+                messages: Vec::new(),
+            }
+        };
+        let mut chat = new_chat(256);
+        for turn in json(&data("chat.json"))["turns"].as_array().unwrap() {
+            // Where it goes on without reading everything again.
+            let seen = chat.writer.seen.clone();
+            assert!(ids(&turn["prompt"]).starts_with(&seen));
+            let mut shown = String::new();
+            let show = |piece: &str| {
+                shown += piece;
+                Ok(())
+            };
+            let written = chat.answer(turn["question"].as_str().unwrap(), show);
+            assert_eq!(written.unwrap().unwrap().ids, ids(&turn["reply"]));
+            assert_eq!(shown, turn["text"].as_str().unwrap());
+            assert!(chat.writer.seen.starts_with(&ids(&turn["prompt"])));
+        }
+
+        // Without room, it forgets the first messages, but not the system's.
+        let mut chat = new_chat(128);
+        chat.add("system", "Be brief.");
+        for i in 0..6 {
+            let question = format!("What is {i} plus {i}?");
+            assert!(chat.answer(&question, |_| Ok(())).unwrap().is_some());
+            assert!(chat.writer.seen.len() <= 128);
+            assert_eq!(chat.messages[0]["role"], "system");
+            assert_eq!(chat.messages[1]["role"], "user");
+        }
+        assert!(chat.messages.len() < 13);
+        let before = chat.messages.clone();
+        assert!(
+            chat.answer(&"long ".repeat(200), |_| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+        // Making room for it also forgot the others.
+        assert_eq!(chat.messages, before[..1]);
+        assert!(chat.answer("Hi", |_| Ok(())).unwrap().is_some());
     }
 }
