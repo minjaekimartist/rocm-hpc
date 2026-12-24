@@ -13,7 +13,7 @@ pub struct LuBatch<'a, T> {
     failed: Vec<usize>,
 }
 
-/// Many symmetric positive definite matrices of the same size, each factored like
+/// Many symmetric (or Hermitian) positive definite matrices of the same size, each factored like
 /// [`Cholesky`].
 ///
 /// Up to a size of about 64, [`LuBatch`] was faster on an MI100, unlike for single
@@ -24,7 +24,7 @@ pub struct CholeskyBatch<'a, T> {
     failed: Vec<usize>,
 }
 
-impl<'a, T: Real> LuBatch<'a, T> {
+impl<'a, T: Field> LuBatch<'a, T> {
     /// Factors every matrix, and keeps the results in their place. This waits for the
     /// GPU.
     ///
@@ -82,6 +82,17 @@ impl<'a, T: Real> LuBatch<'a, T> {
         self.solve_with(blas, transpose, b)
     }
 
+    /// Like [`solve`](Self::solve), for the conjugate transpose of each `a[i]`, which is
+    /// [`MatRef::h`](crate::blas::MatRef::h).
+    pub fn solve_conjugate_transposed(
+        &self,
+        blas: &mut Blas<'_>,
+        b: BatchMut<'_, T>,
+    ) -> Result<()> {
+        let op = rb::rocblas_operation::rocblas_operation_conjugate_transpose;
+        self.solve_with(blas, op, b)
+    }
+
     fn solve_with(
         &self,
         blas: &mut Blas<'_>,
@@ -122,7 +133,7 @@ impl<'a, T: Real> LuBatch<'a, T> {
     }
 }
 
-impl<'a, T: Real> CholeskyBatch<'a, T> {
+impl<'a, T: Field> CholeskyBatch<'a, T> {
     /// Factors every matrix, and keeps the results in their place. This waits for the
     /// GPU.
     ///
@@ -190,7 +201,7 @@ fn factor_all(
 }
 
 /// Like [`system`], and the number of matrices.
-fn systems<T: Real>(
+fn systems<T: Field>(
     what: &str,
     a: &BatchMut<'_, T>,
     b: &BatchMut<'_, T>,
@@ -205,49 +216,28 @@ fn systems<T: Real>(
     Ok(sizes.zip(Some(int(a.count)?)).filter(|&(_, n)| n > 0))
 }
 
-/// Traits for functions that exist for both types.
 pub(super) mod sealed {
-    use crate::sys::{rocblas as rb, rocsolver as rs};
-    use rb::{rocblas_handle as Handle, rocblas_status as Status};
-
-    macro_rules! functions {
-        ($trait:ident: $($name:ident($($arg:ident: $ty:ty),*) = $single:path, $double:path;)*) => {
-            /// The same arguments as in rocSOLVER and rocBLAS.
-            ///
-            /// # Safety
-            /// As for those functions.
-            #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-            pub trait $trait: Sized {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status;)*
-            }
-            impl $trait for f32 {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
-                    // SAFETY: guaranteed by the caller.
-                    unsafe { $single(h, $($arg),*) }
-                })*
-            }
-            impl $trait for f64 {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
-                    // SAFETY: guaranteed by the caller.
-                    unsafe { $double(h, $($arg),*) }
-                })*
-            }
-        };
-    }
-    pub(crate) use functions;
+    use crate::{
+        blas::functions::functions,
+        sys::{rocblas as rb, rocsolver as rs},
+    };
 
     functions! { Batched:
         getrf_batch(m: i32, n: i32, a: *mut Self, lda: i32, sa: i64, p: *mut i32, sp: i64,
               info: *mut i32, count: i32)
-            = rs::rocsolver_sgetrf_strided_batched, rs::rocsolver_dgetrf_strided_batched;
+            = rs::rocsolver_sgetrf_strided_batched, rs::rocsolver_dgetrf_strided_batched,
+              rs::rocsolver_cgetrf_strided_batched, rs::rocsolver_zgetrf_strided_batched;
         getrs_batch(op: rb::rocblas_operation, n: i32, columns: i32, a: *mut Self, lda: i32,
               sa: i64, p: *const i32, sp: i64, b: *mut Self, ldb: i32, sb: i64, count: i32)
-            = rs::rocsolver_sgetrs_strided_batched, rs::rocsolver_dgetrs_strided_batched;
+            = rs::rocsolver_sgetrs_strided_batched, rs::rocsolver_dgetrs_strided_batched,
+              rs::rocsolver_cgetrs_strided_batched, rs::rocsolver_zgetrs_strided_batched;
         potrf_batch(part: rb::rocblas_fill, n: i32, a: *mut Self, lda: i32, sa: i64,
               info: *mut i32, count: i32)
-            = rs::rocsolver_spotrf_strided_batched, rs::rocsolver_dpotrf_strided_batched;
+            = rs::rocsolver_spotrf_strided_batched, rs::rocsolver_dpotrf_strided_batched,
+              rs::rocsolver_cpotrf_strided_batched, rs::rocsolver_zpotrf_strided_batched;
         potrs_batch(part: rb::rocblas_fill, n: i32, columns: i32, a: *mut Self, lda: i32,
               sa: i64, b: *mut Self, ldb: i32, sb: i64, count: i32)
-            = rs::rocsolver_spotrs_strided_batched, rs::rocsolver_dpotrs_strided_batched;
+            = rs::rocsolver_spotrs_strided_batched, rs::rocsolver_dpotrs_strided_batched,
+              rs::rocsolver_cpotrs_strided_batched, rs::rocsolver_zpotrs_strided_batched;
     }
 }

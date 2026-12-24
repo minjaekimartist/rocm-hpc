@@ -1,7 +1,7 @@
 //! Linear systems, least squares, eigenvalues and singular values through rocSOLVER.
 //!
-//! Works on the matrices of the [`blas`](crate::blas) module, in `f32` and `f64`, and
-//! uses the workspace of a [`Blas`]. Except for singular values, everything happens in
+//! Works on the matrices of the [`blas`](crate::blas) module, in `f32`, `f64`, and complex
+//! numbers of them, and uses the workspace of a [`Blas`]. Except for singular values, everything happens in
 //! place: the matrix you pass is overwritten, also if there is an error. Copy it first if
 //! you still need it.
 //!
@@ -29,7 +29,7 @@
 
 use crate::{
     Buffer,
-    blas::{Blas, Float, MatMut},
+    blas::{Blas, Complex, Float, MatMut},
     error::{Error, Result, check_blas},
     sys::{rocblas as rb, rocsolver::rocblas_evect},
 };
@@ -39,17 +39,26 @@ mod condition;
 mod noise;
 mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
+use svd::sealed::Number;
 pub use svd::{Svd, singular_values};
 
-/// Element types that rocSOLVER works with: `f32` and `f64`.
-pub trait Real:
-    Float<Real = Self>
+/// Element types that rocSOLVER works with: `f32`, `f64`, and
+/// [`Complex`] numbers of them.
+pub trait Field:
+    Float<Real: svd::sealed::Number>
     + sealed::Lapack
     + batch::sealed::Batched
     + svd::sealed::Orthogonal
     + svd::sealed::Number
 {
 }
+impl Field for f32 {}
+impl Field for f64 {}
+impl Field for Complex<f32> {}
+impl Field for Complex<f64> {}
+
+/// The real ones of these: `f32` and `f64`.
+pub trait Real: Field + Float<Real = Self> {}
 impl Real for f32 {}
 impl Real for f64 {}
 
@@ -61,7 +70,7 @@ pub struct Lu<'a, T> {
     pivots: Buffer<i32>,
 }
 
-impl<'a, T: Real> Lu<'a, T> {
+impl<'a, T: Field> Lu<'a, T> {
     /// Factors `a`, and keeps the result in its place. This waits for the GPU.
     ///
     /// Returns [`Error::Singular`] if that is not possible. With rounding errors, a
@@ -76,7 +85,7 @@ impl<'a, T: Real> Lu<'a, T> {
         let info = factor(blas, "rocsolver_getrf", n, |handle, info| {
             // SAFETY: `a` is a valid matrix of this size on this device, and there is
             // a pivot for each column.
-            unsafe { T::getrf(handle, n, a.ptr, ld, p, info) }
+            unsafe { T::getrf(handle, n, n, a.ptr, ld, p, info) }
         })?;
         match info {
             0 => Ok(Lu { factors: a, pivots }),
@@ -95,6 +104,13 @@ impl<'a, T: Real> Lu<'a, T> {
     /// Like [`solve`](Self::solve), for the transpose of `a`.
     pub fn solve_transposed(&self, blas: &mut Blas<'_>, b: MatMut<'_, T>) -> Result<()> {
         self.solve_with(blas, rb::rocblas_operation::rocblas_operation_transpose, b)
+    }
+
+    /// Like [`solve`](Self::solve), for the conjugate transpose of `a`, which is
+    /// [`MatRef::h`](crate::blas::MatRef::h).
+    pub fn solve_conjugate_transposed(&self, blas: &mut Blas<'_>, b: MatMut<'_, T>) -> Result<()> {
+        let op = rb::rocblas_operation::rocblas_operation_conjugate_transpose;
+        self.solve_with(blas, op, b)
     }
 
     fn solve_with(
@@ -121,6 +137,8 @@ impl<'a, T: Real> Lu<'a, T> {
 
 /// A symmetric positive definite matrix, factored into a triangular one times its
 /// transpose. Faster than [`Lu`], for matrices of this kind.
+///
+/// A complex matrix has to be Hermitian: equal to its conjugate transpose.
 #[derive(Debug)]
 pub struct Cholesky<'a, T> {
     factor: MatMut<'a, T>,
@@ -128,7 +146,7 @@ pub struct Cholesky<'a, T> {
 
 const LOWER: rb::rocblas_fill = rb::rocblas_fill::rocblas_fill_lower;
 
-impl<'a, T: Real> Cholesky<'a, T> {
+impl<'a, T: Field> Cholesky<'a, T> {
     /// Factors `a`, and keeps the result in its place. This waits for the GPU.
     ///
     /// Only uses the diagonal and what is below it, and leaves the rest as it is.
@@ -178,7 +196,7 @@ impl<'a, T: Real> Cholesky<'a, T> {
 /// Returns [`Error::Singular`] if a column of `a` is exactly a combination of others,
 /// or if only rounding errors tell them apart. There are many solutions then, and
 /// [`Svd::solve`] finds the shortest. Columns may be of very different sizes.
-pub fn least_squares<T: Real>(
+pub fn least_squares<T: Field>(
     blas: &mut Blas<'_>,
     a: MatMut<'_, T>,
     b: MatMut<'_, T>,
@@ -222,10 +240,11 @@ pub fn least_squares<T: Real>(
             )
         }
     })?;
+    let none = rb::rocblas_operation::rocblas_operation_none;
     let info = factor(blas, "rocsolver_gels", n.min(count), |handle, info| {
         // SAFETY: both are valid matrices of these sizes on this device. They are
         // borrowed mutably, so they do not overlap.
-        unsafe { T::gels(handle, m, n, count, a.ptr, lda, b.ptr, ldb, info) }
+        unsafe { T::gels(handle, none, m, n, count, a.ptr, lda, b.ptr, ldb, info) }
     })?;
     if info != 0 {
         return Err(Error::Singular {
@@ -238,7 +257,6 @@ pub fn least_squares<T: Real>(
     let to = diagonal.as_mut_ptr();
     let step = lda.checked_add(1).ok_or(Error::SizeOverflow)?;
     call(blas, "rocblas_geam", |handle| {
-        let none = rb::rocblas_operation::rocblas_operation_none;
         let (one, zero) = (T::from_double(1.0), T::from_double(0.0));
         // SAFETY: seen as a matrix with one row and columns that are `lda + 1` apart, the
         // diagonal is inside `a`, and `diagonal` has as many elements.
@@ -250,7 +268,7 @@ pub fn least_squares<T: Real>(
     })?;
     let limit = 4.0 * T::ROUNDING * (rows as f64).sqrt();
     let diagonal = blas.stream().read(&diagonal)?;
-    if let Some(column) = diagonal.iter().position(|x| x.to_double().abs() <= limit) {
+    if let Some(column) = diagonal.iter().position(|x| x.size() <= limit) {
         return Err(Error::Singular { column });
     }
     call(blas, "rocblas_dgmm", |handle| {
@@ -272,34 +290,38 @@ pub fn least_squares<T: Real>(
     })
 }
 
-/// The eigenvalues of a symmetric matrix, in ascending order. This waits for the GPU.
+/// The eigenvalues of a symmetric matrix, in ascending order. A complex matrix has to be
+/// Hermitian: equal to its conjugate transpose. They are then still real numbers. This waits for the GPU.
 ///
 /// Only uses the diagonal and what is below it. Overwrites all of `a`.
-pub fn eigenvalues<T: Real>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T>> {
+pub fn eigenvalues<T: Field>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T::Real>> {
     let none = rocblas_evect::rocblas_evect_none;
     eigen("eigenvalues", blas, none, a)
 }
 
 /// Like [`eigenvalues`], and replaces `a` by the eigenvectors. Column `i` belongs to
 /// value `i`. They have length 1, and are at right angles to each other.
-pub fn eigenvectors<T: Real>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T>> {
+pub fn eigenvectors<T: Field>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T::Real>> {
     let all = rocblas_evect::rocblas_evect_original;
     eigen("eigenvectors", blas, all, a)
 }
 
-fn eigen<T: Real>(
+fn eigen<T: Field>(
     what: &str,
     blas: &mut Blas<'_>,
     vectors: rocblas_evect,
     a: MatMut<'_, T>,
-) -> Result<Buffer<T>> {
+) -> Result<Buffer<T::Real>> {
     let n = square(what, &a)?;
     let ld = int(a.ld)?;
     a.memory.use_on(blas.stream())?;
     let mut values = Buffer::zeroed(blas.stream(), a.rows)?;
-    let mut work = Buffer::<T>::zeroed(blas.stream(), a.rows)?;
+    let mut work = Buffer::<T::Real>::zeroed(blas.stream(), a.rows)?;
     let (d, e) = (values.as_mut_ptr(), work.as_mut_ptr());
     let mut input = noise::Input::new(blas, a)?;
+    if input.solve_zero(blas)? {
+        return Ok(values);
+    }
     // The first result is nearly always right.
     for seed in 1..=5 {
         let a = input.prepare(blas, seed)?;
@@ -309,8 +331,12 @@ fn eigen<T: Real>(
             unsafe { T::syevd(handle, vectors, LOWER, n, a.ptr, ld, d, e, info) }
         })?;
         let checked = vectors == rocblas_evect::rocblas_evect_original;
-        if info == 0 && (!checked || input.fits(blas, &values)?) {
-            blas.scal(T::from_double(input.size()), &mut values)?;
+        let fits = |blas: &mut Blas<'_>, input: &noise::Input<'_, T>| match checked {
+            true => input.fits(blas, &values),
+            false => input.finite(blas, &values),
+        };
+        if info == 0 && fits(blas, &input)? {
+            blas.scal(T::Real::from_double(input.size()), &mut values)?;
             return Ok(values);
         }
     }
@@ -374,171 +400,33 @@ fn system<T>(what: &str, a: &MatMut<'_, T>, b: &MatMut<'_, T>) -> Result<Option<
 
 mod sealed {
     use super::{rb, rocblas_evect};
-    use crate::sys::rocsolver as rs;
-    use rb::{rocblas_handle as Handle, rocblas_status as Status};
+    use crate::{
+        blas::{Float, functions::functions},
+        sys::rocsolver as rs,
+    };
 
-    /// The same arguments as in rocSOLVER, without those that are always the same.
-    ///
-    /// # Safety
-    /// As for the rocSOLVER functions.
-    #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-    pub trait Lapack: Sized {
-        unsafe fn getrf(
-            h: Handle,
-            n: i32,
-            a: *mut Self,
-            lda: i32,
-            p: *mut i32,
-            info: *mut i32,
-        ) -> Status;
-        unsafe fn getrs(
-            h: Handle,
-            op: rb::rocblas_operation,
-            n: i32,
-            count: i32,
-            a: *mut Self,
-            lda: i32,
-            p: *const i32,
-            b: *mut Self,
-            ldb: i32,
-        ) -> Status;
-        unsafe fn potrf(
-            h: Handle,
-            part: rb::rocblas_fill,
-            n: i32,
-            a: *mut Self,
-            lda: i32,
-            info: *mut i32,
-        ) -> Status;
-        unsafe fn potrs(
-            h: Handle,
-            part: rb::rocblas_fill,
-            n: i32,
-            count: i32,
-            a: *mut Self,
-            lda: i32,
-            b: *mut Self,
-            ldb: i32,
-        ) -> Status;
-        unsafe fn gels(
-            h: Handle,
-            m: i32,
-            n: i32,
-            count: i32,
-            a: *mut Self,
-            lda: i32,
-            b: *mut Self,
-            ldb: i32,
-            info: *mut i32,
-        ) -> Status;
-        unsafe fn syevd(
-            h: Handle,
-            vectors: rocblas_evect,
-            part: rb::rocblas_fill,
-            n: i32,
-            a: *mut Self,
-            lda: i32,
-            d: *mut Self,
-            e: *mut Self,
-            info: *mut i32,
-        ) -> Status;
+    functions! { Lapack:
+        getrf(m: i32, n: i32, a: *mut Self, lda: i32, p: *mut i32, info: *mut i32)
+            = rs::rocsolver_sgetrf, rs::rocsolver_dgetrf, rs::rocsolver_cgetrf,
+              rs::rocsolver_zgetrf;
+        getrs(op: rb::rocblas_operation, n: i32, count: i32, a: *mut Self, lda: i32,
+              p: *const i32, b: *mut Self, ldb: i32)
+            = rs::rocsolver_sgetrs, rs::rocsolver_dgetrs, rs::rocsolver_cgetrs,
+              rs::rocsolver_zgetrs;
+        potrf(part: rb::rocblas_fill, n: i32, a: *mut Self, lda: i32, info: *mut i32)
+            = rs::rocsolver_spotrf, rs::rocsolver_dpotrf, rs::rocsolver_cpotrf,
+              rs::rocsolver_zpotrf;
+        potrs(part: rb::rocblas_fill, n: i32, count: i32, a: *mut Self, lda: i32,
+              b: *mut Self, ldb: i32)
+            = rs::rocsolver_spotrs, rs::rocsolver_dpotrs, rs::rocsolver_cpotrs,
+              rs::rocsolver_zpotrs;
+        gels(op: rb::rocblas_operation, m: i32, n: i32, count: i32, a: *mut Self, lda: i32,
+              b: *mut Self, ldb: i32, info: *mut i32)
+            = rs::rocsolver_sgels, rs::rocsolver_dgels, rs::rocsolver_cgels,
+              rs::rocsolver_zgels;
+        syevd(vectors: rocblas_evect, part: rb::rocblas_fill, n: i32, a: *mut Self, lda: i32,
+              d: *mut <Self as Float>::Real, e: *mut <Self as Float>::Real, info: *mut i32)
+            = rs::rocsolver_ssyevd, rs::rocsolver_dsyevd, rs::rocsolver_cheevd,
+              rs::rocsolver_zheevd;
     }
-
-    macro_rules! lapack {
-        ($t:ty, $getrf:ident, $getrs:ident, $potrf:ident, $potrs:ident, $gels:ident, $syevd:ident) => {
-            // SAFETY of all calls: guaranteed by the caller.
-            impl Lapack for $t {
-                unsafe fn getrf(
-                    h: Handle,
-                    n: i32,
-                    a: *mut Self,
-                    lda: i32,
-                    p: *mut i32,
-                    info: *mut i32,
-                ) -> Status {
-                    unsafe { rs::$getrf(h, n, n, a, lda, p, info) }
-                }
-                unsafe fn getrs(
-                    h: Handle,
-                    op: rb::rocblas_operation,
-                    n: i32,
-                    count: i32,
-                    a: *mut Self,
-                    lda: i32,
-                    p: *const i32,
-                    b: *mut Self,
-                    ldb: i32,
-                ) -> Status {
-                    unsafe { rs::$getrs(h, op, n, count, a, lda, p, b, ldb) }
-                }
-                unsafe fn potrf(
-                    h: Handle,
-                    part: rb::rocblas_fill,
-                    n: i32,
-                    a: *mut Self,
-                    lda: i32,
-                    info: *mut i32,
-                ) -> Status {
-                    unsafe { rs::$potrf(h, part, n, a, lda, info) }
-                }
-                unsafe fn potrs(
-                    h: Handle,
-                    part: rb::rocblas_fill,
-                    n: i32,
-                    count: i32,
-                    a: *mut Self,
-                    lda: i32,
-                    b: *mut Self,
-                    ldb: i32,
-                ) -> Status {
-                    unsafe { rs::$potrs(h, part, n, count, a, lda, b, ldb) }
-                }
-                unsafe fn gels(
-                    h: Handle,
-                    m: i32,
-                    n: i32,
-                    count: i32,
-                    a: *mut Self,
-                    lda: i32,
-                    b: *mut Self,
-                    ldb: i32,
-                    info: *mut i32,
-                ) -> Status {
-                    let op = rb::rocblas_operation::rocblas_operation_none;
-                    unsafe { rs::$gels(h, op, m, n, count, a, lda, b, ldb, info) }
-                }
-                unsafe fn syevd(
-                    h: Handle,
-                    vectors: rocblas_evect,
-                    part: rb::rocblas_fill,
-                    n: i32,
-                    a: *mut Self,
-                    lda: i32,
-                    d: *mut Self,
-                    e: *mut Self,
-                    info: *mut i32,
-                ) -> Status {
-                    unsafe { rs::$syevd(h, vectors, part, n, a, lda, d, e, info) }
-                }
-            }
-        };
-    }
-    lapack!(
-        f32,
-        rocsolver_sgetrf,
-        rocsolver_sgetrs,
-        rocsolver_spotrf,
-        rocsolver_spotrs,
-        rocsolver_sgels,
-        rocsolver_ssyevd
-    );
-    lapack!(
-        f64,
-        rocsolver_dgetrf,
-        rocsolver_dgetrs,
-        rocsolver_dpotrf,
-        rocsolver_dpotrs,
-        rocsolver_dgels,
-        rocsolver_dsyevd
-    );
 }

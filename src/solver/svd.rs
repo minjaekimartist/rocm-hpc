@@ -10,7 +10,7 @@ use super::*;
 use crate::blas::{MatRef, Side, Triangle};
 
 /// Any matrix as `u * diag(values) * vᵀ`: its singular values, and the vectors that
-/// belong to them.
+/// belong to them. For complex numbers, `vᵀ` is the conjugate transpose.
 ///
 /// Shows how much each direction matters. Leaving out the smallest values gives the best
 /// approximation of a matrix with fewer numbers.
@@ -26,7 +26,7 @@ use crate::blas::{MatRef, Side, Triangle};
 /// # }
 /// ```
 #[derive(Debug)]
-pub struct Svd<T> {
+pub struct Svd<T: Field> {
     rows: usize,
     cols: usize,
     /// The left singular vectors: a matrix of `rows` x `values.len()`. Its columns have
@@ -34,13 +34,13 @@ pub struct Svd<T> {
     pub u: Buffer<T>,
     /// The singular values, from the largest to the smallest. As many as `a` has rows or
     /// columns, whichever is less. None is negative.
-    pub values: Vec<T>,
+    pub values: Vec<T::Real>,
     /// The right singular vectors: a matrix of `cols` x `values.len()`, with one vector
     /// in each column like `u`. Not transposed, unlike in LAPACK and NumPy.
     pub v: Buffer<T>,
 }
 
-impl<T: Real> Svd<T> {
+impl<T: Field> Svd<T> {
     /// Decomposes `a`, and leaves it as it is. This waits for the GPU.
     ///
     /// Values are accurate to a rounding error of the largest one. Much smaller ones than
@@ -99,7 +99,7 @@ impl<T: Real> Svd<T> {
         // With no values left, or no equations, the answer is 0. One row of zeros gives
         // that without another case.
         let stream = blas.stream();
-        let inverse = |(i, x): (usize, &T)| if i < rank { 1.0 / x.to_double() } else { 0.0 };
+        let inverse = |(i, x): (usize, &T::Real)| if i < rank { 1.0 / x.to_double() } else { 0.0 };
         let inverse: Vec<T> = self
             .values
             .iter()
@@ -120,7 +120,7 @@ impl<T: Real> Svd<T> {
         let (one, zero) = (T::from_double(1.0), T::from_double(0.0));
         let mut parts = Buffer::zeroed(stream, len(k, count)?)?;
         let to = MatMut::new(&mut parts, k, count)?;
-        blas.gemm(one, MatRef::new(&self.u, rows, k)?.t(), b, zero, to)?;
+        blas.gemm(one, MatRef::new(&self.u, rows, k)?.h(), b, zero, to)?;
         let (ki, ci, p) = (int(k)?, int(count)?, parts.as_mut_ptr());
         let left = rb::rocblas_side::rocblas_side_left;
         call(blas, "rocblas_dgmm", |handle| {
@@ -134,19 +134,26 @@ impl<T: Real> Svd<T> {
 
 /// The singular values of any matrix, from the largest to the smallest. This waits for
 /// the GPU, and leaves `a` as it is. A little faster than [`Svd`].
-pub fn singular_values<T: Real>(blas: &mut Blas<'_>, a: MatRef<'_, T>) -> Result<Vec<T>> {
+pub fn singular_values<T: Field>(blas: &mut Blas<'_>, a: MatRef<'_, T>) -> Result<Vec<T::Real>> {
     Ok(decompose(blas, a, false)?.1)
 }
 
+type Parts<T> = (Buffer<T>, Vec<<T as Float>::Real>, Buffer<T>);
+
 /// Returns `u`, the values, and `v`. Both matrices are empty without `vectors`.
-fn decompose<T: Real>(
-    blas: &mut Blas<'_>,
-    a: MatRef<'_, T>,
-    vectors: bool,
-) -> Result<(Buffer<T>, Vec<T>, Buffer<T>)> {
+fn decompose<T: Field>(blas: &mut Blas<'_>, a: MatRef<'_, T>, vectors: bool) -> Result<Parts<T>> {
     let (rows, cols) = a.shape();
     if rows < cols {
-        let (v, values, u) = decompose(blas, a.t(), vectors)?;
+        let mut copy = Buffer::zeroed(blas.stream(), 0)?;
+        let mut flipped = a.h();
+        if flipped.op().is_err() {
+            // A transposed view would only be conjugated, so make it an ordinary matrix.
+            copy = Buffer::zeroed(blas.stream(), len(rows, cols)?)?;
+            add(blas, 1.0, a, 0.0, a, MatMut::new(&mut copy, rows, cols)?)?;
+            flipped = MatRef::new(&copy, rows, cols)?.h();
+        }
+        let (v, values, u) = decompose(blas, flipped, vectors)?;
+        drop(copy);
         return Ok((u, values, v));
     }
     let (m, n, stream) = (rows, cols, blas.stream());
@@ -195,11 +202,11 @@ fn decompose<T: Real>(
 
     // Its negative, so that the eigenvalues start with the largest value.
     let mut h = Buffer::zeroed(stream, n * n)?;
-    let (left, right) = (MatRef::new(&x, n, n)?.t(), MatRef::new(small, n, n)?);
+    let (left, right) = (MatRef::new(&x, n, n)?.h(), MatRef::new(small, n, n)?);
     blas.gemm(one, left, right, zero, MatMut::new(&mut h, n, n)?)?;
     let mut v = Buffer::zeroed(stream, n * n)?;
     let h = MatRef::new(&h, n, n)?;
-    add(blas, -0.5, h, -0.5, h.t(), MatMut::new(&mut v, n, n)?)?;
+    add(blas, -0.5, h, -0.5, h.h(), MatMut::new(&mut v, n, n)?)?;
     let to = MatMut::new(&mut v, n, n)?;
     let values = if vectors {
         eigenvectors(blas, to)?
@@ -208,7 +215,7 @@ fn decompose<T: Real>(
     };
     let values = stream.read(&values)?.into_iter();
     let values = values
-        .map(|x| T::from_double((-x.to_double()).max(0.0) * length / scale))
+        .map(|x| T::Real::from_double((-x.to_double()).max(0.0) * length / scale))
         .collect();
     if !vectors {
         return Ok((none()?, values, none()?));
@@ -228,7 +235,7 @@ fn decompose<T: Real>(
 
 /// Finds the orthogonal matrix that is closest to `a`, which is `n` x `n` with a length
 /// of at most about 1.
-fn orthogonal<T: Real>(blas: &mut Blas<'_>, n: usize, a: &Buffer<T>) -> Result<Buffer<T>> {
+fn orthogonal<T: Field>(blas: &mut Blas<'_>, n: usize, a: &Buffer<T>) -> Result<Buffer<T>> {
     let stream = blas.stream();
     let mut x = Buffer::zeroed(stream, n * n)?;
     stream.copy(a, &mut x)?;
@@ -247,7 +254,7 @@ fn orthogonal<T: Real>(blas: &mut Blas<'_>, n: usize, a: &Buffer<T>) -> Result<B
 
 /// Moves all singular values of `x` to 1, and returns whether that worked. Starts over up
 /// to `again` times, which values far below the rounding errors need.
-fn iterate<T: Real>(
+fn iterate<T: Field>(
     blas: &mut Blas<'_>,
     n: usize,
     x: &mut Buffer<T>,
@@ -301,7 +308,7 @@ fn iterate<T: Real>(
             // 1 + c * xᵀx = z * zᵀ
             let z = gram(blas, n, c, x, None, &identity)?;
             let z = MatRef::new(&z, n, n)?;
-            for z in [z.t(), z] {
+            for z in [z.h(), z] {
                 let to = MatMut::new(&mut next, n, n)?;
                 blas.trsm(Side::Right, Triangle::Lower, T::from_double(1.0), z, to)?;
             }
@@ -311,7 +318,7 @@ fn iterate<T: Real>(
             // The same from [√c * x; 1] = [q1; q2] * r, which loses no digits.
             let (q1, q2) = stacked(blas, n, c, x, &identity)?;
             let by = T::from_double(change / c.sqrt());
-            let (q1, q2) = (MatRef::new(&q1, n, n)?, MatRef::new(&q2, n, n)?.t());
+            let (q1, q2) = (MatRef::new(&q1, n, n)?, MatRef::new(&q2, n, n)?.h());
             blas.gemm(
                 by,
                 q1,
@@ -326,7 +333,7 @@ fn iterate<T: Real>(
 }
 
 /// An orthogonal basis for the columns of `[√c * x; 1]`, as its two halves.
-fn stacked<T: Real>(
+fn stacked<T: Field>(
     blas: &mut Blas<'_>,
     n: usize,
     c: f64,
@@ -347,7 +354,7 @@ fn stacked<T: Real>(
             gram(blas, n, 1.0, &q1, Some(&q2), identity)?
         };
         for q in [&mut q1, &mut q2] {
-            let (z, to) = (MatRef::new(&z, n, n)?.t(), MatMut::new(q, n, n)?);
+            let (z, to) = (MatRef::new(&z, n, n)?.h(), MatMut::new(q, n, n)?);
             blas.trsm(Side::Right, Triangle::Lower, T::from_double(1.0), z, to)?;
         }
     }
@@ -355,7 +362,7 @@ fn stacked<T: Real>(
 }
 
 /// The lower Cholesky factor of `1 + c * xᵀx`, or of `c * xᵀx + yᵀy`.
-fn gram<T: Real>(
+fn gram<T: Field>(
     blas: &mut Blas<'_>,
     n: usize,
     c: f64,
@@ -371,7 +378,7 @@ fn gram<T: Real>(
             let y = MatRef::new(y, n, n)?;
             blas.gemm(
                 one,
-                y.t(),
+                y.h(),
                 y,
                 T::from_double(0.0),
                 MatMut::new(&mut z, n, n)?,
@@ -380,7 +387,7 @@ fn gram<T: Real>(
         None => stream.copy(identity, &mut z)?,
     }
     let x = MatRef::new(x, n, n)?;
-    blas.gemm(T::from_double(c), x.t(), x, one, MatMut::new(&mut z, n, n)?)?;
+    blas.gemm(T::from_double(c), x.h(), x, one, MatMut::new(&mut z, n, n)?)?;
     match Cholesky::new(blas, MatMut::new(&mut z, n, n)?) {
         // Always positive definite, unless there is a NaN.
         Err(Error::NotPositiveDefinite { .. }) => Err(Error::NoConvergence),
@@ -391,7 +398,7 @@ fn gram<T: Real>(
 
 /// Splits the `m` x `n` matrix `a`, with `m >= n`, into `q * r`. Returns `r`, and
 /// replaces `a` by `q` if `keep` is set.
-fn qr<T: Real>(
+fn qr<T: Field>(
     blas: &mut Blas<'_>,
     m: usize,
     n: usize,
@@ -435,7 +442,7 @@ fn qr<T: Real>(
 }
 
 /// Queues `c = alpha * a + beta * b`.
-pub(super) fn add<T: Real>(
+pub(super) fn add<T: Field>(
     blas: &mut Blas<'_>,
     alpha: f64,
     a: MatRef<'_, T>,
@@ -445,10 +452,7 @@ pub(super) fn add<T: Real>(
 ) -> Result<()> {
     let (rows, cols) = c.shape();
     assert!(a.shape() == (rows, cols) && b.shape() == (rows, cols));
-    let op = |m: &MatRef<'_, T>| match m.transposed {
-        true => rb::rocblas_operation::rocblas_operation_transpose,
-        false => rb::rocblas_operation::rocblas_operation_none,
-    };
+    let (op_a, op_b) = (a.op()?, b.op()?);
     let [m, n, lda, ldb, ldc] = [int(rows)?, int(cols)?, int(a.ld)?, int(b.ld)?, int(c.ld)?];
     for memory in [a.memory, b.memory, c.memory] {
         memory.use_on(blas.stream())?;
@@ -459,19 +463,7 @@ pub(super) fn add<T: Real>(
         // mutably, so it does not overlap the others.
         unsafe {
             T::geam(
-                handle,
-                op(&a),
-                op(&b),
-                m,
-                n,
-                &x,
-                a.ptr,
-                lda,
-                &y,
-                b.ptr,
-                ldb,
-                c.ptr,
-                ldc,
+                handle, op_a, op_b, m, n, &x, a.ptr, lda, &y, b.ptr, ldb, c.ptr, ldc,
             )
         }
     })
@@ -479,7 +471,7 @@ pub(super) fn add<T: Real>(
 
 /// Queues adding the first rows of the `n` x `n` matrix `a` to part of `to`, whose
 /// columns are `ld` apart.
-fn add_in_place<T: Real>(
+fn add_in_place<T: Field>(
     blas: &mut Blas<'_>,
     a: &Buffer<T>,
     n: usize,
@@ -510,9 +502,11 @@ fn len(rows: usize, cols: usize) -> Result<usize> {
 }
 
 pub(super) mod sealed {
-    use super::super::batch::sealed::functions;
-    use crate::sys::{rocblas as rb, rocsolver as rs};
-    use rb::{rocblas_handle as Handle, rocblas_operation as Op, rocblas_status as Status};
+    use crate::{
+        blas::{Complex, functions::functions},
+        sys::{rocblas as rb, rocsolver as rs},
+    };
+    use rb::rocblas_operation as Op;
 
     pub trait Number: Copy {
         /// The relative rounding error.
@@ -524,19 +518,32 @@ pub(super) mod sealed {
         const LARGE_SCALE: f64;
         /// 2 to the power of this, and its inverse, are normal numbers.
         const LARGEST_POWER: f64;
-        fn from_double(x: f64) -> Self;
-        fn to_double(self) -> f64;
+        fn from_double(x: f64) -> Self {
+            Self::from_parts(x, 0.0)
+        }
+        /// Real numbers ignore `im`.
+        fn from_parts(re: f64, im: f64) -> Self;
+        fn parts(self) -> (f64, f64);
+        /// The real part.
+        fn to_double(self) -> f64 {
+            self.parts().0
+        }
+        /// The absolute value.
+        fn size(self) -> f64 {
+            let (re, im) = self.parts();
+            re.hypot(im)
+        }
     }
     impl Number for f32 {
         const ROUNDING: f64 = f32::EPSILON as f64;
         const SMALL_LENGTH: f64 = 1.0 / (1u64 << 50) as f64;
         const LARGE_SCALE: f64 = (1u128 << 80) as f64;
         const LARGEST_POWER: f64 = 126.0;
-        fn from_double(x: f64) -> Self {
-            x as f32
+        fn from_parts(re: f64, _: f64) -> Self {
+            re as f32
         }
-        fn to_double(self) -> f64 {
-            self.into()
+        fn parts(self) -> (f64, f64) {
+            (self.into(), 0.0)
         }
     }
     impl Number for f64 {
@@ -545,32 +552,46 @@ pub(super) mod sealed {
         const SMALL_LENGTH: f64 = f64::from_bits((1023 - 400) << 52);
         const LARGE_SCALE: f64 = f64::from_bits((1023 + 600) << 52);
         const LARGEST_POWER: f64 = 1022.0;
-        fn from_double(x: f64) -> Self {
-            x
+        fn from_parts(re: f64, _: f64) -> Self {
+            re
         }
-        fn to_double(self) -> f64 {
-            self
+        fn parts(self) -> (f64, f64) {
+            (self, 0.0)
+        }
+    }
+    impl<T: Number> Number for Complex<T> {
+        const ROUNDING: f64 = T::ROUNDING;
+        const SMALL_LENGTH: f64 = T::SMALL_LENGTH;
+        const LARGE_SCALE: f64 = T::LARGE_SCALE;
+        const LARGEST_POWER: f64 = T::LARGEST_POWER;
+        fn from_parts(re: f64, im: f64) -> Self {
+            Complex::new(T::from_double(re), T::from_double(im))
+        }
+        fn parts(self) -> (f64, f64) {
+            (self.re.to_double(), self.im.to_double())
         }
     }
 
     functions! { Orthogonal:
         geqrf(m: i32, n: i32, a: *mut Self, lda: i32, tau: *mut Self)
-            = rs::rocsolver_sgeqrf, rs::rocsolver_dgeqrf;
+            = rs::rocsolver_sgeqrf, rs::rocsolver_dgeqrf, rs::rocsolver_cgeqrf,
+              rs::rocsolver_zgeqrf;
         orgqr(m: i32, n: i32, k: i32, a: *mut Self, lda: i32, tau: *mut Self)
-            = rs::rocsolver_sorgqr, rs::rocsolver_dorgqr;
+            = rs::rocsolver_sorgqr, rs::rocsolver_dorgqr, rs::rocsolver_cungqr,
+              rs::rocsolver_zungqr;
         geam(op_a: Op, op_b: Op, m: i32, n: i32, alpha: *const Self, a: *const Self, lda: i32,
               beta: *const Self, b: *const Self, ldb: i32, c: *mut Self, ldc: i32)
-            = rb::rocblas_sgeam, rb::rocblas_dgeam;
+            = rb::rocblas_sgeam, rb::rocblas_dgeam, rb::rocblas_cgeam, rb::rocblas_zgeam;
         dgmm(side: rb::rocblas_side, m: i32, n: i32, a: *const Self, lda: i32,
               x: *const Self, step: i32, c: *mut Self, ldc: i32)
-            = rb::rocblas_sdgmm, rb::rocblas_ddgmm;
+            = rb::rocblas_sdgmm, rb::rocblas_ddgmm, rb::rocblas_cdgmm, rb::rocblas_zdgmm;
         symm(side: rb::rocblas_side, part: rb::rocblas_fill, m: i32, n: i32, alpha: *const Self,
               a: *const Self, lda: i32, b: *const Self, ldb: i32, beta: *const Self,
               c: *mut Self, ldc: i32)
-            = rb::rocblas_ssymm, rb::rocblas_dsymm;
+            = rb::rocblas_ssymm, rb::rocblas_dsymm, rb::rocblas_chemm, rb::rocblas_zhemm;
         trmm(side: rb::rocblas_side, part: rb::rocblas_fill, op: Op, diagonal: rb::rocblas_diagonal,
               m: i32, n: i32, alpha: *const Self, a: *const Self, lda: i32, b: *const Self,
               ldb: i32, c: *mut Self, ldc: i32)
-            = rb::rocblas_strmm, rb::rocblas_dtrmm;
+            = rb::rocblas_strmm, rb::rocblas_dtrmm, rb::rocblas_ctrmm, rb::rocblas_ztrmm;
     }
 }

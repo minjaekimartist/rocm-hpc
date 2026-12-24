@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod functions;
 mod vector;
 pub use vector::{Float, Side, Triangle, VecMut, VecRef};
 
@@ -119,7 +120,7 @@ impl<'a, T> MatRef<'a, T> {
         self.t()
     }
 
-    fn op(&self) -> Result<rb::rocblas_operation> {
+    pub(crate) fn op(&self) -> Result<rb::rocblas_operation> {
         match (self.transposed, self.conjugated) {
             (false, false) => Ok(rb::rocblas_operation::rocblas_operation_none),
             (true, false) => Ok(rb::rocblas_operation::rocblas_operation_transpose),

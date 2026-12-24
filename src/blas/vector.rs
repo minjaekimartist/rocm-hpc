@@ -390,92 +390,25 @@ impl Blas<'_> {
 }
 
 mod sealed {
-    use super::{Complex, Float, rb};
-    use rb::{rocblas_handle as Handle, rocblas_status as Status};
+    use super::{Float, functions::functions, rb};
 
-    /// Arguments as rocBLAS declares them. Its complex types have the same layout as ours.
-    trait Argument {
-        type Raw;
-        fn raw(self) -> Self::Raw;
-    }
-    macro_rules! arguments {
-        ($($t:ty => $raw:ty: $convert:expr;)*) => {$(
-            impl Argument for $t {
-                type Raw = $raw;
-                fn raw(self) -> $raw {
-                    $convert(self)
-                }
-            }
-        )*};
-    }
-    arguments! {
-        i64 => i64: |x| x;
-        rb::rocblas_operation => rb::rocblas_operation: |x| x;
-        rb::rocblas_side => rb::rocblas_side: |x| x;
-        rb::rocblas_fill => rb::rocblas_fill: |x| x;
-        rb::rocblas_diagonal => rb::rocblas_diagonal: |x| x;
-        *mut f32 => *mut f32: |x| x;
-        *mut f64 => *mut f64: |x| x;
-        *const Complex<f32> => *const rb::rocblas_float_complex: <*const _>::cast;
-        *const Complex<f64> => *const rb::rocblas_double_complex: <*const _>::cast;
-        *mut Complex<f32> => *mut rb::rocblas_float_complex: <*mut _>::cast;
-        *mut Complex<f64> => *mut rb::rocblas_double_complex: <*mut _>::cast;
-    }
-
-    macro_rules! functions {
-        ($($name:ident($($arg:ident: $ty:ty),*)
-            = $single:ident, $double:ident, $complex:ident, $double_complex:ident;)*) => {
-            /// The same arguments as in rocBLAS.
-            ///
-            /// # Safety
-            /// As for the rocBLAS functions.
-            #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-            pub trait Vectors: Sized {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status where Self: Float;)*
-            }
-            impl Vectors for f32 {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
-                    // SAFETY: guaranteed by the caller.
-                    unsafe { rb::$single(h, $($arg),*) }
-                })*
-            }
-            impl Vectors for f64 {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
-                    // SAFETY: guaranteed by the caller.
-                    unsafe { rb::$double(h, $($arg),*) }
-                })*
-            }
-            impl Vectors for Complex<f32> {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
-                    // SAFETY: guaranteed by the caller.
-                    unsafe { rb::$complex(h, $($arg.raw()),*) }
-                })*
-            }
-            impl Vectors for Complex<f64> {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
-                    // SAFETY: guaranteed by the caller.
-                    unsafe { rb::$double_complex(h, $($arg.raw()),*) }
-                })*
-            }
-        };
-    }
-    functions! {
+    functions! { Vectors:
         axpy(n: i64, alpha: *const Self, x: *const Self, dx: i64, y: *mut Self, dy: i64)
-            = rocblas_saxpy_64, rocblas_daxpy_64, rocblas_caxpy_64, rocblas_zaxpy_64;
+            = rb::rocblas_saxpy_64, rb::rocblas_daxpy_64, rb::rocblas_caxpy_64, rb::rocblas_zaxpy_64;
         scal(n: i64, alpha: *const Self, x: *mut Self, dx: i64)
-            = rocblas_sscal_64, rocblas_dscal_64, rocblas_cscal_64, rocblas_zscal_64;
+            = rb::rocblas_sscal_64, rb::rocblas_dscal_64, rb::rocblas_cscal_64, rb::rocblas_zscal_64;
         dot(n: i64, x: *const Self, dx: i64, y: *const Self, dy: i64, result: *mut Self)
-            = rocblas_sdot_64, rocblas_ddot_64, rocblas_cdotu_64, rocblas_zdotu_64;
+            = rb::rocblas_sdot_64, rb::rocblas_ddot_64, rb::rocblas_cdotu_64, rb::rocblas_zdotu_64;
         dotc(n: i64, x: *const Self, dx: i64, y: *const Self, dy: i64, result: *mut Self)
-            = rocblas_sdot_64, rocblas_ddot_64, rocblas_cdotc_64, rocblas_zdotc_64;
+            = rb::rocblas_sdot_64, rb::rocblas_ddot_64, rb::rocblas_cdotc_64, rb::rocblas_zdotc_64;
         nrm2(n: i64, x: *const Self, dx: i64, result: *mut <Self as Float>::Real)
-            = rocblas_snrm2_64, rocblas_dnrm2_64, rocblas_scnrm2_64, rocblas_dznrm2_64;
+            = rb::rocblas_snrm2_64, rb::rocblas_dnrm2_64, rb::rocblas_scnrm2_64, rb::rocblas_dznrm2_64;
         gemv(op: rb::rocblas_operation, m: i64, n: i64, alpha: *const Self, a: *const Self,
              lda: i64, x: *const Self, dx: i64, beta: *const Self, y: *mut Self, dy: i64)
-            = rocblas_sgemv_64, rocblas_dgemv_64, rocblas_cgemv_64, rocblas_zgemv_64;
+            = rb::rocblas_sgemv_64, rb::rocblas_dgemv_64, rb::rocblas_cgemv_64, rb::rocblas_zgemv_64;
         trsm(side: rb::rocblas_side, part: rb::rocblas_fill, op: rb::rocblas_operation,
              diagonal: rb::rocblas_diagonal, m: i64, n: i64, alpha: *const Self,
              a: *const Self, lda: i64, b: *mut Self, ldb: i64)
-            = rocblas_strsm_64, rocblas_dtrsm_64, rocblas_ctrsm_64, rocblas_ztrsm_64;
+            = rb::rocblas_strsm_64, rb::rocblas_dtrsm_64, rb::rocblas_ctrsm_64, rb::rocblas_ztrsm_64;
     }
 }
