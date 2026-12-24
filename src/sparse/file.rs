@@ -38,7 +38,7 @@ impl<'s, T: Field> Sparse<'s, T> {
     ///
     /// For symmetric matrices, these files only have the elements on one side of the diagonal. The
     /// result has both. Elements at the same place are added up. Complex files need complex `T`.
-    /// Files with dense matrices (`array`) are not supported.
+    /// For files with dense matrices (`array`), use [`read_dense_matrix_market`].
     ///
     /// Returns [`Error::MatrixFile`] if the file can not be read or is not valid.
     pub fn read_matrix_market(stream: &'s Stream, path: impl AsRef<Path>) -> Result<Self> {
@@ -77,26 +77,30 @@ impl<'s, T: Field> Sparse<'s, T> {
     }
 }
 
-/// Returns what is wrong if that fails.
-fn parse<T: Field>(text: &[u8]) -> std::result::Result<Contents<T>, String> {
-    // Lines from here on, and where the next one starts.
-    let line = |at: usize| {
-        let end = text[at..].iter().position(|&b| b == b'\n');
-        let end = end.map_or(text.len(), |len| at + len);
-        (text[at..end].trim_ascii(), (end + 1).min(text.len()))
-    };
-    let (first, mut at) = line(0);
+/// The line at this place, without spaces around it, and where the next one starts.
+fn line(text: &[u8], at: usize) -> (&[u8], usize) {
+    let end = text[at..].iter().position(|&b| b == b'\n');
+    let end = end.map_or(text.len(), |len| at + len);
+    (text[at..end].trim_ascii(), (end + 1).min(text.len()))
+}
+
+/// The first lines of a file: the types, the sizes, and where the elements start.
+fn header<T: Field, const N: usize>(
+    text: &[u8],
+    layout: &str,
+) -> std::result::Result<(Values, Symmetry, [usize; N], usize), String> {
+    let (first, mut at) = line(text, 0);
     let first = String::from_utf8_lossy(first).to_lowercase();
     let words: Vec<_> = first.split_whitespace().collect();
-    let &["%%matrixmarket", "matrix", layout, values, symmetry] = &words[..] else {
+    let &["%%matrixmarket", "matrix", found, values, symmetry] = &words[..] else {
         return Err("does not start like a Matrix Market file".into());
     };
-    if layout != "coordinate" {
-        return Err(format!("the layout {layout:?} is not supported"));
+    if found != layout {
+        return Err(format!("has the layout {found:?} instead of {layout:?}"));
     }
     let values = match values {
         "real" | "double" | "integer" => Values::Real,
-        "pattern" => Values::Pattern,
+        "pattern" if layout == "coordinate" => Values::Pattern,
         "complex" if T::PARTS == 2 => Values::Complex,
         "complex" => return Err("has complex numbers, but the matrix is for real ones".into()),
         _ => return Err(format!("unknown type of values {values:?}")),
@@ -113,25 +117,46 @@ fn parse<T: Field>(text: &[u8]) -> std::result::Result<Contents<T>, String> {
         if at >= text.len() {
             return Err("ends before the sizes".into());
         }
-        let (line, next) = line(at);
+        let (line, next) = line(text, at);
         at = next;
         if !line.is_empty() && line[0] != b'%' {
             break line;
         }
     };
     let sizes: Option<Vec<usize>> = words_of(sizes).map(number).collect();
-    let Some(&[rows, cols, len]) = sizes.as_deref() else {
-        return Err("the line with the sizes needs three numbers".into());
+    let sizes = sizes.and_then(|sizes| sizes.try_into().ok());
+    let Some(sizes): Option<[usize; N]> = sizes else {
+        return Err(format!("the line with the sizes needs {N} numbers"));
+    };
+    let [rows, cols, ..] = sizes[..] else {
+        unreachable!("there are at least two");
     };
     if symmetry != Symmetry::General && rows != cols {
         return Err(format!("a {rows}x{cols} matrix can not be symmetric"));
     }
+    Ok((values, symmetry, sizes, at))
+}
+
+impl Symmetry {
+    /// What an element is on the other side of the diagonal.
+    fn mirror<T: Field>(self, v: T) -> T {
+        match self {
+            Symmetry::Skew => T::from_parts(-v.real(), -v.imaginary()),
+            Symmetry::Hermitian => T::from_parts(v.real(), -v.imaginary()),
+            _ => v,
+        }
+    }
+}
+
+/// Returns what is wrong if that fails.
+fn parse<T: Field>(text: &[u8]) -> std::result::Result<Contents<T>, String> {
+    let (values, symmetry, [rows, cols, len], mut at) = header::<T, 3>(text, "coordinate")?;
 
     // Each thread takes whole lines.
     let mut parts = Vec::new();
     let each = (text.len() - at).div_ceil(threads()).max(1 << 16);
     while at < text.len() {
-        let end = line((at + each).min(text.len())).1;
+        let end = line(text, (at + each).min(text.len())).1;
         parts.push(at..end);
         at = end;
     }
@@ -139,7 +164,7 @@ fn parse<T: Field>(text: &[u8]) -> std::result::Result<Contents<T>, String> {
         let mut elements = Vec::new();
         let mut at = part.start;
         while at < part.end {
-            let (line, next) = line(at);
+            let (line, next) = line(text, at);
             if !line.is_empty() && line[0] != b'%' {
                 let Some((r, c, value)) = element::<T>(line, values) else {
                     let line = String::from_utf8_lossy(&line[..line.len().min(80)]).into_owned();
@@ -173,14 +198,7 @@ fn parse<T: Field>(text: &[u8]) -> std::result::Result<Contents<T>, String> {
         }
         let others = elements.iter().filter(|e| e.0 != e.1);
         let others: Vec<_> = others
-            .map(|&(r, c, v)| {
-                let (re, im) = match symmetry {
-                    Symmetry::Skew => (-v.real(), -v.imaginary()),
-                    Symmetry::Hermitian => (v.real(), -v.imaginary()),
-                    _ => (v.real(), v.imaginary()),
-                };
-                (c, r, T::from_parts(re, im))
-            })
+            .map(|&(r, c, v)| (c, r, symmetry.mirror(v)))
             .collect();
         elements.extend(others);
     }
@@ -189,6 +207,71 @@ fn parse<T: Field>(text: &[u8]) -> std::result::Result<Contents<T>, String> {
         cols,
         elements,
     })
+}
+
+/// Reads a dense matrix from a Matrix Market file (`.mtx` with the layout `array`), which is how
+/// right sides usually come. Returns the numbers of rows and columns, and the elements column by
+/// column, as `blas` and `solver` need them. A vector is a matrix with one column.
+///
+/// Use [`Sparse::read_matrix_market`] for sparse matrices.
+///
+/// Returns [`Error::MatrixFile`] if the file can not be read or is not valid.
+pub fn read_dense_matrix_market<T: Field>(
+    path: impl AsRef<Path>,
+) -> Result<(usize, usize, Vec<T>)> {
+    let path = path.as_ref();
+    let error = |why: &dyn Display| Error::MatrixFile(format!("{}: {why}", path.display()));
+    let text = fs::read(path).map_err(|e| error(&e))?;
+    parse_dense(&text).map_err(|why| error(&why))
+}
+
+fn parse_dense<T: Field>(text: &[u8]) -> std::result::Result<(usize, usize, Vec<T>), String> {
+    let (values, symmetry, [rows, cols], at) = header::<T, 2>(text, "array")?;
+    let mut found = Vec::new();
+    for (i, line) in text[at..].split(|&b| b == b'\n').enumerate() {
+        let line = line.trim_ascii();
+        if line.is_empty() || line[0] == b'%' {
+            continue;
+        }
+        let mut words = words_of(line);
+        let Some(value) = value(&mut words, values).filter(|_| words.next().is_none()) else {
+            let before = text[..at].iter().filter(|&&b| b == b'\n').count();
+            let line = String::from_utf8_lossy(&line[..line.len().min(80)]);
+            let number = before + i + 1;
+            return Err(format!("line {number}: this is not an element: {line:?}"));
+        };
+        found.push(value);
+    }
+    // Symmetric ones only have the part below the diagonal, and skew ones not even that itself.
+    let first = |c: usize| match symmetry {
+        Symmetry::General => 0,
+        Symmetry::Skew => c + 1,
+        _ => c,
+    };
+    // As `u128`, since the file can claim any size.
+    let (r, c) = (rows as u128, cols as u128);
+    let len = match symmetry {
+        Symmetry::General => r.checked_mul(c),
+        Symmetry::Skew => r.checked_mul(c.saturating_sub(1)).map(|n| n / 2),
+        _ => r.checked_mul(c + 1).map(|n| n / 2),
+    };
+    if len != Some(found.len() as u128) {
+        let (found, len) = (found.len(), len.unwrap_or(u128::MAX));
+        return Err(format!("has {found} elements instead of {len}"));
+    }
+    if symmetry == Symmetry::General {
+        return Ok((rows, cols, found));
+    }
+    let mut all = vec![T::zeroed(); rows * cols];
+    let mut found = found.into_iter();
+    for c in 0..cols {
+        for r in first(c)..rows {
+            let v = found.next().expect("counted above");
+            all[r * rows + c] = symmetry.mirror(v);
+            all[c * rows + r] = v;
+        }
+    }
+    Ok((rows, cols, all))
 }
 
 fn words_of(line: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -203,13 +286,17 @@ fn number<N: std::str::FromStr>(word: &[u8]) -> Option<N> {
 fn element<T: Field>(line: &[u8], values: Values) -> Option<(usize, usize, T)> {
     let mut words = words_of(line);
     let (r, c) = (number(words.next()?)?, number(words.next()?)?);
-    let mut value = || number::<f64>(words.next()?);
-    let value = match values {
-        Values::Pattern => T::new(1.0),
-        Values::Real => T::new(value()?),
-        Values::Complex => T::from_parts(value()?, value()?),
-    };
+    let value = value(&mut words, values)?;
     words.next().is_none().then_some((r, c, value))
+}
+
+fn value<'a, T: Field>(words: &mut impl Iterator<Item = &'a [u8]>, values: Values) -> Option<T> {
+    let mut next = || number::<f64>(words.next()?);
+    Some(match values {
+        Values::Pattern => T::new(1.0),
+        Values::Real => T::new(next()?),
+        Values::Complex => T::from_parts(next()?, next()?),
+    })
 }
 
 #[cfg(test)]
@@ -276,8 +363,8 @@ mod tests {
             (format!("{start} crooked\n"), "crooked"),
             (start.replace("real", "complex general"), "complex"),
             (format!("{start} general\n% only this"), "before the sizes"),
-            (format!("{start} general\n2 2\n"), "three numbers"),
-            (format!("{start} general\n2 -2 1\n"), "three numbers"),
+            (format!("{start} general\n2 2\n"), "3 numbers"),
+            (format!("{start} general\n2 -2 1\n"), "3 numbers"),
             (
                 format!("{start} general\n2 2 2\n1 1 1\n"),
                 "1 elements instead of 2",
@@ -295,5 +382,44 @@ mod tests {
             let why = read::<f64>(&text).unwrap_err();
             assert!(why.contains(part), "{text:?}: {why}");
         }
+    }
+
+    #[test]
+    fn reads_dense_matrices() {
+        let of =
+            |kind: &str, rest: &str| format!("%%MatrixMarket matrix array {kind}\n% x\n{rest}");
+        let read = |text: String| parse_dense::<f64>(text.as_bytes());
+        let found = read(of("real general", "2 3\n1\n2\n\n3\n4e0\n5\n6"));
+        assert_eq!(found.unwrap(), (2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        let found = read(of("integer symmetric", "3 3\n1\n2\n3\n4\n5\n6\n"));
+        let right = [1.0, 2.0, 3.0, 2.0, 4.0, 5.0, 3.0, 5.0, 6.0];
+        assert_eq!(found.unwrap().2, right);
+        let found = read(of("real skew-symmetric", "3 3\n1\n2\n3\n"));
+        let right = [0.0, 1.0, 2.0, -1.0, 0.0, 3.0, -2.0, -3.0, 0.0];
+        assert_eq!(found.unwrap().2, right);
+        let found = parse_dense::<C>(of("complex hermitian", "2 2\n1 0\n2 3\n4 0\n").as_bytes());
+        let right = [(1.0, 0.0), (2.0, 3.0), (2.0, -3.0), (4.0, 0.0)];
+        assert_eq!(found.unwrap().2, right.map(|(re, im)| C::new(re, im)));
+        assert_eq!(
+            read(of("real skew-symmetric", "0 0\n")).unwrap(),
+            (0, 0, vec![])
+        );
+        for (kind, rest, part) in [
+            ("real general", "2 2\n1\n2\n3\n", "3 elements instead of 4"),
+            ("real general", "2\n1\n2\n", "2 numbers"),
+            ("real general", "1 2\n1\n2 3\n", "line 5"),
+            (
+                "real general",
+                "18446744073709551615 18446744073709551615\n1\n",
+                "1 elements",
+            ),
+            ("pattern general", "1 1\n1\n", "pattern"),
+            ("complex general", "1 1\n1 1\n", "complex"),
+        ] {
+            let why = read(of(kind, rest)).unwrap_err();
+            assert!(why.contains(part), "{kind} {rest:?}: {why}");
+        }
+        let sparse = "%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 1\n";
+        assert!(read(sparse.into()).unwrap_err().contains("coordinate"));
     }
 }

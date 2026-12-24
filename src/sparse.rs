@@ -44,6 +44,7 @@ mod product;
 mod update;
 #[cfg(feature = "rocsolver")]
 pub use eigen::{Eigen, lowest_eigenvectors};
+pub use file::read_dense_matrix_market;
 pub use gmres::gmres;
 
 /// Element types of sparse matrices: `f32`, `f64`, and [`Complex`] numbers of them.
@@ -635,6 +636,26 @@ impl<'s, T: Field> Sparse<'s, T> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The same matrix with all elements, column by column, as `blas` and `solver`
+    /// need it. Queued without waiting for the GPU.
+    ///
+    /// Good for small systems that no solver here can handle: `solver::Lu` does not depend on luck.
+    /// It takes memory for `rows * cols` elements, which is 0.8 GB for 10,000 rows in `f64`.
+    pub fn to_dense(&self) -> Result<Buffer<T>> {
+        let ([rows, cols], stream) = (self.shape, self.stream);
+        let len = rows.checked_mul(cols).ok_or(Error::SizeOverflow)?;
+        let mut to = Buffer::zeroed(stream, len)?;
+        let kernels = match &self.kernels {
+            Some(kernels) => kernels.clone(),
+            None => Kernels::new::<T>(stream)?,
+        };
+        let n = rows as u32;
+        let args = (&mut to, &self.offsets, &self.columns, &self.values, n);
+        // SAFETY: the arguments match, and there is a place for each row and column.
+        unsafe { stream.launch(&kernels.spread, Grid::covering(n, BLOCK), args)? };
+        Ok(to)
     }
 
     /// Replaces the values of all stored elements, row by row, in the order of
@@ -1545,7 +1566,7 @@ kernels! {
     invert_diagonal gather split
     first_vector project finish_project subtract finish_length next_vector combine improve
     move_vector put_unit noise
-    find_diagonal most_elements conjugate
+    find_diagonal most_elements conjugate spread
     real_parts add_damping largest divide row_weights arrange
 }
 

@@ -534,3 +534,25 @@ fn files_keep_everything_in_all_types() {
     files_keep_everything::<Complex<f32>>();
     files_keep_everything::<C>();
 }
+
+fn dense_matrices_are_the_same<T: Num>() {
+    let s = stream();
+    let mut random = Random(4);
+    for (rows, cols) in [(1, 1), (300, 7), (5, 900)] {
+        let a: Vec<(usize, usize, T)> = (0..rows + cols)
+            .map(|i| (i % rows, i * 3 % cols, T::of(random.value::<C>())))
+            .collect();
+        let m = Sparse::from_triplets(&s, rows, cols, &a).unwrap();
+        let found = s.read(&m.to_dense().unwrap()).unwrap();
+        let mut right = vec![C::ZERO; rows * cols];
+        a.iter().for_each(|&(r, c, v)| right[c * rows + r] += v.c());
+        let close = |(a, b): (&T, &C)| (a.c() - b).norm() < 1e-6;
+        assert!(found.len() == right.len() && found.iter().zip(&right).all(close));
+    }
+}
+
+#[test]
+fn dense_matrices_are_the_same_in_all_types() {
+    dense_matrices_are_the_same::<Complex<f32>>();
+    dense_matrices_are_the_same::<C>();
+}

@@ -625,6 +625,12 @@ extern "C" __global__ void most_elements(double* sums, const int* offsets, const
     store_sum(sums, 0, sum);
 }
 
+// Puts the elements into a dense matrix, which is stored column by column.
+extern "C" __global__ void spread(T* to, const int* offsets, const int* columns, const T* values, unsigned n) {
+    MY_ROW(i);
+    for (int k = offsets[i]; k < offsets[i + 1]; k++) to[(size_t)columns[k] * n + i] = values[k];
+}
+
 extern "C" __global__ void conjugate(T* values, unsigned n) {
     MY_ROW(i);
 #ifdef COMPLEX
