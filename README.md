@@ -33,7 +33,7 @@ fn main() -> hpc::Result<()> {
   versions. If ROCm is not in `/opt/rocm`, set `ROCM_PATH`.
 - An AMD GPU that ROCm supports. **So far, everything has only been tested on an
   Instinct MI100.**
-- A recent Rust compiler, stable or nightly.
+- Rust 1.88 or newer. The examples and tests use other crates that need at least 1.90.
 
 The crate is not on crates.io. Use it from a copy of this repository:
 
