@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Computing on AMD GPUs with HIP, rocBLAS, rocSOLVER and MIOpen"
+description = "Computing on AMD GPUs with HIP, rocBLAS, rocSOLVER, hipFFT and MIOpen"
 readme = "README.md"
 
 [features]
@@ -12,12 +12,15 @@ readme = "README.md"
 rocblas = ["rocm-sys/rocblas", "dep:half"]
 # The `solver` module. Links librocsolver.
 rocsolver = ["rocblas", "rocm-sys/rocsolver"]
+# The `fft` module. Links libhipfft.
+hipfft = ["rocm-sys/hipfft", "dep:num-complex"]
 # The `nn` module. Links libMIOpen.
 miopen = ["rocm-sys/miopen", "dep:half", "dep:safetensors", "dep:serde_json"]
 
 [dependencies]
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 half = { version = "2", features = ["bytemuck"], optional = true }
+num-complex = { version = "0.4", features = ["bytemuck"], optional = true }
 safetensors = { version = "0.8", optional = true }
 serde_json = { version = "1", optional = true }
 rocm-sys = { version = "0.1.0", path = "crates/rocm-sys", features = ["hiprtc"] }

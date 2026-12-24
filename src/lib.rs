@@ -23,6 +23,7 @@
 //!
 //! With the `rocblas` feature, the `blas` module multiplies matrices. With
 //! `rocsolver`, the `solver` module solves linear systems and finds eigenvalues. With
+//! `hipfft`, the `fft` module computes Fourier transforms. With
 //! the `miopen` feature, the `nn` module runs neural network layers.
 //!
 //! For anything not wrapped yet, use [`sys`] with [`Stream::as_raw`] and
@@ -35,6 +36,8 @@ mod cache;
 mod device;
 mod error;
 mod event;
+#[cfg(feature = "hipfft")]
+pub mod fft;
 mod host;
 mod kernel;
 #[cfg(feature = "miopen")]

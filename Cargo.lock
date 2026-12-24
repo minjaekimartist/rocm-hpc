@@ -496,6 +496,7 @@ dependencies = [
  "half",
  "minijinja",
  "minijinja-contrib",
+ "num-complex",
  "rocm-sys",
  "safetensors",
  "serde_json",
@@ -651,6 +652,16 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
+]
+
+[[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "bytemuck",
+ "num-traits",
 ]
 
 [[package]]

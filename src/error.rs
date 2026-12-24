@@ -35,6 +35,12 @@ pub enum Error {
         call: &'static str,
         code: crate::sys::miopen::miopenStatus_t,
     },
+    /// A hipFFT call failed.
+    #[cfg(feature = "hipfft")]
+    Hipfft {
+        call: &'static str,
+        code: crate::sys::hipfft::hipfftResult,
+    },
     /// A tensor does not fit in its buffer, is empty, has more than 5 dimensions,
     /// or has more than `i32::MAX` elements.
     InvalidTensor {
@@ -73,6 +79,8 @@ pub enum Error {
         b: (usize, usize),
         c: (usize, usize),
     },
+    /// The sizes or buffers given to a Fourier transform do not work. Says why.
+    InvalidTransform(String),
     /// The shapes given to a solver do not work together. Says why.
     InvalidSystem(String),
     /// A system has no unique solution. This column is the first that is a combination
@@ -127,6 +135,18 @@ impl fmt::Display for Error {
                 };
                 write!(f, "{call}: {msg} (status {})", code.0)
             }
+            #[cfg(feature = "hipfft")]
+            Error::Hipfft { call, code } => {
+                use crate::sys::hipfft::hipfftResult as S;
+                let msg = match *code {
+                    S::HIPFFT_ALLOC_FAILED | S::HIPFFT_NO_WORKSPACE => "out of memory",
+                    S::HIPFFT_INVALID_VALUE | S::HIPFFT_INVALID_SIZE => "invalid value",
+                    S::HIPFFT_INTERNAL_ERROR => "internal error",
+                    S::HIPFFT_NOT_IMPLEMENTED | S::HIPFFT_NOT_SUPPORTED => "not supported",
+                    _ => "error",
+                };
+                write!(f, "{call} failed: {msg} (code {})", code.0)
+            }
             Error::InvalidTensor { shape, offset, len } => write!(
                 f,
                 "tensor of shape {shape:?} at offset {offset} is not valid for a buffer of {len} \
@@ -176,7 +196,7 @@ impl fmt::Display for Error {
                 "cannot multiply {}x{} by {}x{} into {}x{}",
                 a.0, a.1, b.0, b.1, c.0, c.1
             ),
-            Error::InvalidSystem(reason) => f.write_str(reason),
+            Error::InvalidSystem(reason) | Error::InvalidTransform(reason) => f.write_str(reason),
             Error::Singular { column } => write!(
                 f,
                 "the matrix is singular: column {column} depends on those before it"
@@ -236,6 +256,14 @@ pub(crate) fn check_blas(
         // Perf-degraded means correct results from a slower path.
         S::rocblas_status_success | S::rocblas_status_perf_degraded => Ok(()),
         _ => Err(Error::Rocblas { call, code }),
+    }
+}
+
+#[cfg(feature = "hipfft")]
+pub(crate) fn check_fft(call: &'static str, code: crate::sys::hipfft::hipfftResult) -> Result<()> {
+    match code {
+        crate::sys::hipfft::hipfftResult::HIPFFT_SUCCESS => Ok(()),
+        _ => Err(Error::Hipfft { call, code }),
     }
 }
 

@@ -49,12 +49,13 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 | always | `hpc` | Devices, buffers, streams, events, a memory pool, pinned host memory with background copies, kernels compiled at runtime |
 | `rocblas` | `hpc::blas` | Matrix products in `f64`, `f32`, `f16` and `bf16`, also batched, and a search for the fastest kernel |
 | `rocsolver` | `hpc::solver` | Linear systems, least squares and symmetric eigenvalues in `f64` and `f32`. Includes `rocblas` |
+| `hipfft` | `hpc::fft` | Fourier transforms of complex and real numbers in 1 to 3 dimensions, also batched, in `f64` and `f32` |
 | `miopen` | `hpc::nn` | Convolution, pooling, normalization, activations, softmax, embeddings, with gradients; cross-entropy, SGD, Adam, gradient clipping; checkpoints and safetensors files |
 | both | `hpc::nn` | Attention with rotary positions, shared key and value heads, and a cache for writing text |
 
 All of ROCm's functions are also available without safe wrappers: `hpc::sys` has those of
 the enabled features, and [`crates/rocm-sys`](crates/rocm-sys) has 17 libraries, including
-hipFFT, hipSPARSE and RCCL.
+hipSPARSE, hipRAND and RCCL.
 
 To read the full documentation:
 
@@ -115,7 +116,8 @@ fn main() -> hpc::Result<()> {
   Rust cannot check them. Wrong sizes or shapes elsewhere return an `Error`.
 - **The first call is slow.** rocBLAS and MIOpen load or compile kernels then. MIOpen
   keeps them on disk, and so does `nn` with its own, in `~/.cache/hpc`. `HPC_CACHE_DIR`
-  sets another directory, or turns this off if it is empty.
+  sets another directory, or turns this off if it is empty. For `fft`, set
+  `ROCFFT_RTC_CACHE_PATH` to the name of a file, or every program start compiles again.
 
 ## Examples
 
