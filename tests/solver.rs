@@ -1033,3 +1033,104 @@ fn eigenvalues_of_any_size() {
     eigen_of_sizes::<f32>(&[1e-30, 1e-21, 1e-18, 1e18, 1e25, 1e35]);
     eigen_of_sizes::<f64>(&[1e-280, 1e-200, 1e-155, 1e155, 1e200, 1e280]);
 }
+
+#[test]
+fn least_squares_notices_dependent_columns() {
+    fn check<T: Num>() {
+        let s = stream();
+        let mut blas = Blas::new(&s).unwrap();
+        for (m, n) in [(3, 2), (40, 40), (60, 20), (500, 120)] {
+            let r = Mat::random::<T>(m, n, 5);
+            let twice = n / 2;
+            let cases = [
+                (1, r.clone().map(|_, _, _| 3.0)),
+                (
+                    1,
+                    r.clone().map(|i, j, _| r.at(i, 0) * (1.0 + j as f64 / 7.0)),
+                ),
+                (
+                    twice,
+                    r.clone()
+                        .map(|i, j, x| if j == twice { r.at(i, 0) / 3.0 } else { x }),
+                ),
+            ];
+            for (i, (column, a)) in cases.into_iter().enumerate() {
+                let mut ga = Gpu::<T>::new(&s, &a);
+                let mut b = Gpu::<T>::new(&s, &Mat::random::<T>(m, 1, 6));
+                let got = least_squares(&mut blas, ga.view(), b.view());
+                assert_eq!(got, Err(Error::Singular { column }), "{m}x{n} case {i}");
+            }
+        }
+    }
+    check::<f32>();
+    check::<f64>();
+}
+
+fn conditions<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [1, 2, 7, 64, 150, 333] {
+        for lost in [0.0, 1.0, 3.0, 5.0, 8.0, 12.0] {
+            let right = 10f64.powf(if n == 1 { 0.0 } else { lost });
+            if right * <T as Num>::EPS > 0.02 {
+                continue;
+            }
+            for (name, size) in [
+                ("one small", 1.0),
+                ("falling", 1.0),
+                ("tiny", 1e-20),
+                ("huge", 1e20),
+            ] {
+                let value = |i: usize| match name {
+                    "one small" if i + 1 < n => 1.0,
+                    "one small" => 1.0 / right,
+                    _ => right.powf(-(i as f64) / (n.max(2) - 1) as f64),
+                };
+                let values: Vec<f64> = (0..n).map(|i| value(i) * size).collect();
+                let a = with_values::<T>(n, n, &values);
+                let check = |what: &str, got: f64| {
+                    let part = got / right;
+                    assert!(
+                        (0.4..=1.1).contains(&part),
+                        "{what} {name} {n}: {got:e}, not {right:e}"
+                    );
+                };
+                let mut ga = Gpu::<T>::new(&s, &a);
+                let lu = Lu::new(&mut blas, ga.view()).unwrap();
+                check("lu", lu.condition(&mut blas).unwrap());
+                // q * values * qᵀ, for the `q` of a reflection.
+                let v = Mat::random::<f64>(n, 1, 3).x;
+                let l: f64 = v.iter().map(|x| x * x).sum();
+                let zero = Mat {
+                    rows: n,
+                    cols: n,
+                    x: vec![0.0; n * n],
+                };
+                let q =
+                    zero.map(|r, c, _| (if r == c { 1.0 } else { 0.0 }) - 2.0 * v[r] * v[c] / l);
+                let a = q.clone().map(|_, c, x| x * values[c]).times(&q.t());
+                let mut ga = Gpu::<T>::new(&s, &a);
+                let cholesky = Cholesky::new(&mut blas, ga.view()).unwrap();
+                check("cholesky", cholesky.condition(&mut blas).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn condition_numbers() {
+    conditions::<f32>();
+    conditions::<f64>();
+    // Its last row is the sum of the others, which rounding errors hide.
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    let r = Mat::random::<f64>(50, 50, 5);
+    let sum = |c: usize| (0..49).map(|r_| r.at(r_, c)).sum::<f64>();
+    let a = r.clone().map(|i, c, x| if i == 49 { sum(c) } else { x });
+    let mut ga = Gpu::<f64>::new(&s, &a);
+    let lu = Lu::new(&mut blas, ga.view()).unwrap();
+    assert!(lu.condition(&mut blas).unwrap() > 1e14);
+    let mut empty = Buffer::<f64>::zeroed(&s, 0).unwrap();
+    let lu = Lu::new(&mut blas, MatMut::new(&mut empty, 0, 0).unwrap()).unwrap();
+    assert_eq!(lu.condition(&mut blas).unwrap(), 1.0);
+}

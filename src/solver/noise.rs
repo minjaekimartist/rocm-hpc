@@ -36,7 +36,7 @@ fn numbers(count: usize, seed: u64) -> impl Iterator<Item = f64> {
 }
 
 /// The length of a vector, without squares that could underflow or overflow.
-fn length(x: impl Iterator<Item = f64>) -> f64 {
+pub(super) fn length(x: impl Iterator<Item = f64>) -> f64 {
     x.fold(0.0, f64::hypot)
 }
 

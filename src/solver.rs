@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod batch;
+mod condition;
 mod noise;
 mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
@@ -60,7 +61,8 @@ impl<'a, T: Real> Lu<'a, T> {
     /// Factors `a`, and keeps the result in its place. This waits for the GPU.
     ///
     /// Returns [`Error::Singular`] if that is not possible. With rounding errors, a
-    /// matrix without a unique solution can still seem to have one.
+    /// matrix without a unique solution can still seem to have one. To find out, use
+    /// [`condition`](Self::condition).
     pub fn new(blas: &mut Blas<'_>, a: MatMut<'a, T>) -> Result<Self> {
         let n = square("Lu", &a)?;
         let mut pivots = Buffer::zeroed(blas.stream(), a.rows)?;
@@ -170,8 +172,8 @@ impl<'a, T: Real> Cholesky<'a, T> {
 /// distance. Overwrites `a`, and `b` also if there is an error.
 ///
 /// Returns [`Error::Singular`] if a column of `a` is exactly a combination of others,
-/// so that there are many solutions. Rounding errors can hide that, and the solution
-/// is then huge, infinite or NaN. [`Svd::solve`] is slower, and handles both. Columns may be of very different sizes.
+/// or if only rounding errors tell them apart. There are many solutions then, and
+/// [`Svd::solve`] finds the shortest. Columns may be of very different sizes.
 pub fn least_squares<T: Real>(
     blas: &mut Blas<'_>,
     a: MatMut<'_, T>,
@@ -225,6 +227,27 @@ pub fn least_squares<T: Real>(
         return Err(Error::Singular {
             column: info as usize - 1,
         });
+    }
+    // `a` now has a triangle, with how much of each column the ones before it cannot
+    // give on the diagonal. The columns had a length of about 1.
+    let mut diagonal = Buffer::zeroed(blas.stream(), cols)?;
+    let to = diagonal.as_mut_ptr();
+    let step = lda.checked_add(1).ok_or(Error::SizeOverflow)?;
+    call(blas, "rocblas_geam", |handle| {
+        let none = rb::rocblas_operation::rocblas_operation_none;
+        let (one, zero) = (T::from_double(1.0), T::from_double(0.0));
+        // SAFETY: seen as a matrix with one row and columns that are `lda + 1` apart, the
+        // diagonal is inside `a`, and `diagonal` has as many elements.
+        unsafe {
+            T::geam(
+                handle, none, none, 1, n, &one, a.ptr, step, &zero, a.ptr, step, to, 1,
+            )
+        }
+    })?;
+    let limit = 4.0 * T::ROUNDING * (rows as f64).sqrt();
+    let diagonal = blas.stream().read(&diagonal)?;
+    if let Some(column) = diagonal.iter().position(|x| x.to_double().abs() <= limit) {
+        return Err(Error::Singular { column });
     }
     call(blas, "rocblas_dgmm", |handle| {
         // SAFETY: the solution is in the first n rows of `b`.
