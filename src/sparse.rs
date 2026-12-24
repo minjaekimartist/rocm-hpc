@@ -36,6 +36,7 @@ use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 
 #[cfg(feature = "rocsolver")]
 mod eigen;
+mod file;
 mod galerkin;
 mod gmres;
 mod multigrid;
@@ -760,6 +761,13 @@ impl<'s, T: Field> Sparse<'s, T> {
     ///
     /// The factors only have elements where the matrix has some. With what
     /// [`refresh`](Self::refresh) needs, they take about 3 times the memory of the matrix.
+    ///
+    /// This is for matrices with few elements in each row, about 30 at most. With more, hardly any
+    /// rows are independent, and each step can take 100 times as long as without this.
+    ///
+    /// For some symmetric positive definite matrices, such as those of stiff structures, the
+    /// factors are not positive definite. [`conjugate_gradient`] then stops early. Use it without
+    /// this, or [`bicgstab`].
     ///
     /// Returns [`Error::InvalidSystem`] if an element of the diagonal is not stored or
     /// becomes 0. The solvers then only scale by the diagonal.
@@ -1900,7 +1908,6 @@ mod sealed {
         /// One divided by this, which is not 0.
         fn inverse(self) -> Self;
         /// Ignores the imaginary part for real numbers.
-        #[cfg(feature = "rocsolver")]
         fn from_parts(re: f64, im: f64) -> Self;
         fn plus(self, other: Self) -> Self;
         unsafe fn ilu_size(
@@ -2031,7 +2038,6 @@ mod sealed {
             fn is_finite(self) -> bool {
                 self.is_finite()
             }
-            #[cfg(feature = "rocsolver")]
             fn from_parts(re: f64, _im: f64) -> Self {
                 re as f32
             }
@@ -2062,7 +2068,6 @@ mod sealed {
             fn is_finite(self) -> bool {
                 self.is_finite()
             }
-            #[cfg(feature = "rocsolver")]
             fn from_parts(re: f64, _im: f64) -> Self {
                 re
             }
@@ -2093,7 +2098,6 @@ mod sealed {
             fn is_finite(self) -> bool {
                 self.re.is_finite() && self.im.is_finite()
             }
-            #[cfg(feature = "rocsolver")]
             fn from_parts(re: f64, im: f64) -> Self {
                 Complex::new(re as f32, im as f32)
             }
@@ -2126,7 +2130,6 @@ mod sealed {
             fn is_finite(self) -> bool {
                 self.re.is_finite() && self.im.is_finite()
             }
-            #[cfg(feature = "rocsolver")]
             fn from_parts(re: f64, im: f64) -> Self {
                 Complex::new(re, im)
             }

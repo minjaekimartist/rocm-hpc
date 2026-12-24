@@ -105,6 +105,8 @@ pub enum Error {
     InvalidTransform(String),
     /// The matrix or vectors given to a solver or a sparse product do not work. Says why.
     InvalidSystem(String),
+    /// A file with a sparse matrix could not be read or written. Says why.
+    MatrixFile(String),
     /// A system has no unique solution. This column is the first that is a combination
     /// of those before it.
     Singular { column: usize },
@@ -211,7 +213,9 @@ impl fmt::Display for Error {
                 "tensor of shape {shape:?} at offset {offset} is not valid for a buffer of {len} \
                  elements"
             ),
-            Error::InvalidLayer(reason) | Error::Checkpoint(reason) => f.write_str(reason),
+            Error::InvalidLayer(reason) | Error::Checkpoint(reason) | Error::MatrixFile(reason) => {
+                f.write_str(reason)
+            }
             Error::Tuning(reason) => f.write_str(reason),
             #[cfg(feature = "rocblas")]
             Error::Rocblas { call, code } => {

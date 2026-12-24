@@ -497,3 +497,40 @@ fn gmres_solves_c32() {
 fn gmres_solves_c64() {
     gmres_solves::<C>(1e-10);
 }
+
+fn files_keep_everything<T: Num>() {
+    let s = stream();
+    let mut random = Random(8);
+    let a: Triplets = (0..500)
+        .map(|_| {
+            (
+                random.below(70),
+                random.below(70),
+                random.value::<C>() * 1e-7,
+            )
+        })
+        .collect();
+    let mut a = sparse::<T>(&s, 70, &a);
+    let path =
+        std::env::temp_dir().join(format!("hpc-{}-{}.mtx", std::process::id(), size_of::<T>()));
+    a.write_matrix_market(&path).unwrap();
+    let mut b = Sparse::<T>::read_matrix_market(&s, &path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!((a.shape(), a.len()), (b.shape(), b.len()));
+    let x = Buffer::from_slice(&s, &random.vector::<T>(70)).unwrap();
+    let [y, z] = [&mut a, &mut b].map(|m| {
+        let mut y = Buffer::zeroed(&s, 70).unwrap();
+        m.multiply(T::of(C::ONE), &x, T::of(C::ZERO), &mut y)
+            .unwrap();
+        s.read(&y).unwrap()
+    });
+    assert!(y == z);
+    let missing = Sparse::<T>::read_matrix_market(&s, &path).unwrap_err();
+    assert!(matches!(missing, Error::MatrixFile(_)), "{missing}");
+}
+
+#[test]
+fn files_keep_everything_in_all_types() {
+    files_keep_everything::<Complex<f32>>();
+    files_keep_everything::<C>();
+}
