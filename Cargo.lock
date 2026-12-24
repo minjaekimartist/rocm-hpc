@@ -899,6 +899,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rocm-hpc-book"
+version = "0.1.0"
+dependencies = [
+ "rocm-hpc",
+]
+
+[[package]]
 name = "rocm-hpc-sys"
 version = "0.1.0"
 

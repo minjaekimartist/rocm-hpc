@@ -28,6 +28,10 @@ fn main() -> hpc::Result<()> {
 }
 ```
 
+**New to GPU computing?** There is a book that starts from the basics, in
+[English](https://minjaekimartist.github.io/rocm-hpc/en/) and
+[Korean (한국어)](https://minjaekimartist.github.io/rocm-hpc/ko/).
+
 ## Requirements
 
 - Linux with [ROCm](https://rocm.docs.amd.com) 7.1. The build warns about other
@@ -250,6 +254,19 @@ Other operations, on the same card:
 | Sparse matrix times vector, 3D grid with 8 million unknowns, `f64` | 0.9 ms |
 | Solving that system to an error of 1e-8 with multigrid | 116 ms |
 | Setting up multigrid for it, once for each matrix | 1,571 ms |
+
+## The book
+
+[The book](https://minjaekimartist.github.io/rocm-hpc/) teaches how to compute on a GPU with
+this library, from the first program to simulations and neural networks. Its programs are in
+`book/src/bin`, and `cargo test -p rocm-hpc-book` runs them all.
+
+After changing it, build it with [mdBook](https://rust-lang.github.io/mdBook/), and open
+`book/build/en/index.html`. GitHub puts it online after each push to `master`.
+
+```bash
+mdbook build book/en && mdbook build book/ko
+```
 
 ## Development
 

@@ -41,7 +41,7 @@ jobs:
           rustup default "$RUST"
 
       - name: Formatting
-        run: cargo fmt -p rocm-hpc --check
+        run: cargo fmt -p rocm-hpc -p rocm-hpc-book --check
 
       # Only the compiler and HIP itself. Checking code does not link the other libraries.
       - name: Install the needed part of ROCm

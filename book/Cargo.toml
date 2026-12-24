@@ -1,0 +1,60 @@
+[package]
+name = "rocm-hpc-book"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The programs in the book. `cargo test -p rocm-hpc-book` runs all of them on a GPU"
+
+[dependencies]
+rocm-hpc = { path = "..", features = ["rocsolver", "hipfft", "hipsparse", "hiprand", "miopen"] }
+
+# Without the test harness, `cargo test` runs `main`. Each checks its own results.
+
+[[bin]]
+name = "first"
+harness = false
+
+[[bin]]
+name = "kernel"
+harness = false
+
+[[bin]]
+name = "triad"
+harness = false
+
+[[bin]]
+name = "stencil"
+harness = false
+
+[[bin]]
+name = "overlap"
+harness = false
+
+[[bin]]
+name = "matmul"
+harness = false
+
+[[bin]]
+name = "linear"
+harness = false
+
+[[bin]]
+name = "vibration"
+harness = false
+
+[[bin]]
+name = "poisson"
+harness = false
+
+[[bin]]
+name = "spectrum"
+harness = false
+
+[[bin]]
+name = "pi"
+harness = false
+
+[[bin]]
+name = "train"
+harness = false

@@ -1,0 +1,14 @@
+[book]
+title = "HPC on AMD GPUs with Rust"
+description = "A guide to the rocm-hpc crate"
+authors = ["The rocm-hpc developers"]
+language = "en"
+
+[build]
+build-dir = "../build/en"
+
+[output.html]
+git-repository-url = "https://github.com/minjaekimartist/rocm-hpc"
+
+[output.html.playground]
+runnable = false

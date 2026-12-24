@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/minjaekimartist/rocm-hpc"
 keywords = ["amd", "gpu", "rocm", "hip", "hpc"]
 categories = ["hardware-support", "mathematics", "science"]
-exclude = ["/bugs", "/.github"]
+exclude = ["/bugs", "/book", "/.github"]
 
 # The name on crates.io was taken.
 [lib]
@@ -48,7 +48,7 @@ tokenizers = { version = "1", default-features = false, features = ["bpe", "conv
 all-features = true
 
 [workspace]
-members = ["crates/rocm-sys", "crates/rocm-bindgen"]
+members = ["book", "crates/rocm-sys", "crates/rocm-bindgen"]
 
 [[example]]
 name = "transformer"

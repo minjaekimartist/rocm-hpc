@@ -1,0 +1,65 @@
+# Puts the book online: https://minjaekimartist.github.io/rocm-hpc
+name: Book
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: book
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MDBOOK: v0.5.4
+  MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install mdBook
+        run: |
+          file="mdbook-$MDBOOK-x86_64-unknown-linux-gnu.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "https://github.com/rust-lang/mdBook/releases/download/$MDBOOK/$file"
+          echo "$MDBOOK_SHA256  $file" | sha256sum --check
+          tar -xzf "$file" mdbook
+
+      # A missing excerpt is only a message in the log, and has to fail here.
+      - name: Build both languages
+        run: |
+          for language in en ko; do
+            "$RUNNER_TEMP/mdbook" build "book/$language" 2>&1 | tee -a "$RUNNER_TEMP/book.log"
+          done
+          ! grep -qE 'WARN|ERROR' "$RUNNER_TEMP/book.log"
+          cp book/index.html book/build/
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: book/build
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

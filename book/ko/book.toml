@@ -1,0 +1,18 @@
+[book]
+title = "Rust로 배우는 AMD GPU 고성능 컴퓨팅"
+description = "rocm-hpc 크레이트 안내서"
+authors = ["The rocm-hpc developers"]
+language = "ko"
+
+[build]
+build-dir = "../build/ko"
+
+[output.html]
+git-repository-url = "https://github.com/minjaekimartist/rocm-hpc"
+
+[output.html.playground]
+runnable = false
+
+# The built-in search only finds words in Latin letters.
+[output.html.search]
+enable = false
