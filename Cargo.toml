@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Computing on AMD GPUs with HIP, rocBLAS, rocSOLVER, hipFFT and MIOpen"
+description = "Computing on AMD GPUs with HIP, rocBLAS, rocSOLVER, hipFFT, hipSPARSE and MIOpen"
 readme = "README.md"
 
 [features]
@@ -14,6 +14,8 @@ rocblas = ["rocm-sys/rocblas", "dep:half"]
 rocsolver = ["rocblas", "rocm-sys/rocsolver"]
 # The `fft` module. Links libhipfft.
 hipfft = ["rocm-sys/hipfft", "dep:num-complex"]
+# The `sparse` module. Links libhipsparse.
+hipsparse = ["rocblas", "rocm-sys/hipsparse"]
 # The `nn` module. Links libMIOpen.
 miopen = ["rocm-sys/miopen", "dep:half", "dep:safetensors", "dep:serde_json"]
 

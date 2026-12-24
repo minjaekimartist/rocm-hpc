@@ -41,6 +41,12 @@ pub enum Error {
         call: &'static str,
         code: crate::sys::hipfft::hipfftResult,
     },
+    /// A hipSPARSE call failed.
+    #[cfg(feature = "hipsparse")]
+    Hipsparse {
+        call: &'static str,
+        code: crate::sys::hipsparse::hipsparseStatus_t,
+    },
     /// A tensor does not fit in its buffer, is empty, has more than 5 dimensions,
     /// or has more than `i32::MAX` elements.
     InvalidTensor {
@@ -81,7 +87,7 @@ pub enum Error {
     },
     /// The sizes or buffers given to a Fourier transform do not work. Says why.
     InvalidTransform(String),
-    /// The shapes given to a solver do not work together. Says why.
+    /// The matrix or vectors given to a solver or a sparse product do not work. Says why.
     InvalidSystem(String),
     /// A system has no unique solution. This column is the first that is a combination
     /// of those before it.
@@ -134,6 +140,18 @@ impl fmt::Display for Error {
                     _ => "error",
                 };
                 write!(f, "{call}: {msg} (status {})", code.0)
+            }
+            #[cfg(feature = "hipsparse")]
+            Error::Hipsparse { call, code } => {
+                use crate::sys::hipsparse::hipsparseStatus_t as S;
+                let msg = match *code {
+                    S::HIPSPARSE_STATUS_ALLOC_FAILED => "out of memory",
+                    S::HIPSPARSE_STATUS_INVALID_VALUE => "invalid value",
+                    S::HIPSPARSE_STATUS_INTERNAL_ERROR => "internal error",
+                    S::HIPSPARSE_STATUS_NOT_SUPPORTED => "not supported",
+                    _ => "error",
+                };
+                write!(f, "{call} failed: {msg} (status {})", code.0)
             }
             #[cfg(feature = "hipfft")]
             Error::Hipfft { call, code } => {
@@ -256,6 +274,17 @@ pub(crate) fn check_blas(
         // Perf-degraded means correct results from a slower path.
         S::rocblas_status_success | S::rocblas_status_perf_degraded => Ok(()),
         _ => Err(Error::Rocblas { call, code }),
+    }
+}
+
+#[cfg(feature = "hipsparse")]
+pub(crate) fn check_sparse(
+    call: &'static str,
+    code: crate::sys::hipsparse::hipsparseStatus_t,
+) -> Result<()> {
+    match code {
+        crate::sys::hipsparse::hipsparseStatus_t::HIPSPARSE_STATUS_SUCCESS => Ok(()),
+        _ => Err(Error::Hipsparse { call, code }),
     }
 }
 

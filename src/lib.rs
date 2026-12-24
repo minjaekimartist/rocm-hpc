@@ -24,6 +24,7 @@
 //! With the `rocblas` feature, the `blas` module multiplies matrices. With
 //! `rocsolver`, the `solver` module solves linear systems and finds eigenvalues. With
 //! `hipfft`, the `fft` module computes Fourier transforms. With
+//! `hipsparse`, the `sparse` module works with sparse matrices. With
 //! the `miopen` feature, the `nn` module runs neural network layers.
 //!
 //! For anything not wrapped yet, use [`sys`] with [`Stream::as_raw`] and
@@ -45,6 +46,8 @@ pub mod nn;
 mod pool;
 #[cfg(feature = "rocsolver")]
 pub mod solver;
+#[cfg(feature = "hipsparse")]
+pub mod sparse;
 mod stream;
 
 pub use buffer::Buffer;
