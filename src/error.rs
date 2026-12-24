@@ -41,6 +41,12 @@ pub enum Error {
         call: &'static str,
         code: crate::sys::hipfft::hipfftResult,
     },
+    /// A hipRAND call failed.
+    #[cfg(feature = "hiprand")]
+    Hiprand {
+        call: &'static str,
+        code: crate::sys::hiprand::hiprandStatus_t,
+    },
     /// A hipSPARSE call failed.
     #[cfg(feature = "hipsparse")]
     Hipsparse {
@@ -85,6 +91,8 @@ pub enum Error {
         b: (usize, usize),
         c: (usize, usize),
     },
+    /// There are no random numbers with these properties. Says why.
+    InvalidDistribution(String),
     /// The sizes or buffers given to a Fourier transform do not work. Says why.
     InvalidTransform(String),
     /// The matrix or vectors given to a solver or a sparse product do not work. Says why.
@@ -153,6 +161,18 @@ impl fmt::Display for Error {
                 };
                 write!(f, "{call} failed: {msg} (status {})", code.0)
             }
+            #[cfg(feature = "hiprand")]
+            Error::Hiprand { call, code } => {
+                use crate::sys::hiprand::hiprandStatus as S;
+                let msg = match *code {
+                    S::HIPRAND_STATUS_ALLOCATION_FAILED => "out of memory",
+                    S::HIPRAND_STATUS_LAUNCH_FAILURE => "could not launch the kernel",
+                    S::HIPRAND_STATUS_INTERNAL_ERROR => "internal error",
+                    S::HIPRAND_STATUS_NOT_IMPLEMENTED => "not supported",
+                    _ => "error",
+                };
+                write!(f, "{call} failed: {msg} (code {})", code.0)
+            }
             #[cfg(feature = "hipfft")]
             Error::Hipfft { call, code } => {
                 use crate::sys::hipfft::hipfftResult as S;
@@ -214,7 +234,9 @@ impl fmt::Display for Error {
                 "cannot multiply {}x{} by {}x{} into {}x{}",
                 a.0, a.1, b.0, b.1, c.0, c.1
             ),
-            Error::InvalidSystem(reason) | Error::InvalidTransform(reason) => f.write_str(reason),
+            Error::InvalidSystem(reason)
+            | Error::InvalidTransform(reason)
+            | Error::InvalidDistribution(reason) => f.write_str(reason),
             Error::Singular { column } => write!(
                 f,
                 "the matrix is singular: column {column} depends on those before it"
@@ -293,6 +315,17 @@ pub(crate) fn check_fft(call: &'static str, code: crate::sys::hipfft::hipfftResu
     match code {
         crate::sys::hipfft::hipfftResult::HIPFFT_SUCCESS => Ok(()),
         _ => Err(Error::Hipfft { call, code }),
+    }
+}
+
+#[cfg(feature = "hiprand")]
+pub(crate) fn check_rand(
+    call: &'static str,
+    code: crate::sys::hiprand::hiprandStatus_t,
+) -> Result<()> {
+    match code {
+        crate::sys::hiprand::hiprandStatus::HIPRAND_STATUS_SUCCESS => Ok(()),
+        _ => Err(Error::Hiprand { call, code }),
     }
 }
 
