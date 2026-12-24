@@ -135,7 +135,10 @@ struct Sizes {
     /// heads for queries.
     shared: usize,
     batch: usize,
+    /// The most to keep of a text.
     tokens: usize,
+    /// The most to compute at once.
+    step: usize,
     width: usize,
     rotary: Option<Rotary>,
 }
@@ -173,7 +176,7 @@ pub struct RotaryScaling {
 
 impl Sizes {
     fn features(&self) -> usize {
-        self.batch * self.tokens * self.width
+        self.batch * self.step * self.width
     }
 
     /// Features of the key of each token, and of the value.
@@ -182,6 +185,11 @@ impl Sizes {
     }
 
     fn shared_features(&self) -> usize {
+        self.batch * self.step * self.shared_width()
+    }
+
+    /// Like `shared_features`, but for all tokens that a cache keeps.
+    fn kept_features(&self) -> usize {
         self.batch * self.tokens * self.shared_width()
     }
 
@@ -197,7 +205,7 @@ impl Sizes {
     }
 
     fn scores(&self) -> usize {
-        self.batch * self.heads * self.tokens * self.tokens
+        self.batch * self.heads * self.step * self.tokens
     }
 
     /// Features per head.
@@ -210,10 +218,10 @@ impl Sizes {
         let &[texts, tokens, features] = qkv else {
             return invalid(format!("{what}: qkv must have 3 dimensions, not {qkv:?}"));
         };
-        if texts > self.batch || tokens > self.tokens || features != self.joined(3) {
+        if texts > self.batch || tokens > self.step || features != self.joined(3) {
             return invalid(format!(
                 "{what}: qkv has shape {qkv:?}, expected up to {:?}",
-                [self.batch, self.tokens, self.joined(3)]
+                [self.batch, self.step, self.joined(3)]
             ));
         }
         same(&format!("{what} y"), y, &[texts, tokens, self.width])?;
@@ -251,8 +259,8 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
         let sizes = attention.sizes;
         let layer = |_| {
             Ok(CacheLayer {
-                k: Buffer::zeroed(stream, sizes.shared_features())?,
-                v: Buffer::zeroed(stream, sizes.shared_features())?,
+                k: Buffer::zeroed(stream, sizes.kept_features())?,
+                v: Buffer::zeroed(stream, sizes.kept_features())?,
                 waiting: false,
             })
         };
@@ -292,7 +300,13 @@ impl<T: Element + Scalar<Factor = f32>> KvCache<T> {
         if most == 0 {
             return invalid(format!("{what}: no new tokens"));
         }
-        let room = self.sizes.tokens;
+        let (room, step) = (self.sizes.tokens, self.sizes.step);
+        if let Some(i) = new.iter().position(|&n| n > step) {
+            return invalid(format!(
+                "{what}: {} new tokens in text {i}, but at most {step} fit in one step",
+                new[i]
+            ));
+        }
         for (i, (&len, &new)) in self.lens.iter().zip(new).enumerate() {
             let fits = new <= room.saturating_sub(len);
             // Several at once would replace tokens that the first of them should see.
@@ -367,8 +381,28 @@ impl<T> KvCache<T> {
 impl<T: Element + Scalar<Factor = f32>> Attention<T> {
     /// For up to `batch` texts of up to `tokens` tokens. `heads` must divide `width`.
     ///
-    /// Memory for the weights grows with the square of `tokens`.
-    pub fn new(stream: &Stream, heads: usize, [batch, tokens, width]: [usize; 3]) -> Result<Self> {
+    /// Memory for the weights grows with the square of `tokens`. For writing long
+    /// texts, use [`with_step`](Self::with_step).
+    pub fn new(stream: &Stream, heads: usize, sizes: [usize; 3]) -> Result<Self> {
+        Self::with_step(stream, heads, sizes, sizes[1])
+    }
+
+    /// Like [`new`](Self::new), but computes at most `step` tokens of a text at once.
+    /// A [`KvCache`] still has room for all `tokens`.
+    ///
+    /// Memory for the weights then grows with `step * tokens`. Texts with more new
+    /// tokens take several steps, which gives the same result.
+    pub fn with_step(
+        stream: &Stream,
+        heads: usize,
+        [batch, tokens, width]: [usize; 3],
+        step: usize,
+    ) -> Result<Self> {
+        if step == 0 || step > tokens && tokens > 0 {
+            return invalid(format!(
+                "attention: cannot compute {step} of {tokens} tokens at once"
+            ));
+        }
         if [heads, batch, tokens, width].contains(&0) || !width.is_multiple_of(heads) {
             return invalid(format!(
                 "attention: cannot split {batch} texts of {tokens} tokens with {width} features \
@@ -380,7 +414,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
             let count = sizes.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
             count.is_some_and(|n| n <= i32::MAX as usize)
         };
-        if !fits(&[3, batch, tokens, width]) || !fits(&[batch, heads, tokens, tokens]) {
+        if !fits(&[3, batch, tokens, width]) || !fits(&[batch, heads, step, tokens]) {
             return Err(Error::SizeOverflow);
         }
         let sizes = Sizes {
@@ -388,6 +422,7 @@ impl<T: Element + Scalar<Factor = f32>> Attention<T> {
             shared: heads,
             batch,
             tokens,
+            step,
             width,
             rotary: None,
         };
@@ -753,7 +788,7 @@ impl Nn<'_> {
         x: &mut Buffer<T>,
         steps: &Buffer<u32>,
     ) -> Result<()> {
-        let count = sizes.shared_features();
+        let count = sizes.kept_features();
         assert!(count <= x.len() && 2 * sizes.batch <= steps.len());
         self.uses(&[x.memory(), steps.memory()])?;
         let kernel = self.kernels::<T>()?.clear_starting;

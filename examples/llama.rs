@@ -51,8 +51,10 @@ use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 /// as `bf16` and much closer to `f32`, but larger values than 65504 would overflow.
 type Real = f16;
 
-/// The most tokens of a text, or of a chat with its answer.
-const CONTEXT: usize = 2048;
+/// The most tokens of a text, or of a chat with its answer. Some models allow fewer.
+const CONTEXT: usize = 8192;
+/// How many of them to read at once. More need more memory.
+const STEP: usize = 512;
 /// Room for an answer. Longer chats forget their first messages.
 const ANSWER: usize = 512;
 
@@ -100,6 +102,8 @@ struct Config {
     epsilon: f32,
     /// Whether the scores use the same matrix as the embedding.
     tied: bool,
+    /// The most tokens it was made for.
+    longest: usize,
     /// Tokens that end a text.
     ends: Vec<u32>,
 }
@@ -166,6 +170,7 @@ impl Config {
             scaling,
             epsilon: json["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
             tied: json["tie_word_embeddings"] == true,
+            longest: size("max_position_embeddings")?,
             ends: ends(&json["eos_token_id"]),
         };
         let size = config.width / heads;
@@ -269,6 +274,8 @@ struct Model<'s, T> {
     /// The most texts at once, and the most tokens that attention looks back on.
     batch: usize,
     context: usize,
+    /// The most to compute at once.
+    step: usize,
     stream: &'s Stream,
     nn: Nn<'s>,
     blas: Blas<'s>,
@@ -314,7 +321,7 @@ fn linear<T: Number>(
 
 impl<'s, T: Number> Model<'s, T> {
     /// `dir` has `config.json` and the weights.
-    fn load(s: &'s Stream, dir: &Path, [batch, context]: [usize; 2]) -> Result<Self> {
+    fn load(s: &'s Stream, dir: &Path, [batch, context]: [usize; 2], step: usize) -> Result<Self> {
         let mut c = Config::read(&dir.join("config.json"))?;
         // Models for chats may only have the end of an answer here.
         if let Ok(json) = fs::read(dir.join("generation_config.json")) {
@@ -322,6 +329,8 @@ impl<'s, T: Number> Model<'s, T> {
             c.ends.extend(ends(&json["eos_token_id"]));
         }
         let w = Weights::read(s, dir)?;
+        let context = context.min(c.longest);
+        let step = context.min(step);
         let layer = |i| -> Result<_> {
             let name = format!("model.layers.{i}");
             let load = |part: &str, shape: &[usize]| w.load(&format!("{name}.{part}"), shape);
@@ -335,17 +344,18 @@ impl<'s, T: Number> Model<'s, T> {
                 down: load("mlp.down_proj", &[c.width, c.hidden])?,
             })
         };
-        let attention = Attention::new(s, c.heads, [batch, context, c.width])?;
+        let attention = Attention::with_step(s, c.heads, [batch, context, c.width], step)?;
         let attention = attention.with_kv_heads(c.kv_heads)?;
         let attention = match c.scaling {
             Some(scaling) => attention.with_scaled_rotary(c.rotary, scaling)?,
             None => attention.with_rotary(c.rotary)?,
         };
-        let n = batch * context;
+        let n = batch * step;
         let room = |features: usize| Buffer::zeroed(s, n * features);
         Ok(Model {
             batch,
             context,
+            step,
             stream: s,
             nn: Nn::new(s)?,
             blas: Blas::new(s)?,
@@ -369,7 +379,7 @@ impl<'s, T: Number> Model<'s, T> {
         })
     }
 
-    /// Continues each text with new tokens, any number of which can be 0. Leaves a
+    /// Continues each text with up to `step` new tokens, or none. Leaves a
     /// vector for each of them in `normed`, with shape `[texts, most tokens, width]`.
     ///
     /// Texts can grow without end, but once there are more than `context` tokens,
@@ -379,7 +389,7 @@ impl<'s, T: Number> Model<'s, T> {
         let counts: Vec<usize> = new.iter().map(|ids| ids.len()).collect();
         let (texts, tokens) = (new.len(), counts.iter().copied().max().unwrap_or(0));
         self.cache.advance(nn, &counts)?;
-        let (n, room) = (texts * tokens, self.batch * self.context);
+        let (n, room) = (texts * tokens, self.batch * self.step);
         let mut numbers = vec![0; room + self.batch];
         for (text, ids) in new.iter().enumerate() {
             let start = text * tokens;
@@ -457,13 +467,22 @@ impl<'s, T: Number> Model<'s, T> {
     /// scores for the token that follows, `vocab` for each text.
     fn next(&mut self, new: &[&[u32]]) -> hpc::Result<Vec<f32>> {
         assert!(new.iter().all(|ids| !ids.is_empty()));
-        self.extend(new)?;
+        // Long ones take several steps, all of which end in the last.
+        let most = new.iter().map(|ids| ids.len()).max().unwrap_or(0);
+        for later in (0..most.div_ceil(self.step)).rev() {
+            let part = |ids: &&[u32]| {
+                let at = |later: usize| ids.len().saturating_sub(later * self.step);
+                at(later + 1)..at(later)
+            };
+            let parts: Vec<_> = new.iter().map(|ids| &ids[part(ids)]).collect();
+            self.extend(&parts)?;
+        }
         let (c, texts) = (&self.config, new.len());
-        let tokens = new.iter().map(|ids| ids.len()).max().unwrap_or(0);
+        let tokens = most.min(self.step);
         // Looks up rows of the result.
         self.nn.embedding(
             TensorRef::new(&self.normed, &[texts * tokens, c.width])?,
-            TensorRef::with_offset(&self.ids, self.batch * self.context, &[texts])?,
+            TensorRef::with_offset(&self.ids, self.batch * self.step, &[texts])?,
             TensorMut::new(&mut self.mixed, &[texts, c.width])?,
         )?;
         let head = self.head.as_ref().unwrap_or(&self.embedding);
@@ -537,7 +556,7 @@ struct Written {
 impl<'s, T: Number> Writer<'s, T> {
     fn load(s: &'s Stream, dir: &Path, context: usize) -> Result<Self> {
         Ok(Writer {
-            model: Model::load(s, dir, [1, context])?,
+            model: Model::load(s, dir, [1, context], STEP)?,
             tokenizer: tokenizers::from_file(dir.join("tokenizer.json"))?,
             rng: Rng(1),
             temperature: 0.7,
@@ -674,18 +693,20 @@ impl<T: Number> Chat<'_, T> {
     /// The tokens of the chat so far. Forgets the oldest questions and answers if
     /// there is no room. `None` if that is not enough.
     fn prompt(&mut self) -> Result<Option<Vec<u32>>> {
+        let mut messages = self.messages.clone();
         loop {
-            let text = self.template.render(&self.messages)?;
+            let text = self.template.render(&messages)?;
             // The template has added the special tokens.
             let ids = self.writer.encode(&text, &EncodeOptions::no_specials())?;
             if ids.len() + ANSWER.min(self.writer.model.context / 2) <= self.writer.model.context {
+                self.messages = messages;
                 return Ok(Some(ids));
             }
-            let first = usize::from(self.messages[0]["role"] == "system");
-            if self.messages.len() < first + 3 {
+            let first = usize::from(messages[0]["role"] == "system");
+            if messages.len() < first + 3 {
                 return Ok(None);
             }
-            self.messages.drain(first..first + 2);
+            messages.drain(first..first + 2);
         }
     }
 
@@ -763,8 +784,13 @@ fn main() -> Result<()> {
 
     let most: usize = last.map_or(Ok(200), |a| a.parse())?;
     let ids = writer.encode(&prompt, &EncodeOptions::default())?;
-    if ids.is_empty() || ids.len() > CONTEXT {
-        return Err(format!("the prompt has {} tokens, not 1 to {CONTEXT}", ids.len()).into());
+    if ids.is_empty() || ids.len() > writer.model.context {
+        return Err(format!(
+            "the prompt has {} tokens, not 1 to {}",
+            ids.len(),
+            writer.model.context
+        )
+        .into());
     }
     print!("{prompt}");
     let Written { ids, speed } = writer.write(&ids, most, show)?;
@@ -814,7 +840,7 @@ mod tests {
         let expected = json(&dir.join("expected.json"));
         let ids = ids(&expected["ids"]);
         let expected: Vec<Vec<f32>> = serde_json::from_value(expected["logits"].clone()).unwrap();
-        let mut model = Model::<T>::load(&s, &dir, [2, 20]).unwrap();
+        let mut model = Model::<T>::load(&s, &dir, [2, 20], 20).unwrap();
         let check = |got: &[f32], last: usize| {
             let pairs = got.iter().zip(&expected[last]);
             let far = pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
@@ -836,6 +862,16 @@ mod tests {
         let got = model.next(&[&ids[12..13], &ids[5..9]]).unwrap();
         check(&got[..40], 12);
         check(&got[40..], 8);
+        // In several steps, of which the second text needs fewer.
+        for step in [1, 3, 7] {
+            let mut model = Model::<T>::load(&s, &dir, [2, 20], step).unwrap();
+            let got = model.next(&[&ids[..17], &ids[..4]]).unwrap();
+            check(&got[..40], 16);
+            check(&got[40..], 3);
+            let got = model.next(&[&ids[17..18], &ids[4..19]]).unwrap();
+            check(&got[..40], 17);
+            check(&got[40..], 18);
+        }
     }
 
     #[test]
@@ -863,7 +899,7 @@ mod tests {
         }
         let s = stream();
         let tokenizer = tokenizers::from_file(dir.join("tokenizer.json")).unwrap();
-        let mut model = Model::<f32>::load(&s, &dir, [1, 64]).unwrap();
+        let mut model = Model::<f32>::load(&s, &dir, [1, 64], STEP).unwrap();
         for case in json(&data("smollm2-135m.json")).as_array().unwrap() {
             let prompt = case["prompt"].as_str().unwrap();
             let encoded = tokenizer.encode(prompt, &EncodeOptions::default());
@@ -996,8 +1032,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // Making room for it also forgot the others.
-        assert_eq!(chat.messages, before[..1]);
+        assert_eq!(chat.messages, before);
         assert!(chat.answer("Hi", |_| Ok(())).unwrap().is_some());
     }
 }

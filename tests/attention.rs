@@ -189,8 +189,8 @@ fn room<T: Num>(s: &Stream, n: usize) -> Buffer<T> {
     upload(s, &vec![123.0; n + 50])
 }
 
-fn new_attention<T: Num>(s: &Stream, kind: Kind) -> Attention<T> {
-    let a = Attention::new(s, HEADS, [BATCH, TOKENS, WIDTH]).unwrap();
+fn new_attention<T: Num>(s: &Stream, kind: Kind, step: usize) -> Attention<T> {
+    let a = Attention::with_step(s, HEADS, [BATCH, TOKENS, WIDTH], step).unwrap();
     let a = a.with_kv_heads(kind.kv_heads).unwrap();
     match (kind.base, kind.scaling) {
         (Some(base), Some(scaling)) => a.with_scaled_rotary(base as f32, scaling).unwrap(),
@@ -206,7 +206,7 @@ fn forward_and_backward<T: Num>() {
 fn training_with<T: Num>(kind: Kind) {
     let s = stream();
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
-    let mut a = new_attention::<T>(&s, kind);
+    let mut a = new_attention::<T>(&s, kind, TOKENS);
     let mut state = AttentionState::new(&s, &a).unwrap();
     // The large one first, so that the others find something left behind.
     let mut cases = vec![(BATCH, TOKENS, Mask::None), (BATCH, TOKENS, Mask::Causal)];
@@ -273,14 +273,20 @@ fn training_with<T: Num>(kind: Kind) {
 /// Texts grow by different numbers of tokens, end, and make room for others. Each
 /// has to give the same as when computed alone and at once.
 fn extending<T: Num>() {
-    Kind::all().into_iter().for_each(extending_with::<T>);
+    for kind in Kind::all() {
+        extending_with::<T>(kind, TOKENS);
+    }
+    // The same in pieces, which needs less memory.
+    let [first, .., last] = Kind::all();
+    extending_with::<T>(first, 4);
+    extending_with::<T>(last, 1);
 }
 
-fn extending_with<T: Num>(kind: Kind) {
+fn extending_with<T: Num>(kind: Kind, step: usize) {
     let s = stream();
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
     let features = kind.features();
-    let mut a = new_attention::<T>(&s, kind);
+    let mut a = new_attention::<T>(&s, kind, step);
     // Layers get different input, so that mixing them up shows.
     let mut cache = KvCache::new(&s, &a, 2).unwrap();
     assert_eq!((cache.lens(), cache.capacity()), (&[0; BATCH][..], TOKENS));
@@ -309,12 +315,21 @@ fn extending_with<T: Num>(kind: Kind) {
         steps.extend([(&[1][..], &[1, 6, 0, 1][..]), (&[], &[1, 3, 1, 1])]);
         steps.extend([(&[][..], &[0, 1, 1][..]); 3]);
     }
-    for (i, (clear, new)) in steps.into_iter().enumerate() {
+    let mut pieces: Vec<(&[usize], Vec<usize>)> = Vec::new();
+    for (mut clear, new) in steps {
+        let mut left = new.to_vec();
+        while left.iter().any(|&n| n > 0) {
+            let piece: Vec<usize> = left.iter().map(|&n| n.min(step)).collect();
+            left.iter_mut().zip(&piece).for_each(|(n, p)| *n -= p);
+            pieces.push((std::mem::take(&mut clear), piece));
+        }
+    }
+    for (i, (clear, new)) in pieces.into_iter().enumerate() {
         for &text in clear {
             cache.clear(text);
             inputs.iter_mut().for_each(|texts| texts[text].clear());
         }
-        cache.advance(&mut nn, new).unwrap();
+        cache.advance(&mut nn, &new).unwrap();
         let most = *new.iter().max().unwrap();
         for (layer, texts) in inputs.iter_mut().enumerate() {
             // NaN where there is no token.
@@ -369,7 +384,7 @@ fn broken_texts<T: Num>() {
 fn broken_text_with<T: Num>(kind: Kind) {
     let s = stream();
     let (mut nn, mut blas) = (Nn::new(&s).unwrap(), Blas::new(&s).unwrap());
-    let mut a = new_attention::<T>(&s, kind);
+    let mut a = new_attention::<T>(&s, kind, TOKENS);
     let mut cache = KvCache::new(&s, &a, 1).unwrap();
     let (features, n) = (kind.features(), 2 * WIDTH);
     let mut run = |cache: &mut KvCache<T>, x: &[f64], new: &[usize]| {
@@ -533,6 +548,23 @@ fn misuse_is_an_error() {
     sliding.advance(nn, &[1, 1]).unwrap();
     assert_eq!(sliding.lens(), [4, 5]);
     invalid(sliding.advance(nn, &[1, 2]), "in text 1");
+
+    let stepped = |step| Attention::<f32>::with_step(&s, 3, [2, 4, 12], step);
+    invalid(stepped(0).map(drop), "cannot compute 0 of 4");
+    invalid(stepped(5).map(drop), "cannot compute 5 of 4");
+    let mut two = stepped(2).unwrap();
+    let mut short = AttentionState::new(&s, &two).unwrap();
+    let r = two.forward(nn, blas, causal, x(&[2, 3, 36]), y!(2, 3, 12), &mut short);
+    invalid(r, "expected up to [2, 2, 36]");
+    two.forward(nn, blas, causal, x(&[2, 2, 36]), y!(2, 2, 12), &mut short)
+        .unwrap();
+    let mut kept = KvCache::new(&s, &two, 0).unwrap();
+    invalid(kept.advance(nn, &[2, 3]), "3 new tokens in text 1");
+    kept.advance(nn, &[2, 2]).unwrap();
+    kept.advance(nn, &[2, 1]).unwrap();
+    assert_eq!((kept.lens(), kept.capacity()), (&[4, 3][..], 4));
+    // Far more than what fits at once.
+    Attention::<f32>::with_step(&s, 1, [1, 1 << 16, 1], 8).unwrap();
 
     let scaled = |factor, low_freq_factor, high_freq_factor, original_context| {
         let scaling = RotaryScaling {
