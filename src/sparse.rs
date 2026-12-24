@@ -1,6 +1,6 @@
 //! Sparse matrices through hipSPARSE, which only store the elements that are not zero.
 //!
-//! [`Sparse`] multiplies vectors. [`conjugate_gradient`] solves large systems with
+//! [`Sparse`] multiplies vectors and other sparse matrices. [`conjugate_gradient`] solves large systems with
 //! symmetric positive definite matrices, such as those from heat or elasticity, and
 //! [`bicgstab`] is for other ones, such as those from flow. All work in `f32` and `f64`, and
 //! with [`Complex`] numbers of them, for waves or quantum systems. There, "symmetric" means
@@ -37,6 +37,7 @@ use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 #[cfg(feature = "rocsolver")]
 mod eigen;
 mod multigrid;
+mod product;
 #[cfg(feature = "rocsolver")]
 pub use eigen::{Eigen, lowest_eigenvectors};
 
@@ -564,16 +565,21 @@ impl<'s, T: Field> Sparse<'s, T> {
             helper,
             kernels: None,
         };
-        stream.device().with_current(|| {
+        matrix.connect()?;
+        Ok(matrix)
+    }
+
+    /// Creates the handle.
+    fn connect(&mut self) -> Result<()> {
+        self.stream.device().with_current(|| {
             // SAFETY: a valid destination, and then a valid handle and stream. If the
             // second call fails, `drop` destroys the handle.
             unsafe {
-                check_sparse("hipsparseCreate", hs::hipsparseCreate(&mut matrix.handle))?;
-                let code = hs::hipsparseSetStream(matrix.handle, stream.as_raw());
+                check_sparse("hipsparseCreate", hs::hipsparseCreate(&mut self.handle))?;
+                let code = hs::hipsparseSetStream(self.handle, self.stream.as_raw());
                 check_sparse("hipsparseSetStream", code)
             }
-        })?;
-        Ok(matrix)
+        })
     }
 
     /// Rows and columns.
@@ -966,7 +972,7 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// conjugate complex numbers.
     ///
     /// This is slower, and the last digits can differ from run to run. If you need it
-    /// often, make a second matrix with rows and columns exchanged.
+    /// often, make a second matrix with [`transposed`](Self::transposed).
     pub fn multiply_transposed(
         &mut self,
         alpha: T,
@@ -1497,6 +1503,7 @@ kernels! {
     enter leave first_smooth smooth remaining times add_times
     invert_diagonal gather split
     move_vector put_unit noise
+    find_diagonal most_elements conjugate
 }
 
 /// Like in `sparse.hip`.

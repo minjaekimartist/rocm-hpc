@@ -500,3 +500,34 @@ extern "C" __global__ void noise(T* to, size_t at, size_t seed, unsigned n) {
     for (unsigned part = 0; part < sizeof(T) / sizeof(REAL); part++)
         part_of(to[at + i], part) = hash(2 * (seed + i) + part);
 }
+
+// For products of two sparse matrices. Where the diagonal is in the values, or -1. Columns ascend.
+extern "C" __global__ void find_diagonal(int* diagonal, const int* offsets, const int* columns, unsigned n) {
+    MY_ROW(i);
+    int from = offsets[i], to = offsets[i + 1];
+    while (from < to) {
+        int middle = from + (to - from) / 2;
+        if (columns[middle] < (int)i) from = middle + 1;
+        else to = middle;
+    }
+    diagonal[i] = from < offsets[i + 1] && columns[from] == (int)i ? from : -1;
+}
+
+// At most how many elements the product of two matrices has in the rows of each block.
+extern "C" __global__ void most_elements(double* sums, const int* offsets, const int* columns, const int* others,
+                                         unsigned cols, unsigned n, unsigned per_block) {
+    double sum = 0;
+    FOR_MY_ELEMENTS(i) {
+        long long row = 0;
+        for (int k = offsets[i]; k < offsets[i + 1]; k++) row += others[columns[k] + 1] - others[columns[k]];
+        sum += row < cols ? row : cols;
+    }
+    store_sum(sums, 0, sum);
+}
+
+extern "C" __global__ void conjugate(T* values, unsigned n) {
+    MY_ROW(i);
+#ifdef COMPLEX
+    values[i].im = -values[i].im;
+#endif
+}
