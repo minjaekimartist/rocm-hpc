@@ -25,7 +25,10 @@ use crate::{
     sys::hipsparse as hs,
 };
 use bytemuck::{Pod, Zeroable};
+use multigrid::{Csr, Next};
 use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
+
+mod multigrid;
 
 /// Element types of sparse matrices: `f32` and `f64`.
 pub trait Real: Pod + sealed::Number {}
@@ -58,7 +61,26 @@ struct Helper<T> {
     /// One divided by the diagonal, or 1 where that is 0.
     scale: Buffer<T>,
     /// Used instead, if there is one.
-    lu: Option<Factors<T>>,
+    better: Option<Better<T>>,
+}
+
+#[derive(Debug)]
+enum Better<T> {
+    Lu(Box<Factors<T>>),
+    Multigrid(Vec<Level>),
+}
+
+/// One matrix for multigrid, and the vectors for it.
+#[derive(Debug)]
+struct Level {
+    n: u32,
+    a: Rows<f32>,
+    weights: Buffer<f32>,
+    b: Buffer<f32>,
+    x: Buffer<f32>,
+    /// For intermediate results.
+    y: Buffer<f32>,
+    next: Next<Rows<f32>>,
 }
 
 /// The order of rows for [`Sparse::incomplete_lu`].
@@ -80,16 +102,17 @@ struct Factors<T> {
     rows: Buffer<i32>,
     /// One divided by the diagonal of the upper factor.
     inverse: Buffer<T>,
-    lower: Triangle<T>,
-    upper: Triangle<T>,
+    lower: Rows<T>,
+    upper: Rows<T>,
     /// Where each group of independent rows starts, and the end.
     groups: Vec<u32>,
     /// The solution in the order of the factors.
     w: Buffer<T>,
 }
 
+/// Rows of elements, in the order that is best for the GPU. See `sparse.hip`.
 #[derive(Debug)]
-struct Triangle<T> {
+struct Rows<T> {
     starts: Buffer<u32>,
     lengths: Buffer<i32>,
     columns: Buffer<i32>,
@@ -100,7 +123,7 @@ struct Triangle<T> {
 /// How many threads run together on the GPU.
 const WAVE: usize = 64;
 
-impl<T: Real> Triangle<T> {
+impl<T: Real> Rows<T> {
     /// From the elements in the given part of `columns` and `values` for each row.
     fn new(
         stream: &Stream,
@@ -130,15 +153,34 @@ impl<T: Real> Triangle<T> {
             }
         }
         let mut to = (vec![0i32; end], vec![T::zeroed(); end]);
-        for (&start, part) in starts.iter().zip(parts) {
-            for (k, from) in part.clone().enumerate() {
-                to.0[start + k * stride] = columns[from];
-                to.1[start + k * stride] = values[from];
-            }
+        // Each thread writes the blocks of some rows, which are next to each other.
+        let each = parts.len().div_ceil(multigrid::threads()).max(4096);
+        let mut pieces = Vec::new();
+        let mut rest = (&mut to.0[..], &mut to.1[..], 0);
+        for first in (0..parts.len()).step_by(each) {
+            // Blocks can begin at any row, so go on to the start of the next one.
+            let begins = |r: &usize| stride == 1 || starts[*r] == 0 || starts[*r] % WAVE == 0;
+            let next = |r: usize| (r..parts.len()).find(begins).unwrap_or(parts.len());
+            let rows = next(first)..next((first + each).min(parts.len()));
+            let stop = starts.get(rows.end).copied().unwrap_or(end);
+            let (c, v) = (
+                rest.0.split_at_mut(stop - rest.2),
+                rest.1.split_at_mut(stop - rest.2),
+            );
+            pieces.push((rows, rest.2, c.0, v.0));
+            rest = (c.1, v.1, stop);
         }
+        multigrid::in_parallel(pieces, |(rows, before, c, v)| {
+            for r in rows {
+                for (k, from) in parts[r].clone().enumerate() {
+                    c[starts[r] - before + k * stride] = columns[from];
+                    v[starts[r] - before + k * stride] = values[from];
+                }
+            }
+        });
         let starts: Vec<u32> = starts.into_iter().map(|s| s as u32).collect();
         let lengths: Vec<i32> = parts.iter().map(|p| p.len() as i32).collect();
-        Ok(Triangle {
+        Ok(Rows {
             starts: Buffer::from_slice(stream, &starts)?,
             lengths: Buffer::from_slice(stream, &lengths)?,
             columns: Buffer::from_slice(stream, &to.0)?,
@@ -286,7 +328,10 @@ impl<'s, T: Real> Sparse<'s, T> {
         };
         if let Some(scale) = scale {
             let scale = Buffer::from_slice(stream, &scale)?;
-            matrix.helper = Some(Helper { scale, lu: None });
+            matrix.helper = Some(Helper {
+                scale,
+                better: None,
+            });
         }
         stream.device().with_current(|| {
             // SAFETY: a valid destination, and then a valid handle and stream. If the
@@ -333,7 +378,7 @@ impl<'s, T: Real> Sparse<'s, T> {
                 "incomplete_lu: needs a square matrix, not {n}x{cols}"
             )));
         };
-        helper.lu = None;
+        helper.better = None;
         let offsets = self.stream.read(&self.offsets)?;
         let columns = self.stream.read(&self.columns)?;
         let values = self.stream.read(&self.values)?;
@@ -399,7 +444,7 @@ impl<'s, T: Real> Sparse<'s, T> {
         let stream = self.stream;
         let triangle = |part: &dyn Fn(usize) -> Range<usize>| {
             let parts: Vec<_> = (0..n).map(part).collect();
-            Triangle::new(stream, &groups, &parts, &columns, &values)
+            Rows::new(stream, &groups, &parts, &columns, &values)
         };
         let lower = triangle(&|i| offsets[i] as usize..diagonal[i])?;
         let upper = triangle(&|i| diagonal[i] + 1..offsets[i + 1] as usize)?;
@@ -414,8 +459,78 @@ impl<'s, T: Real> Sparse<'s, T> {
             w: Buffer::zeroed(stream, n)?,
         };
         if let Some(helper) = &mut self.helper {
-            helper.lu = Some(factors);
+            helper.better = Some(Better::Lu(Box::new(factors)));
         }
+        Ok(())
+    }
+
+    /// Makes both solvers use multigrid instead of only scaling by the diagonal. This
+    /// waits for the GPU, and replaces an earlier one, or [`incomplete_lu`].
+    ///
+    /// This is for **large systems where each unknown is close to the average of its
+    /// neighbors**, such as from heat, diffusion, pressure or electric fields. For these, the
+    /// number of steps hardly grows with the size. It works out smaller systems from the
+    /// elements alone, so any grid or mesh is fine. For systems of another kind, such as
+    /// elasticity or strong flow, it can take more steps or not converge.
+    ///
+    /// The preparation is on the CPU and can take longer than solving, so keep the matrix
+    /// for further solutions. On the GPU, it needs roughly 2 times the
+    /// memory of an `f64` matrix, or 3 times that of an `f32` one.
+    ///
+    /// Returns [`Error::InvalidSystem`] if not all of the diagonal is positive.
+    ///
+    /// [`incomplete_lu`]: Self::incomplete_lu
+    pub fn multigrid(&mut self) -> Result<()> {
+        let ([n, cols], stream) = (self.shape, self.stream);
+        let Some(helper) = &mut self.helper else {
+            return Err(invalid(format!(
+                "multigrid: needs a square matrix, not {n}x{cols}"
+            )));
+        };
+        helper.better = None;
+        if !self.positive {
+            return Err(invalid(
+                "multigrid: all of the diagonal has to be positive".into(),
+            ));
+        }
+        let values = stream.read(&self.values)?;
+        if !values.iter().all(|v| v.get().is_finite()) {
+            return Err(invalid("multigrid: an element is not finite".into()));
+        }
+        let offsets = stream.read(&self.offsets)?;
+        let a = Csr {
+            cols,
+            offsets: offsets.into_iter().map(|o| o as usize).collect(),
+            columns: stream.read(&self.columns)?,
+            values: values.into_iter().map(T::get).collect(),
+        };
+        let upload = |a: &Csr| {
+            let parts: Vec<_> = a.offsets.windows(2).map(|r| r[0]..r[1]).collect();
+            let values: Vec<f32> = a.values.iter().map(|&v| v as f32).collect();
+            Rows::new(stream, &[0, a.rows() as u32], &parts, &a.columns, &values)
+        };
+        let level = |l: multigrid::Level| {
+            let n = l.a.rows();
+            let weights: Vec<f32> = l.weights.iter().map(|&w| w as f32).collect();
+            Ok(Level {
+                n: n as u32,
+                a: upload(&l.a)?,
+                weights: Buffer::from_slice(stream, &weights)?,
+                b: Buffer::zeroed(stream, n)?,
+                x: Buffer::zeroed(stream, n)?,
+                y: Buffer::zeroed(stream, n)?,
+                next: match &l.next {
+                    Next::Coarser { down, up } => Next::Coarser {
+                        down: upload(down)?,
+                        up: upload(up)?,
+                    },
+                    Next::Inverse(inverse) => Next::Inverse(upload(inverse)?),
+                    Next::Nothing => Next::Nothing,
+                },
+            })
+        };
+        let levels = multigrid::levels(a).into_iter().map(level);
+        helper.better = Some(Better::Multigrid(levels.collect::<Result<_>>()?));
         Ok(())
     }
 
@@ -753,7 +868,7 @@ pub struct Solved {
 /// happens: with millions of unknowns, `f32` may not even reach 1e-4, so prefer `f64`.
 ///
 /// Scales the system by the diagonal of `a` (the Jacobi preconditioner), unless you called
-/// [`Sparse::incomplete_lu`].
+/// [`Sparse::multigrid`] or [`Sparse::incomplete_lu`].
 ///
 /// Returns [`Error::InvalidSystem`] if it notices that `a` is not positive definite. It
 /// does **not** check whether `a` is symmetric, and does not converge if it is not. Use
@@ -776,9 +891,9 @@ pub fn conjugate_gradient<T: Real>(
         }
         let (stream, n) = (w.stream, b.len());
         let [mut r, mut p, mut q] = vectors(stream, n)?;
-        let Helper { scale, lu } = helper;
-        // Only `lu` needs this.
-        let mut z = Buffer::zeroed(stream, if lu.is_some() { n } else { 0 })?;
+        let Helper { scale, better } = helper;
+        // Only `better` needs this.
+        let mut z = Buffer::zeroed(stream, if better.is_some() { n } else { 0 })?;
         let one = T::new(1.0);
         let mut steps = 0;
         let mut last = f64::INFINITY;
@@ -797,8 +912,8 @@ pub fn conjugate_gradient<T: Real>(
             let k = w.kernels.clone();
             // SAFETY of all launches: see `Work::map`.
             unsafe {
-                if let Some(lu) = lu {
-                    w.apply(lu, &r, &mut z)?;
+                if let Some(better) = better {
+                    w.apply(better, &r, &mut z)?;
                     stream.copy(&z, &mut p)?;
                     w.map(&k.curvature, |s, n, m| (s, &r, &z, n, m))?;
                 } else {
@@ -807,7 +922,7 @@ pub fn conjugate_gradient<T: Real>(
                 w.start(limit::<T>(tolerance, residual) * size)?;
             }
             while steps < max_steps {
-                for _ in 0..batch(steps, max_steps, lu.is_some()) {
+                for _ in 0..batch(steps, max_steps, better.is_some()) {
                     a.queue(false, one, &p, T::new(0.0), &mut q)?;
                     unsafe {
                         w.map(&k.curvature, |s, n, m| (s, &p, &q, n, m))?;
@@ -815,9 +930,9 @@ pub fn conjugate_gradient<T: Real>(
                         w.map_with_state(&k.advance, |state, s, n, m| {
                             (state, s, &mut *x, &mut r, &p, &q, &*scale, n, m)
                         })?;
-                        if let Some(lu) = lu {
+                        if let Some(better) = better {
                             w.finish(&k.finish_residual)?;
-                            w.apply(lu, &r, &mut z)?;
+                            w.apply(better, &r, &mut z)?;
                             w.map(&k.curvature, |s, n, m| (s, &r, &z, n, m))?;
                             w.finish(&k.finish_beta)?;
                             w.map_with_state(&k.direction_lu, |state, _, n, m| {
@@ -850,8 +965,9 @@ pub fn conjugate_gradient<T: Real>(
 /// supports. A step here has two products with the matrix.
 ///
 /// **This does not work for every matrix.** It usually does if the diagonal is large
-/// compared to the rest of each row, and [`Sparse::incomplete_lu`] can help. If it gets stuck, [`Solved::converged`] is false, and
-/// `x` is the best solution so far, which may be the one that you passed.
+/// compared to the rest of each row, and [`Sparse::incomplete_lu`] can help. If it gets
+/// stuck, [`Solved::converged`] is false, and `x` is the best solution so far, which may be
+/// the one that you passed.
 pub fn bicgstab<T: Real>(
     a: &mut Sparse<'_, T>,
     b: &Buffer<T>,
@@ -862,7 +978,7 @@ pub fn bicgstab<T: Real>(
     solve("bicgstab", a, b, x, tolerance, |a, helper, size, w, x| {
         let (stream, n) = (w.stream, b.len());
         let [mut r, mut r0, mut p, mut y, mut v, mut z, mut t, mut best] = vectors(stream, n)?;
-        let Helper { scale, lu } = helper;
+        let Helper { scale, better } = helper;
         let (one, zero) = (T::new(1.0), T::new(0.0));
         let mut steps = 0;
         // The residual of `best`.
@@ -890,13 +1006,13 @@ pub fn bicgstab<T: Real>(
                 w.map(&k.bi_start, |s, n, m| {
                     (s, &mut r0, &mut p, &mut y, &r, &*scale, n, m)
                 })?;
-                if let Some(lu) = lu {
-                    w.apply(lu, &p, &mut y)?;
+                if let Some(better) = better {
+                    w.apply(better, &p, &mut y)?;
                 }
                 w.start(limit::<T>(tolerance, residual) * size)?;
             }
             while steps < max_steps {
-                for _ in 0..batch(steps, max_steps, lu.is_some()) {
+                for _ in 0..batch(steps, max_steps, better.is_some()) {
                     a.queue(false, one, &y, zero, &mut v)?;
                     unsafe {
                         w.map(&k.curvature, |s, n, m| (s, &r0, &v, n, m))?;
@@ -904,8 +1020,8 @@ pub fn bicgstab<T: Real>(
                         w.map_with_state(&k.half_step, |state, _, n, m| {
                             (state, &mut r, &mut z, &v, &*scale, n, m)
                         })?;
-                        if let Some(lu) = lu {
-                            w.apply(lu, &r, &mut z)?;
+                        if let Some(better) = better {
+                            w.apply(better, &r, &mut z)?;
                         }
                     }
                     a.queue(false, one, &z, zero, &mut t)?;
@@ -919,8 +1035,8 @@ pub fn bicgstab<T: Real>(
                         w.map_with_state(&k.turn, |state, _, n, m| {
                             (state, &mut p, &mut y, &r, &v, &*scale, n, m)
                         })?;
-                        if let Some(lu) = lu {
-                            w.apply(lu, &p, &mut y)?;
+                        if let Some(better) = better {
+                            w.apply(better, &p, &mut y)?;
                         }
                     }
                 }
@@ -975,6 +1091,7 @@ fn solve<T: Real>(
         n: rows as u32,
         sums: Buffer::zeroed(stream, 2 * MOST_BLOCKS)?,
         state: Buffer::zeroed(stream, 1)?,
+        size: 1.0,
     };
     let size = work.norm(b)?;
     if size == 0.0 {
@@ -985,6 +1102,7 @@ fn solve<T: Real>(
             residual: 0.0,
         });
     }
+    work.size = size;
     // Only taken out while `a` is in use, so that both can be borrowed.
     let mut helper = a.helper.take().expect("square matrices have one");
     let result = run(a, &mut helper, size, &mut work, x);
@@ -1039,6 +1157,7 @@ kernels! {
     start finish_start curvature finish_curvature advance finish_advance direction
     bi_start finish_alpha half_step stabilize finish_stabilize full_step finish_full_step turn
     lower upper finish_residual finish_beta direction_lu
+    enter leave first_smooth smooth remaining times add_times
 }
 
 /// Like in `sparse.hip`.
@@ -1076,6 +1195,8 @@ struct Work<'a> {
     /// Two for each block.
     sums: Buffer<f64>,
     state: Buffer<State>,
+    /// The length of the right side.
+    size: f64,
 }
 
 impl Work<'_> {
@@ -1133,11 +1254,90 @@ impl Work<'_> {
         unsafe { self.stream.launch(kernel, Grid::new(1, BLOCK), args) }
     }
 
+    /// Queues computing `z` from `r`, so that the matrix times `z` is about `r`, except for
+    /// a constant factor, which does not matter to the solvers.
+    ///
+    /// # Safety
+    /// Both must have `n` elements and be usable on this stream.
+    unsafe fn apply<T: Real>(
+        &self,
+        better: &mut Better<T>,
+        r: &Buffer<T>,
+        z: &mut Buffer<T>,
+    ) -> Result<()> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            match better {
+                Better::Lu(factors) => self.solve_lu(factors, r, z),
+                Better::Multigrid(levels) => self.cycle(levels, r, z),
+            }
+        }
+    }
+
+    /// Queues one round through all levels: smooth, solve what remains on the next level,
+    /// and smooth again. That is symmetric if the matrix is.
+    ///
+    /// # Safety
+    /// As for `apply`.
+    unsafe fn cycle<T: Real>(
+        &self,
+        levels: &mut [Level],
+        r: &Buffer<T>,
+        z: &mut Buffer<T>,
+    ) -> Result<()> {
+        let (stream, k) = (self.stream, &self.kernels);
+        let grid = |n| Grid::covering(n, BLOCK);
+        macro_rules! run {
+            ($kernel:ident, $n:expr, ($($arg:expr),*) $(, $rows:expr)?) => {{
+                let n: u32 = $n;
+                run!(@ $kernel, n, ($($arg),*) $(, $rows)?)
+            }};
+            (@ $kernel:ident, $n:ident, ($($arg:expr),*)) => {
+                stream.launch(&k.$kernel, grid($n), ($($arg,)* $n))?
+            };
+            (@ $kernel:ident, $n:ident, ($($arg:expr),*), $rows:expr) => {{
+                let m: &Rows<f32> = $rows;
+                let (starts, lengths) = (&m.starts, &m.lengths);
+                let args = ($($arg,)* starts, lengths, &m.columns, &m.values, m.stride, $n);
+                stream.launch(&k.$kernel, grid($n), args)?
+            }};
+        }
+        // SAFETY of all launches: the arguments match. `multigrid` made matrices and vectors
+        // whose sizes fit together, with `n` rows on the first level.
+        unsafe {
+            run!(enter, self.n, (&mut levels[0].b, r, 1.0 / self.size));
+            for i in 0..levels.len() {
+                let (l, rest) = levels[i..].split_first_mut().expect("not empty");
+                if let Next::Inverse(inverse) = &l.next {
+                    run!(times, l.n, (&mut l.x, &l.b), inverse);
+                    continue;
+                }
+                run!(first_smooth, l.n, (&mut l.x, &l.b, &l.weights));
+                if let Next::Coarser { down, .. } = &l.next {
+                    run!(remaining, l.n, (&mut l.y, &l.x, &l.b), &l.a);
+                    run!(times, rest[0].n, (&mut rest[0].b, &l.y), down);
+                }
+            }
+            for i in (0..levels.len()).rev() {
+                let (l, rest) = levels[i..].split_first_mut().expect("not empty");
+                if let Next::Coarser { up, .. } = &l.next {
+                    run!(add_times, l.n, (&mut l.x, &rest[0].x), up);
+                }
+                if !matches!(l.next, Next::Inverse(_)) {
+                    run!(smooth, l.n, (&mut l.y, &l.x, &l.b, &l.weights), &l.a);
+                    std::mem::swap(&mut l.x, &mut l.y);
+                }
+            }
+            run!(leave, self.n, (z, &levels[0].x));
+        }
+        Ok(())
+    }
+
     /// Queues solving `l * u * z = r`. All vectors have `n` elements.
     ///
     /// # Safety
     /// The vectors must be usable on this stream.
-    unsafe fn apply<T: Real>(
+    unsafe fn solve_lu<T: Real>(
         &self,
         f: &mut Factors<T>,
         r: &Buffer<T>,
@@ -1298,7 +1498,7 @@ mod sealed {
     /// # Safety
     /// As for the hipSPARSE functions.
     #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-    pub trait Number: Copy {
+    pub trait Number: Copy + Send + Sync {
         const DATA_TYPE: hs::hipDataType;
         /// The distance from 1 to the next number.
         const EPS: f64;

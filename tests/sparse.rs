@@ -766,3 +766,131 @@ fn incomplete_lu_can_fail() {
         );
     }
 }
+
+type Solver<T> =
+    fn(&mut Sparse<'_, T>, &Buffer<T>, &mut Buffer<T>, f64, usize) -> hpc::Result<Solved>;
+
+/// `flow` with a positive diagonal, which multigrid needs.
+fn upright_flow<T: Num>(n: usize) -> Triplets<T> {
+    let sign = |r| if r % 7 == 3 { -1.0 } else { 1.0 };
+    let all = flow::<T>(n, 1.0).into_iter();
+    all.map(|(r, c, v)| (r, c, T::of(sign(r) * v.f64())))
+        .collect()
+}
+
+fn solves_with_multigrid<T: Num>(tolerance: f64) {
+    let s = stream();
+    type System<T> = fn(usize) -> Triplets<T>;
+    // The most steps to take, for all sizes.
+    let cases: [(System<T>, Solver<T>, usize); 4] = [
+        (|n| heat(n, false), conjugate_gradient, 28),
+        (|n| heat(n, true), conjugate_gradient, 45),
+        (|n| heat(n, true), bicgstab, 28),
+        (upright_flow, bicgstab, 28),
+    ];
+    for (case, (system, solver, most)) in cases.into_iter().enumerate() {
+        for n in [3, 12, 24, 40] {
+            let (a, size) = (system(n), n * n * n);
+            let mut m = Sparse::from_triplets(&s, size, size, &a).unwrap();
+            let b = Random(3).vector::<T>(size);
+            let gb = Buffer::from_slice(&s, &b).unwrap();
+            m.incomplete_lu(Order::Colored).unwrap(); // gets replaced
+            m.multigrid().unwrap();
+            let mut x = Buffer::zeroed(&s, size).unwrap();
+            let end = solver(&mut m, &gb, &mut x, tolerance, 200).unwrap();
+            assert!(end.converged && end.steps <= most, "{case}, {n}: {end:?}");
+            let real = residual(&a, &s.read(&x).unwrap(), &b);
+            assert!(real <= tolerance * 1.1, "{case}, {n}: {end:?}, but {real}");
+        }
+    }
+}
+
+#[test]
+fn solves_with_multigrid_f32() {
+    solves_with_multigrid::<f32>(1e-4);
+}
+
+#[test]
+fn solves_with_multigrid_f64() {
+    solves_with_multigrid::<f64>(1e-10);
+}
+
+/// Systems without a grid, and with parts that multigrid has to leave alone.
+#[test]
+fn multigrid_takes_any_shape() {
+    let s = stream();
+    let mut random = Random(8);
+    let n = 20_000;
+    // A network, where each node has links to some others, most of them nearby. One of them
+    // is linked to many.
+    let mut network: Triplets<f64> = Vec::new();
+    for i in 1..n {
+        for far in [i.min(50), i.min(50), i] {
+            let j = if i % 40 == 0 {
+                0
+            } else {
+                i - 1 - random.below(far)
+            };
+            if i != j {
+                let v = 1.5 + random.value::<f64>();
+                network.extend([(i, i, v), (j, j, v), (i, j, -v), (j, i, -v)]);
+            }
+        }
+    }
+    network.extend((0..n).map(|i| (i, i, 1e-3)));
+    let diagonal: Triplets<f64> = (0..n).map(|i| (i, i, 1.0 + (i % 7) as f64)).collect();
+    // Some rows are only linked to others by very little.
+    let mut apart = heat::<f64>(20, false);
+    apart.extend((8000..n).flat_map(|i| [(i, i, 3.0), (i, i - 8000, -1e-9), (i - 8000, i, -1e-9)]));
+    let one = vec![(0, 0, 4.0)];
+    let cases = [(n, network), (n, diagonal), (n, apart), (1, one)];
+    for (case, (n, a)) in cases.into_iter().enumerate() {
+        let b = random.vector::<f64>(n);
+        // Extreme values must not matter, although multigrid uses `f32`.
+        for (of_a, of_b) in [(1.0, 1.0), (1e-90, 1e60), (1e70, 1e-80)] {
+            let a: Triplets<f64> = a.iter().map(|&(r, c, v)| (r, c, v * of_a)).collect();
+            let b: Vec<f64> = b.iter().map(|v| v * of_b).collect();
+            let mut m = Sparse::from_triplets(&s, n, n, &a).unwrap();
+            m.multigrid().unwrap();
+            let gb = Buffer::from_slice(&s, &b).unwrap();
+            for solver in [conjugate_gradient, bicgstab] as [Solver<f64>; 2] {
+                let mut x = Buffer::zeroed(&s, n).unwrap();
+                let end = solver(&mut m, &gb, &mut x, 1e-9, 60).unwrap();
+                assert!(end.converged, "{case}, {of_a:e}, {of_b:e}: {end:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multigrid_can_fail() {
+    let s = stream();
+    let fails = |cols, a: &[(usize, usize, f64)], part: &str| {
+        let mut m = Sparse::from_triplets(&s, 2, cols, a).unwrap();
+        match m.multigrid() {
+            Err(Error::InvalidSystem(why)) => assert!(why.contains(part), "{why}"),
+            r => panic!("expected an error about {part:?}, got {r:?}"),
+        }
+    };
+    fails(3, &[(0, 0, 1.0)], "2x3");
+    fails(2, &[(0, 0, 1.0), (1, 1, -1.0)], "positive");
+    fails(2, &[(0, 0, 1.0), (0, 1, 1.0)], "positive");
+    fails(2, &[(0, 0, 1.0), (1, 1, 1.0), (0, 1, f64::NAN)], "finite");
+
+    // Only positive for some directions, which the solver has to notice.
+    let mut m = Sparse::from_triplets(
+        &s,
+        2,
+        2,
+        &[(0, 0, 1.0), (0, 1, 3.0), (1, 0, 3.0), (1, 1, 1.0)],
+    )
+    .unwrap();
+    m.multigrid().unwrap();
+    let b = Buffer::from_slice(&s, &[1.0, -1.0]).unwrap();
+    let mut x = Buffer::zeroed(&s, 2).unwrap();
+    let end = conjugate_gradient(&mut m, &b, &mut x, 1e-9, 50);
+    assert!(
+        !matches!(end, Ok(Solved { converged: true, residual, .. }) if residual > 1e-9),
+        "{end:?}"
+    );
+}

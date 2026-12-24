@@ -302,3 +302,59 @@ extern "C" __global__ void direction_lu(const State* s, T* p, const T* z, unsign
     T beta = s->beta;
     FOR_MY_ELEMENTS(i) p[i] = z[i] + beta * p[i];
 }
+
+// Multigrid, all in float, which is enough to improve a solution and twice as fast. The
+// matrices are stored like the factors above, with rows in their original order.
+
+#define MATRIX const unsigned *starts, const int *lengths, const int *columns, const float *values, unsigned stride
+#define MY_ROW(i)                                                                             \
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;                                       \
+    if (i >= n) return
+
+__device__ float row_times(MATRIX, unsigned i, const float* x) {
+    float v = 0;
+    size_t k = starts[i];
+    for (int left = lengths[i]; left > 0; left--, k += stride) v += values[k] * x[columns[k]];
+    return v;
+}
+
+// b = r * factor, which avoids extreme values
+extern "C" __global__ void enter(float* b, const T* r, double factor, unsigned n) {
+    MY_ROW(i);
+    b[i] = r[i] * factor;
+}
+
+extern "C" __global__ void leave(T* z, const float* x, unsigned n) {
+    MY_ROW(i);
+    z[i] = x[i];
+}
+
+// Smoothing, starting from 0.
+extern "C" __global__ void first_smooth(float* x, const float* b, const float* weights, unsigned n) {
+    MY_ROW(i);
+    x[i] = weights[i] * b[i];
+}
+
+// y = x + weights * (b - A * x)
+extern "C" __global__ void smooth(float* y, const float* x, const float* b, const float* weights, MATRIX, unsigned n) {
+    MY_ROW(i);
+    y[i] = x[i] + weights[i] * (b[i] - row_times(starts, lengths, columns, values, stride, i, x));
+}
+
+// y = b - A * x
+extern "C" __global__ void remaining(float* y, const float* x, const float* b, MATRIX, unsigned n) {
+    MY_ROW(i);
+    y[i] = b[i] - row_times(starts, lengths, columns, values, stride, i, x);
+}
+
+// y = A * x
+extern "C" __global__ void times(float* y, const float* x, MATRIX, unsigned n) {
+    MY_ROW(i);
+    y[i] = row_times(starts, lengths, columns, values, stride, i, x);
+}
+
+// y += A * x
+extern "C" __global__ void add_times(float* y, const float* x, MATRIX, unsigned n) {
+    MY_ROW(i);
+    y[i] += row_times(starts, lengths, columns, values, stride, i, x);
+}
