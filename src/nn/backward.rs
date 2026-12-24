@@ -482,7 +482,53 @@ impl Nn<'_> {
         self.uses(&[scale.memory, dy.memory, x.memory])?;
         self.uses(&grads.memory())?;
         let one_group = [rows, features, 1, features, 1];
-        let stats = self.norm_backward(scale.ptr, epsilon, dy.ptr, x.ptr, &grads.x, one_group)?;
+        let (dy, x) = (dy.ptr, x.ptr);
+        let stats = self.norm_backward(scale.ptr, epsilon, dy, x, &grads.x, one_group, true)?;
+        self.feature_grads(
+            &grads.scale,
+            Some(&grads.bias),
+            dy,
+            x,
+            stats,
+            [rows, features],
+        )
+    }
+
+    /// Gradients of [`rms_norm`](Self::rms_norm), for `x` and `scale`. Use the same
+    /// `epsilon`.
+    pub fn rms_norm_backward<T: Element>(
+        &mut self,
+        scale: TensorRef<'_, T>,
+        epsilon: f32,
+        dy: TensorRef<'_, T>,
+        x: TensorRef<'_, T>,
+        dx: TensorMut<'_, T>,
+        dscale: TensorMut<'_, T>,
+    ) -> Result<()> {
+        let (rows, features) = layer_norm_sizes(scale.shape(), x.shape())?;
+        same("rms_norm_backward dy", dy.shape(), x.shape())?;
+        same("rms_norm_backward dx", dx.shape(), x.shape())?;
+        same("rms_norm_backward dscale", dscale.shape(), scale.shape())?;
+        positive("rms_norm_backward", epsilon)?;
+        self.uses(&[scale.memory, dy.memory, x.memory, dx.memory, dscale.memory])?;
+        let one_group = [rows, features, 1, features, 1];
+        let (dy, x) = (dy.ptr, x.ptr);
+        let stats = self.norm_backward(scale.ptr, epsilon, dy, x, &dx, one_group, false)?;
+        self.feature_grads(&dscale, None, dy, x, stats, [rows, features])
+    }
+
+    /// Sums `dy` of shape `[rows, features]` for each feature into `bias`, if given,
+    /// and `dy` times the normalized `x` into `scale`. The caller must have checked
+    /// all shapes.
+    fn feature_grads<T: Element>(
+        &mut self,
+        scale: &TensorMut<'_, T>,
+        bias: Option<&TensorMut<'_, T>>,
+        dy: *const T,
+        x: *const T,
+        stats: *mut c_void,
+        [rows, features]: [usize; 2],
+    ) -> Result<()> {
         let kernel = self.kernels::<T>()?.feature_grads;
         // SAFETY: the arguments match the kernel in `nn.hip`. It reads
         // `rows * features` elements of `dy` and `x` and two of `stats` per row,
@@ -492,10 +538,10 @@ impl Nn<'_> {
                 &kernel,
                 Grid::new(features.div_ceil(16) as u32, 256),
                 (
-                    grads.scale.ptr as u64,
-                    grads.bias.ptr as u64,
-                    dy.ptr as u64,
-                    x.ptr as u64,
+                    scale.ptr as u64,
+                    bias.map_or(0, |b| b.ptr as u64),
+                    dy as u64,
+                    x as u64,
                     stats as u64,
                     rows as u32,
                     features as u32,
@@ -524,7 +570,7 @@ impl Nn<'_> {
         self.uses(&grads.memory())?;
         let per_group = channels / groups;
         let sizes = [n * groups, per_group * size, groups, per_group, size];
-        let stats = self.norm_backward(scale.ptr, epsilon, dy.ptr, x.ptr, &grads.x, sizes)?;
+        let stats = self.norm_backward(scale.ptr, epsilon, dy.ptr, x.ptr, &grads.x, sizes, true)?;
         let for_scale = Some((&grads.scale, x.ptr, stats, per_group));
         self.channel_grads(for_scale, &grads.bias, dy.ptr, n, channels, size)
     }
@@ -533,7 +579,9 @@ impl Nn<'_> {
     /// each row. The caller must have checked all shapes.
     ///
     /// Elements that share a mean form a row. Row `r` uses the parameters from
-    /// `r % groups * per_row`, each for `size` elements.
+    /// `r % groups * per_row`, each for `size` elements. If not `centered`, the mean
+    /// is taken to be 0.
+    #[allow(clippy::too_many_arguments)]
     fn norm_backward<T: Element>(
         &mut self,
         scale: *const T,
@@ -542,6 +590,7 @@ impl Nn<'_> {
         x: *const T,
         dx: &TensorMut<'_, T>,
         [rows, len, groups, per_row, size]: [usize; 5],
+        centered: bool,
     ) -> Result<*mut c_void> {
         let kernel = self.kernels::<T>()?.norm_backward;
         let stats = self.workspace(rows * 2 * size_of::<f32>())?;
@@ -565,6 +614,7 @@ impl Nn<'_> {
                     per_row as u32,
                     size as u32,
                     epsilon,
+                    u32::from(centered),
                 ),
             )?;
         }

@@ -21,17 +21,68 @@ impl Nn<'_> {
     /// Adds `x` to `y`, for example for residual connections or to accumulate
     /// gradients.
     pub fn add<T: Element>(&mut self, x: TensorRef<'_, T>, y: TensorMut<'_, T>) -> Result<()> {
-        same("add y", y.shape(), x.shape())?;
-        self.uses(&[x.memory, y.memory])?;
         let kernel = self.kernels::<T>()?.add;
+        self.combine("add y", &kernel, x, y)
+    }
+
+    /// Multiplies `y` by `x`, element by element, for example for gates. The gradient
+    /// for one factor is the one for the product times the other factor.
+    pub fn mul<T: Element>(&mut self, x: TensorRef<'_, T>, y: TensorMut<'_, T>) -> Result<()> {
+        let kernel = self.kernels::<T>()?.mul;
+        self.combine("mul y", &kernel, x, y)
+    }
+
+    /// `kernel` is `add` or `mul`.
+    fn combine<T: Element>(
+        &mut self,
+        what: &str,
+        kernel: &Kernel,
+        x: TensorRef<'_, T>,
+        y: TensorMut<'_, T>,
+    ) -> Result<()> {
+        same(what, y.shape(), x.shape())?;
+        self.uses(&[x.memory, y.memory])?;
         let count = x.shape.count();
-        // SAFETY: the arguments match the kernel in `nn.hip`, which stays within
+        // SAFETY: the arguments match the kernels in `nn.hip`, which stay within
         // `count` elements of each tensor.
         unsafe {
             self.stream.launch(
-                &kernel,
+                kernel,
                 elementwise::<T>(count),
                 (y.ptr as u64, x.ptr as u64, count as u32),
+            )
+        }
+    }
+
+    /// RMS norm, as in Llama: `y = scale * x / sqrt(mean(x * x) + epsilon)`.
+    ///
+    /// Like [`layer_norm`](Self::layer_norm), it works over the last dimensions of
+    /// `x`, which `scale` has the shape of.
+    pub fn rms_norm<T: Element>(
+        &mut self,
+        scale: TensorRef<'_, T>,
+        epsilon: f32,
+        x: TensorRef<'_, T>,
+        y: TensorMut<'_, T>,
+    ) -> Result<()> {
+        let (_, features) = layer_norm_sizes(scale.shape(), x.shape())?;
+        same("rms_norm y", y.shape(), x.shape())?;
+        positive("rms_norm", epsilon)?;
+        self.uses(&[scale.memory, x.memory, y.memory])?;
+        let kernel = self.kernels::<T>()?.rms_norm;
+        // SAFETY: the arguments match the kernel in `nn.hip`. Each block stays
+        // within its row of `features` elements, and reads as many of `scale`.
+        unsafe {
+            self.stream.launch(
+                &kernel,
+                rows(x.shape.count(), features),
+                (
+                    y.ptr as u64,
+                    x.ptr as u64,
+                    scale.ptr as u64,
+                    features as u32,
+                    epsilon,
+                ),
             )
         }
     }

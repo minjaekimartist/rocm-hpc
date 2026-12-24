@@ -1221,6 +1221,89 @@ mod backward {
         }
     }
 
+    /// Forward as well, which only the gradients would not check for a wrong scale.
+    fn rms_norms<T: Num>() {
+        let s = stream();
+        let mut nn = Nn::new(&s).unwrap();
+        for (shape, inner) in [
+            (&[2, 5, 24][..], &[24][..]),
+            (&[40, 7], &[7]),
+            (&[2, 3, 4, 5], &[4, 5]),
+            (&[1, 300], &[300]),
+            (&[6, 1], &[1]),
+        ] {
+            let (len, features) = (
+                shape.iter().product::<usize>(),
+                inner.iter().product::<usize>(),
+            );
+            let norm = |x: &[f64], scale: &[f64]| -> Vec<f64> {
+                let row = |x: &[f64]| {
+                    let mean = x.iter().map(|x| x * x).sum::<f64>() / features as f64;
+                    let y = x
+                        .iter()
+                        .zip(scale)
+                        .map(|(x, s)| x * s / (mean + 1e-3).sqrt());
+                    y.collect::<Vec<_>>()
+                };
+                x.chunks(features).flat_map(row).collect()
+            };
+            // Not around 0, so that subtracting a mean would show.
+            let x: Vec<T> = data::<T>(len, 1)
+                .iter()
+                .map(|x| T::new(x.get() + 0.5))
+                .collect();
+            let scale = data::<T>(features, 2);
+            let dy = scaled::<T>(len, 3, 1.0 / ((len / features) as f64).sqrt());
+            let [ex, es, ey] = [&x, &scale, &dy].map(|v| f64s(v));
+            let [gx, gs, gy] = [&x, &scale, &dy].map(|v| Buffer::from_slice(&s, v).unwrap());
+            let mut y = room::<T>(&s, len);
+            nn.rms_norm(
+                TensorRef::new(&gs, inner).unwrap(),
+                1e-3,
+                TensorRef::new(&gx, shape).unwrap(),
+                TensorMut::new(&mut y, shape).unwrap(),
+            )
+            .unwrap();
+            let what = format!("rms_norm {shape:?}");
+            verify(&s, &what, &y, &norm(&ex, &es), 2.0 * T::EPS);
+
+            let (mut dx, mut ds) = (room::<T>(&s, len), room::<T>(&s, features));
+            nn.rms_norm_backward(
+                TensorRef::new(&gs, inner).unwrap(),
+                1e-3,
+                TensorRef::new(&gy, shape).unwrap(),
+                TensorRef::new(&gx, shape).unwrap(),
+                TensorMut::new(&mut dx, shape).unwrap(),
+                TensorMut::new(&mut ds, inner).unwrap(),
+            )
+            .unwrap();
+            let for_x = numeric(&ex, &ey, |x| norm(x, &es));
+            let for_scale = numeric(&es, &ey, |s| norm(&ex, s));
+            verify(&s, &format!("{what} dx"), &dx, &for_x, 2.0 * T::EPS);
+            verify(&s, &format!("{what} dscale"), &ds, &for_scale, 2.0 * T::EPS);
+        }
+    }
+
+    fn products<T: Num>() {
+        let s = stream();
+        let mut nn = Nn::new(&s).unwrap();
+        for n in [1, 7, 1000] {
+            let (a, b) = (data::<T>(n, 1), data::<T>(n, 2));
+            let x = Buffer::from_slice(&s, &a).unwrap();
+            let mut y = room::<T>(&s, n);
+            let mut all = s.read(&y).unwrap();
+            all[..n].copy_from_slice(&b);
+            s.write(&all, &mut y).unwrap();
+            nn.mul(
+                TensorRef::new(&x, &[n]).unwrap(),
+                TensorMut::new(&mut y, &[n]).unwrap(),
+            )
+            .unwrap();
+            let e: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a.get() * b.get()).collect();
+            verify(&s, &format!("mul {n}"), &y, &e, T::EPS);
+        }
+    }
+
     fn group_norms<T: Num>() {
         let s = stream();
         let mut nn = Nn::new(&s).unwrap();
@@ -1350,6 +1433,8 @@ mod backward {
         pool2d: pools f32 f16 bf16;
         softmax: softmaxes f32 f16;
         batch_norm: batch_norms f32 f16 bf16;
+        rms_norm: rms_norms f32 f16 bf16;
+        mul: products f32 f16 bf16;
         layer_norm: layer_norms f32 f16 bf16;
         group_norm: group_norms f32 f16 bf16;
     }
@@ -2077,6 +2162,38 @@ mod backward {
         resume: resumes f32 f16 bf16;
     }
 
+    /// As other tools write them: with shapes, and in half precision.
+    #[test]
+    fn reads_files_of_other_tools() {
+        let header = concat!(
+            r#"{"a":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,12]},"#,
+            r#""b":{"dtype":"F16","shape":[2],"data_offsets":[12,16]},"#,
+            r#""c":{"dtype":"F32","shape":[1,1],"data_offsets":[16,20]}}"#
+        );
+        let a = [1.0, -2.0, 0.5, 3.0, 1e30, -0.0].map(bf16::from_f32);
+        let b = [0.25, -65504.0].map(f16::from_f32);
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.bytes());
+        bytes.extend(a.iter().flat_map(|x| x.to_le_bytes()));
+        bytes.extend(b.iter().flat_map(|x| x.to_le_bytes()));
+        bytes.extend(7.5f32.to_le_bytes());
+        let file = Temp::new("other-tools");
+        std::fs::write(&file.0, bytes).unwrap();
+        let mut c = Checkpoint::read(&file.0).unwrap();
+        assert_eq!(c.values("a").unwrap(), a.map(bf16::to_f32));
+        assert_eq!(c.values("b").unwrap(), [0.25, -65504.0]);
+        assert_eq!(c.values("c").unwrap(), [7.5]);
+        assert_eq!(c.shape("a").unwrap(), [2, 3]);
+        assert_eq!(c.shape("b").unwrap(), [2]);
+        assert_eq!(c.shape("c").unwrap(), [1, 1]);
+        assert!(c.shape("d").is_err());
+        // They keep their shapes.
+        c.insert("d", vec![1.0; 4]).unwrap();
+        assert_eq!(c.shape("d").unwrap(), [4]);
+        c.write(&file.0).unwrap();
+        assert_eq!(Checkpoint::read(&file.0).unwrap(), c);
+    }
+
     #[test]
     fn checkpoint_misuse_is_an_error() {
         fn fails<R: std::fmt::Debug>(r: hpc::Result<R>) {
@@ -2273,6 +2390,34 @@ mod backward {
         }
         invalid(nn.layer_norm_backward(t(&[8]), 1e-5, x, x, grads!(4)));
         invalid(nn.layer_norm_backward(t(&[8]), 0.0, x, x, grads!(8)));
+        {
+            let (mut a, mut b) = (room::<f32>(&s, 256), room::<f32>(&s, 8));
+            let small = &[4, 2][..];
+            macro_rules! rms {
+                ($scale:expr, $eps:expr, $dx:expr, $ds:expr) => {{
+                    let y = TensorMut::new(&mut a, $dx).unwrap();
+                    invalid(nn.rms_norm_backward(
+                        t($scale),
+                        $eps,
+                        x,
+                        x,
+                        y,
+                        TensorMut::new(&mut b, $ds).unwrap(),
+                    ));
+                }};
+            }
+            let dims = x.shape();
+            rms!(&[8], 0.0, dims, &[8]);
+            rms!(&[8], 1e-5, small, &[8]);
+            rms!(&[8], 1e-5, dims, &[4]);
+            rms!(&[3], 1e-5, dims, &[3]);
+            let y = TensorMut::new(&mut a, small).unwrap();
+            invalid(nn.rms_norm(t(&[8]), 1e-5, x, y));
+            let y = TensorMut::new(&mut a, dims).unwrap();
+            invalid(nn.rms_norm(t(&[8]), -1.0, x, y));
+            let y = TensorMut::new(&mut a, small).unwrap();
+            invalid(nn.mul(x, y));
+        }
         invalid(nn.group_norm_backward(2, t(&[4]), 1e-5, y, x, grads!(4)));
         invalid(nn.group_norm_backward(3, t(&[4]), 1e-5, x, x, grads!(4)));
         invalid(nn.batch_norm_backward(&a, 1e-5, x, x, grads!(4)));

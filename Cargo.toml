@@ -15,6 +15,11 @@ half = { version = "2", features = ["bytemuck"], optional = true }
 safetensors = { version = "0.8", optional = true }
 rocm-sys = { path = "crates/rocm-sys", features = ["hiprtc"] }
 
+# For the examples.
+[dev-dependencies]
+serde_json = "1"
+tokenizers = { version = "1", default-features = false, features = ["bpe", "convert"] }
+
 [package.metadata.docs.rs]
 all-features = true
 
@@ -25,4 +30,10 @@ members = ["crates/rocm-sys", "crates/rocm-bindgen"]
 name = "transformer"
 required-features = ["rocblas", "miopen"]
 # It has tests of its own, for the gradients of the whole model.
+test = true
+
+[[example]]
+name = "llama"
+required-features = ["rocblas", "miopen"]
+# Compares it with the results of another implementation.
 test = true

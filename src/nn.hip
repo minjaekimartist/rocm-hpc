@@ -161,10 +161,11 @@ __device__ float row_max(float* shared, const T* x, unsigned len) {
 
 // One block per row of `len` elements that share a mean. See `norm_backward` in
 // backward.rs. With z = (x - mean) * r and g = dy * scale, the gradient is
-// r * (g - mean(g) - z * mean(g * z)).
+// r * (g - mean(g) - z * mean(g * z)). RMS norm is not `centered`, so both means
+// other than the last are 0.
 extern "C" __global__ void norm_backward(T* dx, float* stats, const T* dy, const T* x, const T* scale,
                                          unsigned len, unsigned groups, unsigned per_row, unsigned size,
-                                         float epsilon) {
+                                         float epsilon, unsigned centered) {
     __shared__ float shared[256];
     unsigned row = blockIdx.x, t = threadIdx.x, step = blockDim.x;
     dx += (size_t)row * len;
@@ -174,7 +175,7 @@ extern "C" __global__ void norm_backward(T* dx, float* stats, const T* dy, const
 
     float a = 0, b = 0;
     for (unsigned i = t; i < len; i += step) a += load(x[i]);
-    float mean = block_sum(shared, a) / len;
+    float mean = centered ? block_sum(shared, a) / len : 0;
     a = 0;
     for (unsigned i = t; i < len; i += step) {
         float d = load(x[i]) - mean;
@@ -191,7 +192,7 @@ extern "C" __global__ void norm_backward(T* dx, float* stats, const T* dy, const
         a += g;
         b += g * (load(x[i]) - mean) * r;
     }
-    float mean_g = block_sum(shared, a) / len, mean_gz = block_sum(shared, b) / len;
+    float mean_g = centered ? block_sum(shared, a) / len : 0, mean_gz = block_sum(shared, b) / len;
     for (unsigned i = t; i < len; i += step) {
         float g = load(dy[i]) * load(scale[i / size]);
         dx[i] = store(r * (g - mean_g - (load(x[i]) - mean) * r * mean_gz));
@@ -224,6 +225,7 @@ extern "C" __global__ void channel_grads(T* dscale, T* dbias, const T* dy, const
 
 // Parameter gradients for tensors of shape [rows, features]. A block of 256 takes
 // 16 neighbouring features, which share cache lines, times 16 parts of the rows.
+// `dbias` can be null.
 extern "C" __global__ void feature_grads(T* dscale, T* dbias, const T* dy, const T* x, const float* stats,
                                          unsigned rows, unsigned features) {
     __shared__ float as[256], bs[256];
@@ -246,8 +248,20 @@ extern "C" __global__ void feature_grads(T* dscale, T* dbias, const T* dy, const
             b += bs[k];
         }
         dscale[f] = store(a);
-        dbias[f] = store(b);
+        if (dbias) dbias[f] = store(b);
     }
+}
+
+// One block per row of `len` elements.
+extern "C" __global__ void rms_norm(T* y, const T* x, const T* scale, unsigned len, float epsilon) {
+    __shared__ float shared[256];
+    unsigned t = threadIdx.x, step = blockDim.x;
+    x += (size_t)blockIdx.x * len;
+    y += (size_t)blockIdx.x * len;
+    float sum = 0;
+    for (unsigned i = t; i < len; i += step) sum += load(x[i]) * load(x[i]);
+    float r = 1 / sqrtf(block_sum(shared, sum) / len + epsilon);
+    for (unsigned i = t; i < len; i += step) y[i] = store(load(x[i]) * r * load(scale[i]));
 }
 
 // The mean loss in three steps. `losses` has one value per row, then the number
@@ -373,6 +387,10 @@ __device__ void masked_softmax(float* shared, T* y, const T* x, unsigned len, un
     for (unsigned i = t; i < used; i += step) sum += expf(load(x[i]) - top);
     sum = block_sum(shared, sum);
     for (unsigned i = t; i < len; i += step) y[i] = store(i < used ? expf(load(x[i]) - top) / sum : 0);
+}
+
+extern "C" __global__ void mul(T* y, const T* x, unsigned n) {
+    map(y, x, y, n, [=] __device__(unsigned, float x, float y) { return x * y; });
 }
 
 // One block per row. If `causal` is not 0, it is the number of rows in each matrix.

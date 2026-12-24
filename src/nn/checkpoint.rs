@@ -16,6 +16,9 @@ use std::{
 /// which most machine learning tools can read. Values are always in full
 /// precision, so a [`Param`] of one type can be loaded into one of another.
 ///
+/// Published models in this format work as well. See
+/// [`values`](Self::values) and [`shape`](Self::shape).
+///
 /// ```no_run
 /// # use hpc::{*, nn::*};
 /// # fn f(s: &Stream, w: &mut Param<bf16>, step: usize) -> Result<()> {
@@ -33,6 +36,8 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Checkpoint {
     values: BTreeMap<String, Vec<f32>>,
+    /// For the names that have one other than the number of values.
+    shapes: BTreeMap<String, Vec<usize>>,
     /// How many steps Adam has done, by the name of the parameter.
     steps: BTreeMap<String, i32>,
     settings: HashMap<String, String>,
@@ -132,6 +137,14 @@ impl Checkpoint {
         }
     }
 
+    /// The shape in the file, in row-major order. Values that did not come from a
+    /// file of another tool have one dimension.
+    pub fn shape(&self, name: &str) -> Result<Vec<usize>> {
+        let values = self.values(name)?;
+        let shape = self.shapes.get(name).cloned();
+        Ok(shape.unwrap_or_else(|| vec![values.len()]))
+    }
+
     /// Stores a setting as text, such as the number of steps so far. Replaces the
     /// previous one.
     pub fn set(&mut self, key: &str, value: impl Display) {
@@ -154,7 +167,7 @@ impl Checkpoint {
         let error = |e: &dyn Display| Error::Checkpoint(format!("{}: {e}", path.display()));
         let mut tensors = Vec::new();
         for (name, v) in &self.values {
-            let view = TensorView::new(Dtype::F32, vec![v.len()], bytemuck::cast_slice(v));
+            let view = TensorView::new(Dtype::F32, self.shape(name)?, bytemuck::cast_slice(v));
             tensors.push((name.clone(), view.map_err(|e| error(&e))?));
         }
         for (name, steps) in &self.steps {
@@ -178,7 +191,8 @@ impl Checkpoint {
             })
     }
 
-    /// Reads a file that [`write`](Self::write) made.
+    /// Reads a file that [`write`](Self::write) or another tool made. Values can be
+    /// `f32`, `f16` or `bf16`.
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let error = |e: &dyn Display| Error::Checkpoint(format!("{}: {e}", path.display()));
@@ -192,11 +206,10 @@ impl Checkpoint {
         for (name, tensor) in file.iter() {
             // The data may not be aligned.
             let data = tensor.data();
-            match (tensor.dtype(), name.strip_suffix(STEPS)) {
-                (Dtype::F32, _) => {
-                    let values = bytemuck::pod_collect_to_vec(data);
-                    checkpoint.values.insert(name.into(), values);
-                }
+            let values = match (tensor.dtype(), name.strip_suffix(STEPS)) {
+                (Dtype::F32, _) => bytemuck::pod_collect_to_vec(data),
+                (Dtype::F16, _) => widen::<f16>(data),
+                (Dtype::BF16, _) => widen::<bf16>(data),
                 (Dtype::I32, Some(param)) if data.len() == 4 => {
                     let steps = bytemuck::pod_read_unaligned(data);
                     // Adam divides by zero if there were none.
@@ -204,12 +217,23 @@ impl Checkpoint {
                         return Err(error(&format!("`{name}` is {steps}")));
                     }
                     checkpoint.steps.insert(param.into(), steps);
+                    continue;
                 }
                 (ty, _) => return Err(error(&format!("`{name}` has unexpected type {ty:?}"))),
+            };
+            if tensor.shape() != [values.len()] {
+                let shape = tensor.shape().to_vec();
+                checkpoint.shapes.insert(name.into(), shape);
             }
+            checkpoint.values.insert(name.into(), values);
         }
         Ok(checkpoint)
     }
+}
+
+fn widen<T: Element>(data: &[u8]) -> Vec<f32> {
+    let values: Vec<T> = bytemuck::pod_collect_to_vec(data);
+    values.into_iter().map(T::to_f32).collect()
 }
 
 fn fail<R>(reason: String) -> Result<R> {
