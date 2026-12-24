@@ -576,6 +576,9 @@ pub(super) mod sealed {
         geqrf(m: i32, n: i32, a: *mut Self, lda: i32, tau: *mut Self)
             = rs::rocsolver_sgeqrf, rs::rocsolver_dgeqrf, rs::rocsolver_cgeqrf,
               rs::rocsolver_zgeqrf;
+        larfg(n: i32, alpha: *mut Self, x: *mut Self, dx: i32, tau: *mut Self)
+            = rs::rocsolver_slarfg, rs::rocsolver_dlarfg, rs::rocsolver_clarfg,
+              rs::rocsolver_zlarfg;
         orgqr(m: i32, n: i32, k: i32, a: *mut Self, lda: i32, tau: *mut Self)
             = rs::rocsolver_sorgqr, rs::rocsolver_dorgqr, rs::rocsolver_cungqr,
               rs::rocsolver_zungqr;

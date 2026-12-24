@@ -37,10 +37,16 @@ use crate::{
 mod batch;
 mod cholesky;
 mod condition;
+mod general;
 mod lu;
 mod noise;
+// Negated comparisons are true for NaN.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+mod schur;
 mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
+pub(crate) use general::Kernels as GeneralKernels;
+pub use general::general_eigenvalues;
 pub(crate) use lu::Kernels as LuKernels;
 use svd::sealed::Number;
 pub use svd::{Svd, singular_values};
@@ -53,6 +59,7 @@ pub trait Field:
     + batch::sealed::Batched
     + svd::sealed::Orthogonal
     + svd::sealed::Number
+    + general::sealed::General
 {
 }
 impl Field for f32 {}
@@ -338,7 +345,8 @@ pub fn least_squares<T: Field>(
 /// The eigenvalues of a symmetric matrix, in ascending order. A complex matrix has to be
 /// Hermitian: equal to its conjugate transpose. They are then still real numbers. This waits for the GPU.
 ///
-/// Only uses the diagonal and what is below it. Overwrites all of `a`.
+/// Only uses the diagonal and what is below it. Overwrites all of `a`. For other matrices, use
+/// [`general_eigenvalues`].
 pub fn eigenvalues<T: Field>(blas: &mut Blas<'_>, a: MatMut<'_, T>) -> Result<Buffer<T::Real>> {
     let none = rocblas_evect::rocblas_evect_none;
     eigen("eigenvalues", blas, none, a)

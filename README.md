@@ -48,7 +48,7 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 |---|---|---|
 | always | `hpc` | Devices, buffers, streams, events, a memory pool, pinned host memory with background copies, kernels compiled at runtime |
 | `rocblas` | `hpc::blas` | Matrix products in `f64`, `f32`, `f16`, `bf16` and complex numbers, also batched, and a search for the fastest kernel; dot products, norms, sums, matrix-vector products and triangular systems in `f64`, `f32` and complex numbers |
-| `rocsolver` | `hpc::solver` | Linear systems, also many small ones at once, least squares, condition numbers, symmetric eigenvalues and singular values (SVD) in `f64`, `f32` and complex numbers. Includes `rocblas` |
+| `rocsolver` | `hpc::solver` | Linear systems, also many small ones at once, least squares, condition numbers, eigenvalues (also of non-symmetric matrices) and singular values (SVD) in `f64`, `f32` and complex numbers. Includes `rocblas` |
 | `hipfft` | `hpc::fft` | Fourier transforms of complex and real numbers in 1 to 3 dimensions, also batched, in `f64` and `f32` |
 | `hipsparse` | `hpc::sparse` | Products of sparse matrices and vectors, and solvers for symmetric (conjugate gradients) and other systems (BiCGSTAB), optionally with multigrid or incomplete LU; values can change in place, in `f64`, `f32` and complex numbers. With `rocsolver`, also the lowest eigenvalues of large matrices |
 | `hiprand` | `hpc::random` | Uniform, normal and Poisson random numbers, in `f64`, `f32` or `u32` |

@@ -380,6 +380,8 @@ pub struct Blas<'s> {
     /// Kernels of [`solver`](crate::solver), by the type of elements.
     #[cfg(feature = "rocsolver")]
     pub(crate) lu: Vec<(u32, crate::solver::LuKernels)>,
+    #[cfg(feature = "rocsolver")]
+    pub(crate) general: Vec<(u32, crate::solver::GeneralKernels)>,
 }
 
 /// Everything that rocBLAS chooses a kernel by.
@@ -492,6 +494,8 @@ impl<'s> Blas<'s> {
                     space: pieces::Workspace::default(),
                     #[cfg(feature = "rocsolver")]
                     lu: Vec::new(),
+                    #[cfg(feature = "rocsolver")]
+                    general: Vec::new(),
                 };
                 check_blas(
                     "rocblas_set_stream",
