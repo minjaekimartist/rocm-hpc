@@ -412,12 +412,12 @@ fn safe<T>() -> usize {
 
 /// Queues solving `op(a) * y = x` for one vector, in place of `x`.
 ///
-/// `rocblas_trsv` of ROCm 7.1 multiplies elements of the diagonal with each other, from 328 rows
-/// on, or 168 for `Complex<f64>`. If they are far from 1, that is too large or too small for the
-/// type, and the result is infinite or just wrong: beyond 1e19 or 1e-19 in `f32`, and 1e154 or
-/// 1e-154 in `f64`. `rocblas_trsm` uses it for a single column. So unless the diagonal is known to
-/// be `ordinary`, this only solves with small triangles, and multiplies with the rest. That
-/// takes longer.
+/// `rocblas_trsv` of ROCm 7.1 multiplies elements of the diagonal with each other, after five
+/// blocks of 64 rows, or 32 for `Complex<f64>`. If they are far from 1, that is too large or too
+/// small for the type, and the result is infinite or just wrong: beyond 1e19 or 1e-19 in `f32`, and
+/// 1e154 or 1e-154 in `f64`. `rocblas_trsm` uses it for a single column. So unless the diagonal is
+/// known to be `ordinary`, this only solves with small triangles, and multiplies with the rest.
+/// That takes longer. `bugs/rocblas-trsv` has the details, and a program that shows it.
 ///
 /// # Safety
 /// As for `rocblas_trsv`.
