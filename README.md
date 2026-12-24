@@ -1,4 +1,4 @@
-# hpc
+# rocm-hpc
 
 Rust library for computing on AMD GPUs, for HPC and machine learning. It has safe types
 for GPU memory and streams, runs your own kernels, and covers dense and sparse linear
@@ -38,12 +38,14 @@ fn main() -> hpc::Result<()> {
   runs in lockstep. AMD's libraries do not support all of these equally well.
 - Rust 1.88 or newer. The examples and tests use other crates that need at least 1.90.
 
-The crate is not on crates.io. Use it from a copy of this repository:
+In `Cargo.toml`, with the [features](#what-is-in-it) you need:
 
 ```toml
 [dependencies]
-hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
+rocm-hpc = { version = "0.1", features = ["rocblas", "miopen"] }
 ```
+
+In code, the crate is called `hpc`.
 
 ## What is in it
 
@@ -59,7 +61,7 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 | both | `hpc::nn` | Attention with rotary positions, shared key and value heads, and a cache for writing text |
 
 All of ROCm's functions are also available without safe wrappers: `hpc::sys` has those of
-the enabled features, and [`crates/rocm-sys`](crates/rocm-sys) has 17 libraries, including
+the enabled features, and [`crates/rocm-sys`](crates/rocm-sys) (`rocm-hpc-sys` on crates.io) has 17 libraries, including
 hipTensor and RCCL.
 
 To read the full documentation:

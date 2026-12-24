@@ -1,5 +1,5 @@
 //! Calls into every library of `full` on a real GPU.
-//! Run with `cargo test -p rocm-sys --features full`.
+//! Run with `cargo test -p rocm-hpc-sys --features full`.
 #![cfg(feature = "full")]
 
 use rocm_sys::hip::*;

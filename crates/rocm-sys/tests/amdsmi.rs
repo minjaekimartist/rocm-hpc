@@ -1,5 +1,5 @@
 //! Separate from `smoke.rs` because amdsmi must not share a process with rccl.
-//! Run with `cargo test -p rocm-sys --features amdsmi --test amdsmi`.
+//! Run with `cargo test -p rocm-hpc-sys --features amdsmi --test amdsmi`.
 #![cfg(all(feature = "amdsmi", not(feature = "rccl")))]
 
 use rocm_sys::amdsmi::*;

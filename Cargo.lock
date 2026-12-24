@@ -489,21 +489,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a9dfcf92104a9752d8dbac1879032a51873d7cebcf7e4cb2bdd0513e069440f"
 
 [[package]]
-name = "hpc"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "half",
- "minijinja",
- "minijinja-contrib",
- "num-complex",
- "rocm-sys",
- "safetensors",
- "serde_json",
- "tokenizers",
-]
-
-[[package]]
 name = "is-terminal"
 version = "0.4.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -899,7 +884,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "rocm-sys"
+name = "rocm-hpc"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "minijinja",
+ "minijinja-contrib",
+ "num-complex",
+ "rocm-hpc-sys",
+ "safetensors",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
+name = "rocm-hpc-sys"
 version = "0.1.0"
 
 [[package]]

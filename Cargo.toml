@@ -1,12 +1,19 @@
 [package]
-exclude = ["/bugs"]
-name = "hpc"
+name = "rocm-hpc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Computing on AMD GPUs with HIP, rocBLAS, rocSOLVER, hipFFT, hipSPARSE, hipRAND and MIOpen"
 readme = "README.md"
+repository = "https://github.com/minjaekimartist/rocm-hpc"
+keywords = ["amd", "gpu", "rocm", "hip", "hpc"]
+categories = ["hardware-support", "mathematics", "science"]
+exclude = ["/bugs", "/.github"]
+
+# The name on crates.io was taken.
+[lib]
+name = "hpc"
 
 [features]
 # The `blas` module. Links librocblas.
@@ -28,7 +35,7 @@ half = { version = "2", features = ["bytemuck"], optional = true }
 num-complex = { version = "0.4", features = ["bytemuck"], optional = true }
 safetensors = { version = "0.8", optional = true }
 serde_json = { version = "1", optional = true }
-rocm-sys = { version = "0.1.0", path = "crates/rocm-sys", features = ["hiprtc"] }
+rocm-sys = { package = "rocm-hpc-sys", version = "0.1.0", path = "crates/rocm-sys", features = ["hiprtc"] }
 
 # For the examples.
 [dev-dependencies]
