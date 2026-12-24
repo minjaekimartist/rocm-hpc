@@ -37,13 +37,19 @@ jobs:
           echo "$MDBOOK_SHA256  $file" | sha256sum --check
           tar -xzf "$file" mdbook
 
+      # Markdown does not end bold text there, and shows the asterisks instead. Write
+      # `<strong>` or move the bracket out.
+      - name: Look for broken bold text
+        run: |
+          if LC_ALL=C.UTF-8 grep -nP '[)`.,!?"]\*+[가-힣]' book/ko/src/*.md; then exit 1; fi
+
       # A missing excerpt is only a message in the log, and has to fail here.
       - name: Build both languages
         run: |
           for language in en ko; do
             "$RUNNER_TEMP/mdbook" build "book/$language" 2>&1 | tee -a "$RUNNER_TEMP/book.log"
           done
-          ! grep -qE 'WARN|ERROR' "$RUNNER_TEMP/book.log"
+          if grep -qE 'WARN|ERROR' "$RUNNER_TEMP/book.log"; then exit 1; fi
           cp book/index.html book/build/
 
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
