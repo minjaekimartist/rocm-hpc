@@ -2,6 +2,7 @@
 name = "hpc"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "Computing on AMD GPUs with HIP, rocBLAS and MIOpen"
 readme = "README.md"
 

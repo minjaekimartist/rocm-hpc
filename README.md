@@ -166,3 +166,16 @@ generate them again and rerun the tests:
 ```bash
 cargo run -p rocm-bindgen
 ```
+
+## License
+
+Licensed under either of the [Apache License 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), as you prefer.
+
+The bindings in `crates/rocm-sys` are generated from ROCm's headers, see
+[their licenses](crates/rocm-sys/THIRD-PARTY.md). Some of the
+[test data](tests/data/README.md) comes from published models.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed
+as above, without any additional terms or conditions.
