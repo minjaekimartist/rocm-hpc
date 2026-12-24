@@ -51,3 +51,9 @@ name = "llama"
 required-features = ["rocblas", "miopen"]
 # Compares it with the results of another implementation.
 test = true
+
+[[example]]
+name = "heat"
+required-features = ["hipsparse"]
+# Compares it with known physics.
+test = true

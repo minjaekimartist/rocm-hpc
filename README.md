@@ -142,6 +142,14 @@ cargo run --release --features rocblas,miopen --example llama -- models/SmolLM2-
 
 The top of the file explains how to chat, and how to make it faster with `--tune`.
 
+[`heat`](examples/heat.rs) simulates how heat spreads through a plate of silicon and glass
+with a million cells, and draws it to `target/heat.bmp`. The conductivity changes with the
+temperature, so there is a new sparse system to solve in every time step:
+
+```bash
+cargo run --release --features hipsparse --example heat
+```
+
 ## Speed
 
 Measured on one MI100, for products of two 8192×8192 matrices:
