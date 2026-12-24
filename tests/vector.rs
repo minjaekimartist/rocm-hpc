@@ -7,7 +7,7 @@ use hpc::{
     blas::{Blas, Float, MatMut, MatRef, Side, Triangle, VecMut, VecRef},
 };
 
-trait Num: Float {
+trait Num: Float<Real = Self> {
     const EPS: f64;
     fn new(x: f64) -> Self;
     fn get(self) -> f64;

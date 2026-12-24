@@ -2,10 +2,24 @@
 
 use super::*;
 
-/// Element types of vectors, and of triangular systems: `f32` and `f64`.
-pub trait Float: Scalar<Factor = Self> + sealed::Vectors {}
-impl Float for f32 {}
-impl Float for f64 {}
+/// Element types of vectors, and of triangular systems: `f32`, `f64`, and [`Complex`]
+/// numbers of them.
+pub trait Float: Scalar<Factor = Self> + sealed::Vectors {
+    /// Type of lengths: `f32` or `f64`.
+    type Real: Float<Real = Self::Real>;
+}
+impl Float for f32 {
+    type Real = f32;
+}
+impl Float for f64 {
+    type Real = f64;
+}
+impl Float for Complex<f32> {
+    type Real = f32;
+}
+impl Float for Complex<f64> {
+    type Real = f64;
+}
 
 /// A read-only vector in a [`Buffer`]. A `&Buffer` is one with all its elements.
 #[derive(Debug, Clone, Copy)]
@@ -112,7 +126,7 @@ impl<'a, T> From<&'a mut Buffer<T>> for VecMut<'a, T> {
 
 /// Which part of a matrix [`Blas::trsm`] uses. It does not read the other one.
 ///
-/// This is about the matrix as it is stored, before any [`MatRef::t`].
+/// This is about the matrix as it is stored, before any [`MatRef::t`] or [`MatRef::h`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Triangle {
     /// The diagonal and what is below it.
@@ -193,6 +207,8 @@ impl Blas<'_> {
     }
 
     /// The dot product: the sum of `x[i] * y[i]`. **Waits for the GPU.**
+    ///
+    /// For complex numbers, see also [`dotc`](Self::dotc).
     pub fn dot<'a, T: Float>(
         &mut self,
         x: impl Into<VecRef<'a, T>>,
@@ -209,15 +225,46 @@ impl Blas<'_> {
         Ok(result)
     }
 
-    /// The length of a vector: the square root of the sum of all `x[i] * x[i]`.
-    /// **Waits for the GPU.**
+    /// The inner product of complex vectors: the sum of `conj(x[i]) * y[i]`. For real
+    /// numbers, this is the same as [`dot`](Self::dot). **Waits for the GPU.**
+    ///
+    /// ```no_run
+    /// # use hpc::{*, blas::*};
+    /// # fn main() -> Result<()> {
+    /// # let stream = Stream::new(Device::first_discrete()?)?;
+    /// # let mut blas = Blas::new(&stream)?;
+    /// let x = Buffer::from_slice(&stream, &[Complex::new(3.0f64, 4.0)])?;
+    /// assert_eq!(blas.dotc(&x, &x)?, Complex::new(25.0, 0.0));
+    /// assert_eq!(blas.dot(&x, &x)?, Complex::new(-7.0, 24.0));
+    /// assert_eq!(blas.nrm2(&x)?, 5.0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn dotc<'a, T: Float>(
+        &mut self,
+        x: impl Into<VecRef<'a, T>>,
+        y: impl Into<VecRef<'a, T>>,
+    ) -> Result<T> {
+        let (x, y) = (x.into(), y.into());
+        same_len(x.len, y.len)?;
+        let [n, dx, dy] = [x.len, x.step, y.step].map(|v| v as i64);
+        let mut result = T::zeroed();
+        // SAFETY: see `dot`.
+        self.call("rocblas_dotc", &[x.memory, y.memory], |h| unsafe {
+            T::dotc(h, n, x.ptr, dx, y.ptr, dy, &mut result)
+        })?;
+        Ok(result)
+    }
+
+    /// The length of a vector: the square root of the sum of all `|x[i]|²`, which is a
+    /// real number. **Waits for the GPU.**
     ///
     /// The squares have to fit in `T`. In `f32`, elements above about 1e19 give infinity,
     /// and those below about 1e-23 count as 0. In `f64`, that is 1e154 and 1e-162.
-    pub fn nrm2<'a, T: Float>(&mut self, x: impl Into<VecRef<'a, T>>) -> Result<T> {
+    pub fn nrm2<'a, T: Float>(&mut self, x: impl Into<VecRef<'a, T>>) -> Result<T::Real> {
         let x = x.into();
         let [n, dx] = [x.len, x.step].map(|v| v as i64);
-        let mut result = T::zeroed();
+        let mut result: T::Real = bytemuck::Zeroable::zeroed();
         // SAFETY: see `dot`.
         self.call("rocblas_nrm2", &[x.memory], |h| unsafe {
             T::nrm2(h, n, x.ptr, dx, &mut result)
@@ -227,7 +274,7 @@ impl Blas<'_> {
 
     /// Queues the product with a vector `y = alpha * a * x + beta * y`.
     ///
-    /// Use [`MatRef::t`] to transpose `a`. If `beta` is zero, the old contents of `y` are
+    /// Use [`MatRef::t`] or [`MatRef::h`] to transpose `a`. If `beta` is zero, the old contents of `y` are
     /// ignored, even if they are NaN.
     pub fn gemv<'a, T: Float>(
         &mut self,
@@ -246,7 +293,7 @@ impl Blas<'_> {
                 c: (y.len, 1),
             });
         }
-        let (op, memory) = (a.op(), [a.memory, x.memory, y.memory]);
+        let (op, memory) = (a.op()?, [a.memory, x.memory, y.memory]);
         let [dx, dy] = [x.step, y.step].map(|v| v as i64);
         if cols == 0 {
             // Leaves `beta * y`, which rocBLAS would skip. It reads neither the matrix
@@ -281,7 +328,7 @@ impl Blas<'_> {
     /// Queues solving a system with a triangular matrix: `a * x = alpha * b`, or
     /// `x * a = alpha * b`. The solution `x` replaces `b`.
     ///
-    /// Use [`MatRef::t`] to transpose `a`. A zero on the diagonal gives infinity or NaN,
+    /// Use [`MatRef::t`] or [`MatRef::h`] to transpose `a`. A zero on the diagonal gives infinity or NaN,
     /// not an error.
     ///
     /// For other matrices, see the `solver` module.
@@ -331,40 +378,60 @@ impl Blas<'_> {
             Triangle::Lower | Triangle::Upper => rb::rocblas_diagonal::rocblas_diagonal_non_unit,
             _ => rb::rocblas_diagonal::rocblas_diagonal_unit,
         };
+        let op = a.op()?;
         let [m, n, lda, ldb] = [b.rows, b.cols, a.ld, b.ld].map(|v| v as i64);
         // SAFETY: see `axpy`.
         self.call("rocblas_trsm", &[a.memory, b.memory], |h| unsafe {
             T::trsm(
-                h,
-                side,
-                part,
-                a.op(),
-                diagonal,
-                m,
-                n,
-                &alpha,
-                a.ptr,
-                lda,
-                b.ptr,
-                ldb,
+                h, side, part, op, diagonal, m, n, &alpha, a.ptr, lda, b.ptr, ldb,
             )
         })
     }
 }
 
 mod sealed {
-    use super::rb;
+    use super::{Complex, Float, rb};
     use rb::{rocblas_handle as Handle, rocblas_status as Status};
 
+    /// Arguments as rocBLAS declares them. Its complex types have the same layout as ours.
+    trait Argument {
+        type Raw;
+        fn raw(self) -> Self::Raw;
+    }
+    macro_rules! arguments {
+        ($($t:ty => $raw:ty: $convert:expr;)*) => {$(
+            impl Argument for $t {
+                type Raw = $raw;
+                fn raw(self) -> $raw {
+                    $convert(self)
+                }
+            }
+        )*};
+    }
+    arguments! {
+        i64 => i64: |x| x;
+        rb::rocblas_operation => rb::rocblas_operation: |x| x;
+        rb::rocblas_side => rb::rocblas_side: |x| x;
+        rb::rocblas_fill => rb::rocblas_fill: |x| x;
+        rb::rocblas_diagonal => rb::rocblas_diagonal: |x| x;
+        *mut f32 => *mut f32: |x| x;
+        *mut f64 => *mut f64: |x| x;
+        *const Complex<f32> => *const rb::rocblas_float_complex: <*const _>::cast;
+        *const Complex<f64> => *const rb::rocblas_double_complex: <*const _>::cast;
+        *mut Complex<f32> => *mut rb::rocblas_float_complex: <*mut _>::cast;
+        *mut Complex<f64> => *mut rb::rocblas_double_complex: <*mut _>::cast;
+    }
+
     macro_rules! functions {
-        ($($name:ident($($arg:ident: $ty:ty),*) = $single:ident, $double:ident;)*) => {
+        ($($name:ident($($arg:ident: $ty:ty),*)
+            = $single:ident, $double:ident, $complex:ident, $double_complex:ident;)*) => {
             /// The same arguments as in rocBLAS.
             ///
             /// # Safety
             /// As for the rocBLAS functions.
             #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
             pub trait Vectors: Sized {
-                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status;)*
+                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status where Self: Float;)*
             }
             impl Vectors for f32 {
                 $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
@@ -378,23 +445,37 @@ mod sealed {
                     unsafe { rb::$double(h, $($arg),*) }
                 })*
             }
+            impl Vectors for Complex<f32> {
+                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
+                    // SAFETY: guaranteed by the caller.
+                    unsafe { rb::$complex(h, $($arg.raw()),*) }
+                })*
+            }
+            impl Vectors for Complex<f64> {
+                $(unsafe fn $name(h: Handle, $($arg: $ty),*) -> Status {
+                    // SAFETY: guaranteed by the caller.
+                    unsafe { rb::$double_complex(h, $($arg.raw()),*) }
+                })*
+            }
         };
     }
     functions! {
         axpy(n: i64, alpha: *const Self, x: *const Self, dx: i64, y: *mut Self, dy: i64)
-            = rocblas_saxpy_64, rocblas_daxpy_64;
+            = rocblas_saxpy_64, rocblas_daxpy_64, rocblas_caxpy_64, rocblas_zaxpy_64;
         scal(n: i64, alpha: *const Self, x: *mut Self, dx: i64)
-            = rocblas_sscal_64, rocblas_dscal_64;
+            = rocblas_sscal_64, rocblas_dscal_64, rocblas_cscal_64, rocblas_zscal_64;
         dot(n: i64, x: *const Self, dx: i64, y: *const Self, dy: i64, result: *mut Self)
-            = rocblas_sdot_64, rocblas_ddot_64;
-        nrm2(n: i64, x: *const Self, dx: i64, result: *mut Self)
-            = rocblas_snrm2_64, rocblas_dnrm2_64;
+            = rocblas_sdot_64, rocblas_ddot_64, rocblas_cdotu_64, rocblas_zdotu_64;
+        dotc(n: i64, x: *const Self, dx: i64, y: *const Self, dy: i64, result: *mut Self)
+            = rocblas_sdot_64, rocblas_ddot_64, rocblas_cdotc_64, rocblas_zdotc_64;
+        nrm2(n: i64, x: *const Self, dx: i64, result: *mut <Self as Float>::Real)
+            = rocblas_snrm2_64, rocblas_dnrm2_64, rocblas_scnrm2_64, rocblas_dznrm2_64;
         gemv(op: rb::rocblas_operation, m: i64, n: i64, alpha: *const Self, a: *const Self,
              lda: i64, x: *const Self, dx: i64, beta: *const Self, y: *mut Self, dy: i64)
-            = rocblas_sgemv_64, rocblas_dgemv_64;
+            = rocblas_sgemv_64, rocblas_dgemv_64, rocblas_cgemv_64, rocblas_zgemv_64;
         trsm(side: rb::rocblas_side, part: rb::rocblas_fill, op: rb::rocblas_operation,
              diagonal: rb::rocblas_diagonal, m: i64, n: i64, alpha: *const Self,
              a: *const Self, lda: i64, b: *mut Self, ldb: i64)
-            = rocblas_strsm_64, rocblas_dtrsm_64;
+            = rocblas_strsm_64, rocblas_dtrsm_64, rocblas_ctrsm_64, rocblas_ztrsm_64;
     }
 }

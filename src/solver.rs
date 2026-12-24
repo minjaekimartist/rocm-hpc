@@ -43,7 +43,11 @@ pub use svd::{Svd, singular_values};
 
 /// Element types that rocSOLVER works with: `f32` and `f64`.
 pub trait Real:
-    Float + sealed::Lapack + batch::sealed::Batched + svd::sealed::Orthogonal + svd::sealed::Number
+    Float<Real = Self>
+    + sealed::Lapack
+    + batch::sealed::Batched
+    + svd::sealed::Orthogonal
+    + svd::sealed::Number
 {
 }
 impl Real for f32 {}

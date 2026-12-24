@@ -68,6 +68,9 @@ pub enum Error {
     Checkpoint(String),
     /// A file with results of `Blas::tune` could not be read or written.
     Tuning(String),
+    /// A complex matrix is conjugated but not transposed, which happens with both `t` and
+    /// `h`. rocBLAS cannot do that.
+    OnlyConjugated,
     /// A matrix does not fit in its buffer, or `ld` is less than `rows`.
     InvalidMatrix {
         rows: usize,
@@ -205,6 +208,10 @@ impl fmt::Display for Error {
                 };
                 write!(f, "{call} failed: {msg} (code {})", code.0)
             }
+            Error::OnlyConjugated => write!(
+                f,
+                "a matrix cannot be conjugated without being transposed (both `t` and `h`)"
+            ),
             Error::InvalidMatrix {
                 rows,
                 cols,

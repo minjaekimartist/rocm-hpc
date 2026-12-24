@@ -2,6 +2,8 @@
 //!
 //! Matrices can hold `f32`, `f64`, or the half-precision types [`f16`](struct@f16) and
 //! [`bf16`]. Operations on vectors and with triangular matrices work in `f32` and `f64`.
+//! All of them also take [`Complex`] numbers of `f32` or `f64`, the same ones as the `fft`
+//! module.
 
 use crate::{
     Buffer, Stream,
@@ -11,6 +13,7 @@ use crate::{
 };
 use bytemuck::Pod;
 pub use half::{bf16, f16};
+pub use num_complex::Complex;
 use std::{
     collections::HashMap,
     fmt::Display,
@@ -34,6 +37,8 @@ pub struct MatRef<'a, T> {
     cols: usize,
     pub(crate) ld: usize,
     pub(crate) transposed: bool,
+    /// Only for complex numbers.
+    conjugated: bool,
     _buffer: PhantomData<&'a Buffer<T>>,
 }
 
@@ -72,6 +77,7 @@ impl<'a, T> MatRef<'a, T> {
             cols,
             ld,
             transposed: false,
+            conjugated: false,
             _buffer: PhantomData,
         })
     }
@@ -100,11 +106,25 @@ impl<'a, T> MatRef<'a, T> {
         }
     }
 
-    fn op(&self) -> rb::rocblas_operation {
-        if self.transposed {
-            rb::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rb::rocblas_operation::rocblas_operation_none
+    /// The conjugate transpose, which for real numbers is the same as [`t`](Self::t).
+    /// Moves no data.
+    ///
+    /// Together with `t`, only the conjugation is left. rocBLAS cannot do that, so it is
+    /// an error when the matrix is used.
+    pub fn h(mut self) -> Self
+    where
+        T: Scalar,
+    {
+        self.conjugated ^= T::COMPLEX;
+        self.t()
+    }
+
+    fn op(&self) -> Result<rb::rocblas_operation> {
+        match (self.transposed, self.conjugated) {
+            (false, false) => Ok(rb::rocblas_operation::rocblas_operation_none),
+            (true, false) => Ok(rb::rocblas_operation::rocblas_operation_transpose),
+            (true, true) => Ok(rb::rocblas_operation::rocblas_operation_conjugate_transpose),
+            (false, true) => Err(Error::OnlyConjugated),
         }
     }
 }
@@ -133,6 +153,7 @@ impl<'a, T> MatMut<'a, T> {
             cols: self.cols,
             ld: self.ld,
             transposed: false,
+            conjugated: false,
             _buffer: PhantomData,
         }
     }
@@ -213,6 +234,15 @@ impl<'a, T> BatchRef<'a, T> {
     /// Transposes every matrix. Moves no data.
     pub fn t(mut self) -> Self {
         self.first = self.first.t();
+        self
+    }
+
+    /// The conjugate transpose of every matrix. See [`MatRef::h`].
+    pub fn h(mut self) -> Self
+    where
+        T: Scalar,
+    {
+        self.first = self.first.h();
         self
     }
 
@@ -347,23 +377,28 @@ pub struct Blas<'s> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Product {
     ty: u32,
-    transposed: [bool; 2],
+    /// 0 as it is, 1 transposed, 2 also conjugated.
+    ops: [u8; 2],
     /// `m`, `n`, `k`, and the distance between columns of each matrix.
     sizes: [i64; 6],
-    factors: [[u8; 8]; 2],
+    factors: [[u8; 16]; 2],
 }
 
 impl Product {
     fn new<T: Scalar>(g: &sealed::Gemm<T>) -> Self {
-        let none = rb::rocblas_operation::rocblas_operation_none;
+        let op = |op| match op {
+            rb::rocblas_operation::rocblas_operation_none => 0,
+            rb::rocblas_operation::rocblas_operation_transpose => 1,
+            _ => 2,
+        };
         let bytes = |factor: T::Factor| {
-            let mut all = [0; 8];
+            let mut all = [0; 16];
             all[..size_of::<T::Factor>()].copy_from_slice(bytemuck::bytes_of(&factor));
             all
         };
         Product {
             ty: T::DATA.0,
-            transposed: [g.a.op != none, g.b.op != none],
+            ops: [op(g.a.op), op(g.b.op)],
             sizes: [g.m, g.n, g.k, g.a.ld, g.b.ld, g.ldc],
             factors: [bytes(g.alpha), bytes(g.beta)],
         }
@@ -375,9 +410,9 @@ const TUNING: &str = "hpc tuning 1";
 
 impl Product {
     fn to_text(&self) -> String {
-        let [a, b] = self.transposed.map(u8::from);
+        let [a, b] = self.ops;
         let sizes = self.sizes.map(|n| n.to_string()).join(" ");
-        let [alpha, beta] = self.factors.map(u64::from_le_bytes);
+        let [alpha, beta] = self.factors.map(u128::from_le_bytes);
         format!("{} {a} {b} {sizes} {alpha} {beta}", self.ty)
     }
 }
@@ -385,22 +420,28 @@ impl Product {
 /// The opposite of what `save_tuning` does for each result.
 fn parse_result(line: &str) -> Option<(Product, (i32, Tuned))> {
     let mut words = line.split(' ');
-    let mut number = || words.next()?.parse::<i128>().ok();
-    let flag = |n| (n == 0 || n == 1).then_some(n == 1);
+    // As `u128`, or `i128` for those that can be negative.
+    let mut number = || {
+        let word = words.next()?;
+        word.parse::<i128>()
+            .ok()
+            .or_else(|| Some(word.parse::<u128>().ok()? as i128))
+    };
+    let op = |n| u8::try_from(n).ok().filter(|&op| op <= 2);
     let ty = number()?.try_into().ok()?;
-    let transposed = [flag(number()?)?, flag(number()?)?];
+    let ops = [op(number()?)?, op(number()?)?];
     let mut sizes = [0; 6];
     for size in &mut sizes {
         *size = number()?.try_into().ok()?;
     }
-    let mut factor = || Some(u64::try_from(number()?).ok()?.to_le_bytes());
+    let mut factor = || Some(number()?.to_le_bytes());
     let factors = [factor()?, factor()?];
     let kernel = number()?.try_into().ok()?;
     let mut time = || Some(Duration::from_nanos(number()?.try_into().ok()?));
     let (before, after) = (time()?, time()?);
     let product = Product {
         ty,
-        transposed,
+        ops,
         sizes,
         factors,
     };
@@ -464,7 +505,7 @@ impl<'s> Blas<'s> {
     /// Queues the matrix product `c = alpha * a * b + beta * c` and returns
     /// without waiting for it.
     ///
-    /// Use [`MatRef::t`] to transpose an input. If `beta` is zero, the old
+    /// Use [`MatRef::t`] or [`MatRef::h`] to transpose an input. If `beta` is zero, the old
     /// contents of `c` are ignored, even if they are NaN.
     ///
     /// For [`f16`](struct@f16) and [`bf16`], sums are accumulated in `f32` and rounded once at
@@ -784,11 +825,13 @@ impl<'s> Blas<'s> {
             memory.use_on(self.stream)?;
         }
         // The casts are lossless: `check_layout` and `check_batch` made sure.
-        let input = |x: BatchRef<'_, T>| sealed::Input {
-            op: x.first.op(),
-            ptr: x.first.ptr,
-            ld: x.first.ld as i64,
-            stride: x.stride as i64,
+        let input = |x: BatchRef<'_, T>| {
+            Ok::<_, Error>(sealed::Input {
+                op: x.first.op()?,
+                ptr: x.first.ptr,
+                ld: x.first.ld as i64,
+                stride: x.stride as i64,
+            })
         };
         Ok(sealed::Gemm {
             handle: self.raw,
@@ -796,8 +839,8 @@ impl<'s> Blas<'s> {
             n: n as i64,
             k: k as i64,
             alpha,
-            a: input(a),
-            b: input(b),
+            a: input(a)?,
+            b: input(b)?,
             beta,
             c: c.ptr,
             ldc: c.ld as i64,
@@ -826,7 +869,8 @@ impl Drop for Blas<'_> {
     }
 }
 
-/// Matrix element types: `f32`, `f64`, [`f16`](struct@f16) and [`bf16`].
+/// Matrix element types: `f32`, `f64`, [`f16`](struct@f16), [`bf16`], and [`Complex`]
+/// numbers of `f32` or `f64`.
 pub trait Scalar: Pod + sealed::Sealed {
     /// Type of the scalars `alpha` and `beta`.
     type Factor: Pod;
@@ -837,6 +881,12 @@ impl Scalar for f32 {
 impl Scalar for f64 {
     type Factor = f64;
 }
+impl Scalar for Complex<f32> {
+    type Factor = Self;
+}
+impl Scalar for Complex<f64> {
+    type Factor = Self;
+}
 impl Scalar for f16 {
     type Factor = f32;
 }
@@ -845,7 +895,7 @@ impl Scalar for bf16 {
 }
 
 mod sealed {
-    use super::{Scalar, bf16, f16, rb};
+    use super::{Complex, Scalar, bf16, f16, rb};
 
     pub struct Input<T> {
         pub op: rb::rocblas_operation,
@@ -873,6 +923,7 @@ mod sealed {
         const DATA: rb::rocblas_datatype;
         /// Of sums and of the scalars.
         const COMPUTE: rb::rocblas_datatype;
+        const COMPLEX: bool = false;
         /// Computes with the kernel that rocBLAS chooses.
         ///
         /// # Safety
@@ -883,17 +934,35 @@ mod sealed {
     }
 
     macro_rules! same_precision {
-        ($t:ty, $dt:ident, $f:path) => {
+        ($t:ty, $dt:ident, $f:path, $complex:literal) => {
             impl Sealed for $t {
                 const DATA: rb::rocblas_datatype = rb::rocblas_datatype::$dt;
                 const COMPUTE: rb::rocblas_datatype = Self::DATA;
+                const COMPLEX: bool = $complex;
                 unsafe fn gemm(g: &Gemm<Self>) -> rb::rocblas_status {
-                    // SAFETY: guaranteed by the caller.
+                    let (alpha, beta) = (&raw const g.alpha, &raw const g.beta);
+                    // SAFETY: guaranteed by the caller. The complex types have the same
+                    // layout as those of rocBLAS.
                     unsafe {
                         $f(
-                            g.handle, g.a.op, g.b.op, g.m, g.n, g.k, &g.alpha, g.a.ptr, g.a.ld,
-                            g.a.stride, g.b.ptr, g.b.ld, g.b.stride, &g.beta, g.c, g.ldc,
-                            g.stride_c, g.count,
+                            g.handle,
+                            g.a.op,
+                            g.b.op,
+                            g.m,
+                            g.n,
+                            g.k,
+                            alpha.cast(),
+                            g.a.ptr.cast(),
+                            g.a.ld,
+                            g.a.stride,
+                            g.b.ptr.cast(),
+                            g.b.ld,
+                            g.b.stride,
+                            beta.cast(),
+                            g.c.cast(),
+                            g.ldc,
+                            g.stride_c,
+                            g.count,
                         )
                     }
                 }
@@ -903,12 +972,26 @@ mod sealed {
     same_precision!(
         f32,
         rocblas_datatype_f32_r,
-        rb::rocblas_sgemm_strided_batched_64
+        rb::rocblas_sgemm_strided_batched_64,
+        false
     );
     same_precision!(
         f64,
         rocblas_datatype_f64_r,
-        rb::rocblas_dgemm_strided_batched_64
+        rb::rocblas_dgemm_strided_batched_64,
+        false
+    );
+    same_precision!(
+        Complex<f32>,
+        rocblas_datatype_f32_c,
+        rb::rocblas_cgemm_strided_batched_64,
+        true
+    );
+    same_precision!(
+        Complex<f64>,
+        rocblas_datatype_f64_c,
+        rb::rocblas_zgemm_strided_batched_64,
+        true
     );
 
     macro_rules! computed_in_f32 {

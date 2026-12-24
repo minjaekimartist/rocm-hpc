@@ -9,7 +9,7 @@ readme = "README.md"
 
 [features]
 # The `blas` module. Links librocblas.
-rocblas = ["rocm-sys/rocblas", "dep:half"]
+rocblas = ["rocm-sys/rocblas", "dep:half", "dep:num-complex"]
 # The `solver` module. Links librocsolver.
 rocsolver = ["rocblas", "rocm-sys/rocsolver"]
 # The `fft` module. Links libhipfft.
