@@ -472,3 +472,31 @@ extern "C" __global__ void split(T* inverse, T* lower, T* upper, const T* values
     to = upper_starts[i];
     for (int k = d + 1, end = offsets[i + 1]; k < end; k++, to += upper_stride) upper[to] = undo * values[k];
 }
+
+// For eigenvalues, where some buffers hold several vectors. `at` is where one starts.
+
+extern "C" __global__ void move_vector(T* to, size_t to_at, const T* from, size_t from_at, unsigned n) {
+    MY_ROW(i);
+    to[to_at + i] = from[from_at + i];
+}
+
+// Copies a vector divided by its length, where `rr` in the state is the square of that.
+extern "C" __global__ void put_unit(T* to, size_t at, const T* from, const State* s, unsigned n) {
+    MY_ROW(i);
+    double factor = 1 / sqrt(s->rr);
+    to[at + i] = isfinite(factor) ? T(factor * Wide(from[i])) : T(wide(0));
+}
+
+// A number in -1..1 that looks random, for each `i`.
+__device__ double hash(unsigned long long i) {
+    i = (i + 1) * 0x9e3779b97f4a7c15ull;
+    i = (i ^ (i >> 30)) * 0xbf58476d1ce4e5b9ull;
+    i = (i ^ (i >> 27)) * 0x94d049bb133111ebull;
+    return (double)(long long)(i ^ (i >> 31)) / 9223372036854775808.0;
+}
+
+extern "C" __global__ void noise(T* to, size_t at, size_t seed, unsigned n) {
+    MY_ROW(i);
+    for (unsigned part = 0; part < sizeof(T) / sizeof(REAL); part++)
+        part_of(to[at + i], part) = hash(2 * (seed + i) + part);
+}

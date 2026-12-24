@@ -6,6 +6,9 @@
 //! with [`Complex`] numbers of them, for waves or quantum systems. There, "symmetric" means
 //! Hermitian: elements on both sides of the diagonal are conjugates of each other.
 //!
+//! With the `rocsolver` feature, `lowest_eigenvectors` finds a few eigenvalues of matrices that
+//! are too large for the `solver` module.
+//!
 //! ```no_run
 //! # use hpc::{*, sparse::*};
 //! # fn main() -> Result<()> {
@@ -31,7 +34,11 @@ use multigrid::{Csr, Next};
 pub use num_complex::Complex;
 use std::{cmp::Reverse, ffi::c_void, ops::Range, ptr::null_mut};
 
+#[cfg(feature = "rocsolver")]
+mod eigen;
 mod multigrid;
+#[cfg(feature = "rocsolver")]
+pub use eigen::{Eigen, lowest_eigenvectors};
 
 /// Element types of sparse matrices: `f32`, `f64`, and [`Complex`] numbers of them.
 pub trait Field: Pod + sealed::Number {}
@@ -642,6 +649,21 @@ impl<'s, T: Field> Sparse<'s, T> {
         }
     }
 
+    /// The largest sum of the sizes of the elements in a row, which no eigenvalue exceeds.
+    /// Infinite if there is a NaN.
+    #[cfg(feature = "rocsolver")]
+    fn largest_row(&self) -> Result<f64> {
+        let offsets = self.stream.read(&self.offsets)?;
+        let values = self.stream.read(&self.values)?;
+        let row = |row: &[i32]| {
+            let row = &values[row[0] as usize..row[1] as usize];
+            let size = |v: &T| v.real().hypot(v.imaginary());
+            let sum = row.iter().map(size).sum::<f64>();
+            if sum.is_nan() { f64::INFINITY } else { sum }
+        };
+        Ok(offsets.windows(2).map(row).fold(0.0, f64::max))
+    }
+
     /// Queues updating the diagonal after new values.
     fn changed(&mut self) -> Result<()> {
         let kernels = self.kernels()?;
@@ -996,6 +1018,15 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// The vectors must have the right sizes, and may be used on this stream. If `beta` is
     /// 0, `y` has to be finite.
     fn queue(&mut self, op: Op, alpha: T, x: &Buffer<T>, beta: T, y: &mut Buffer<T>) -> Result<()> {
+        // SAFETY: guaranteed by the callers, which are all in this module.
+        unsafe { self.queue_raw(op, alpha, x.raw(), beta, y.raw()) }
+    }
+
+    /// Like `queue`, for vectors that can be part of a buffer.
+    ///
+    /// # Safety
+    /// Both must have the right sizes, and may be used on this stream.
+    unsafe fn queue_raw(&mut self, op: Op, alpha: T, x: *mut T, beta: T, y: *mut T) -> Result<()> {
         let new = self.plans[op as usize].is_none();
         if new {
             self.plans[op as usize] = Some(Plan {
@@ -1019,9 +1050,9 @@ impl<'s, T: Field> Sparse<'s, T> {
             // SAFETY: the vectors have the sizes from `prepare`, and all memory is on
             // this device. hipSPARSE reads the factors before it returns.
             unsafe {
-                let code = hs::hipsparseDnVecSetValues(plan.x, x.raw().cast());
+                let code = hs::hipsparseDnVecSetValues(plan.x, x.cast());
                 check_sparse("hipsparseDnVecSetValues", code)?;
-                let code = hs::hipsparseDnVecSetValues(plan.y, y.raw().cast());
+                let code = hs::hipsparseDnVecSetValues(plan.y, y.cast());
                 check_sparse("hipsparseDnVecSetValues", code)?;
                 let (alpha, beta) = ((&raw const alpha).cast(), (&raw const beta).cast());
                 let code = hs::hipsparseSpMV(
@@ -1043,9 +1074,13 @@ impl<'s, T: Field> Sparse<'s, T> {
 
     /// Fills in the empty plan. Each direction has its own description of the matrix,
     /// because hipSPARSE keeps the result of the analysis there.
-    fn prepare(&mut self, op: Op, x: &Buffer<T>, y: &Buffer<T>) -> Result<()> {
+    fn prepare(&mut self, op: Op, x: *mut T, y: *mut T) -> Result<()> {
         let [rows, cols] = self.shape.map(|n| n as i64);
         let len = self.len as i64;
+        let (x_len, y_len) = match op {
+            Op::Plain => (cols, rows),
+            _ => (rows, cols),
+        };
         let (offsets, columns) = (self.offsets.raw().cast(), self.columns.raw().cast());
         let values = self.values.raw().cast();
         let (handle, one) = (self.handle, T::new(1.0));
@@ -1074,9 +1109,8 @@ impl<'s, T: Field> Sparse<'s, T> {
                 T::DATA_TYPE,
             );
             check_sparse("hipsparseCreateCsr", code)?;
-            for (to, v) in [(&mut plan.x, x), (&mut plan.y, y)] {
-                let code =
-                    hs::hipsparseCreateDnVec(to, v.len() as i64, v.raw().cast(), T::DATA_TYPE);
+            for (to, v, len) in [(&mut plan.x, x, x_len), (&mut plan.y, y, y_len)] {
+                let code = hs::hipsparseCreateDnVec(to, len, v.cast(), T::DATA_TYPE);
                 check_sparse("hipsparseCreateDnVec", code)?;
             }
             let code = hs::hipsparseSpMV_bufferSize(
@@ -1433,6 +1467,8 @@ fn batch(steps: usize, max_steps: usize, slow: bool) -> usize {
 macro_rules! kernels {
     ($($name:ident)*) => {
         /// From `sparse.hip`.
+        // Some are only for eigenvalues.
+        #[cfg_attr(not(feature = "rocsolver"), allow(dead_code))]
         #[derive(Debug, Clone)]
         struct Kernels {
             $($name: Kernel,)*
@@ -1460,6 +1496,7 @@ kernels! {
     lower upper finish_residual finish_beta direction_lu
     enter leave first_smooth smooth remaining times add_times
     invert_diagonal gather split
+    move_vector put_unit noise
 }
 
 /// Like in `sparse.hip`.
@@ -1838,6 +1875,9 @@ mod sealed {
         fn is_finite(self) -> bool;
         /// One divided by this, which is not 0.
         fn inverse(self) -> Self;
+        /// Ignores the imaginary part for real numbers.
+        #[cfg(feature = "rocsolver")]
+        fn from_parts(re: f64, im: f64) -> Self;
         fn plus(self, other: Self) -> Self;
         unsafe fn ilu_size(
             h: hs::hipsparseHandle_t,
@@ -1967,6 +2007,10 @@ mod sealed {
             fn is_finite(self) -> bool {
                 self.is_finite()
             }
+            #[cfg(feature = "rocsolver")]
+            fn from_parts(re: f64, _im: f64) -> Self {
+                re as f32
+            }
             fn inverse(self) -> Self {
                 1.0 / self
             }
@@ -1994,6 +2038,10 @@ mod sealed {
             fn is_finite(self) -> bool {
                 self.is_finite()
             }
+            #[cfg(feature = "rocsolver")]
+            fn from_parts(re: f64, _im: f64) -> Self {
+                re
+            }
             fn inverse(self) -> Self {
                 1.0 / self
             }
@@ -2020,6 +2068,10 @@ mod sealed {
             }
             fn is_finite(self) -> bool {
                 self.re.is_finite() && self.im.is_finite()
+            }
+            #[cfg(feature = "rocsolver")]
+            fn from_parts(re: f64, im: f64) -> Self {
+                Complex::new(re as f32, im as f32)
             }
             fn inverse(self) -> Self {
                 // Scaled, because squares could overflow.
@@ -2049,6 +2101,10 @@ mod sealed {
             }
             fn is_finite(self) -> bool {
                 self.re.is_finite() && self.im.is_finite()
+            }
+            #[cfg(feature = "rocsolver")]
+            fn from_parts(re: f64, im: f64) -> Self {
+                Complex::new(re, im)
             }
             fn inverse(self) -> Self {
                 // Scaled, because squares could overflow.
