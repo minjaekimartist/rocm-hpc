@@ -1093,6 +1093,9 @@ fn new_values_can_be_wrong() {
         solve(&mut m, conjugate_gradient).map(|_| ()),
         "positive definite",
     );
+    m.refresh().unwrap();
+    assert!(solve(&mut m, bicgstab).unwrap().0);
+    m.set_values(&[2.0, -1.0, -1.0, -2.0]).unwrap();
     fails(m.refresh(), "positive");
     m.refresh().unwrap(); // nothing is left to refresh
     assert!(solve(&mut m, bicgstab).unwrap().0);
@@ -1289,4 +1292,37 @@ fn gmres_solves_what_bicgstab_can_not() {
     let end = gmres(&mut matrix, &gb, &mut x, 1e-8, 2000, 30).unwrap();
     let real = residual(&a, &s.read(&x).unwrap(), &b);
     assert!(end.converged && real < 1.1e-8, "{end:?}, {real}");
+}
+
+/// Turning all signs around must not change anything.
+#[test]
+fn multigrid_takes_negative_matrices() {
+    let s = stream();
+    let (n, size) = (20, 20 * 20 * 20);
+    let b = Buffer::from_slice(&s, &Random(3).vector::<f64>(size)).unwrap();
+    for a in [heat::<f64>(n, true), upright_flow(n)] {
+        let negated: Triplets<f64> = a.iter().map(|&(r, c, v)| (r, c, -v)).collect();
+        let mut m = Sparse::from_triplets(&s, size, size, &a).unwrap();
+        m.multigrid().unwrap();
+        let run = |m: &mut Sparse<'_, f64>| {
+            let mut x = Buffer::zeroed(&s, size).unwrap();
+            let end = bicgstab(m, &b, &mut x, 1e-10, 100).unwrap();
+            assert!(end.converged, "{end:?}");
+            end.steps
+        };
+        let right = run(&mut m);
+        let mut new = Sparse::from_triplets(&s, size, size, &negated).unwrap();
+        new.multigrid().unwrap();
+        assert!(run(&mut new).abs_diff(right) <= 1);
+        // Also when the sign changes later.
+        for a in [&negated, &a, &negated] {
+            m.set_triplets(a).unwrap();
+            m.refresh().unwrap();
+            assert!(run(&mut m).abs_diff(right) <= 1);
+        }
+        let mut x = Buffer::zeroed(&s, size).unwrap();
+        let end = gmres(&mut m, &b, &mut x, 1e-10, 100, 50).unwrap();
+        assert!(end.converged, "{end:?}");
+        assert!(conjugate_gradient(&mut m, &b, &mut x, 1e-10, 100).is_err());
+    }
 }

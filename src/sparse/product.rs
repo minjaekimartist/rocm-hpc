@@ -308,8 +308,8 @@ impl<'s, T: Field> Sparse<'s, T> {
             Some(Helper {
                 scale: Buffer::zeroed(stream, rows)?,
                 diagonal: Buffer::zeroed(stream, rows)?,
-                positive: None,
-                bad: Buffer::zeroed(stream, 1)?,
+                sign: None,
+                bad: Buffer::zeroed(stream, 2)?,
                 better: None,
             })
         } else {

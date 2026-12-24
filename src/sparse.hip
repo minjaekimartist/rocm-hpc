@@ -443,14 +443,15 @@ extern "C" __global__ void add_times(float* y, const float* x, MATRIX, unsigned 
 
 // After new values.
 
-// `at` has the place of each diagonal element, or -1. Sets `bad` if the real part of one is
-// not positive.
+// `at` has the place of each diagonal element, or -1. Sets `bad[0]` if the real part
+// of one is not positive, and `bad[1]` if one is not negative.
 extern "C" __global__ void invert_diagonal(T* scale, int* bad, const int* at, const T* values, unsigned n) {
     MY_ROW(i);
     T d = {};
     if (at[i] >= 0) d = values[at[i]];
     scale[i] = is_zero(d) ? T(wide(1)) : one_over(d);
-    if (!(real(d) > 0)) *bad = 1;
+    if (!(real(d) > 0)) bad[0] = 1;
+    if (!(real(d) < 0)) bad[1] = 1;
 }
 
 extern "C" __global__ void gather(T* to, const T* from, const int* source, double factor, unsigned n) {
@@ -639,12 +640,13 @@ extern "C" __global__ void real_parts(double* to, const T* from, unsigned n) {
     to[i] = is_finite(from[i]) ? real(from[i]) : __builtin_inf();
 }
 
-// Adds the sizes of the imaginary parts of the diagonal, whose places are `at`.
-extern "C" __global__ void add_damping(double* to, const int* at, const T* from, unsigned n) {
+// Moves the diagonal, whose places are `at`, away from 0 by the sizes of its imaginary parts. `sign` is that of its real
+// parts.
+extern "C" __global__ void add_damping(double* to, const int* at, const T* from, double sign, unsigned n) {
     MY_ROW(i);
 #ifdef COMPLEX
     // Keeps what `real_parts` made of others.
-    if (is_finite(from[at[i]])) to[at[i]] += fabs((double)from[at[i]].im);
+    if (is_finite(from[at[i]])) to[at[i]] += sign * fabs((double)from[at[i]].im);
 #endif
 }
 

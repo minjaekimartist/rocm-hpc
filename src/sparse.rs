@@ -80,6 +80,15 @@ pub struct Sparse<'s, T> {
     update: Option<update::Update>,
 }
 
+/// Of numbers that are all positive, or all negative.
+fn sign(positive: bool, negative: bool) -> f64 {
+    match (positive, negative) {
+        (true, _) => 1.0,
+        (_, true) => -1.0,
+        _ => 0.0,
+    }
+}
+
 /// The preconditioner: something that is close to the inverse of the matrix.
 #[derive(Debug)]
 struct Helper<'s, T> {
@@ -87,19 +96,25 @@ struct Helper<'s, T> {
     scale: Buffer<T>,
     /// Where each element of the diagonal is in the values, or -1.
     diagonal: Buffer<i32>,
-    /// Whether the real parts of the diagonal are all positive. If this is not known, `bad` is, on the GPU.
-    positive: Option<bool>,
+    /// The sign of the real parts of the diagonal, or 0 if they do not all have the same. If this is
+    /// not known, `bad` is, on the GPU: whether one is not positive, and whether one is not negative.
+    sign: Option<f64>,
     bad: Buffer<i32>,
     /// Used instead of `scale`, if there is one.
     better: Option<Better<'s, T>>,
 }
 
 impl<T> Helper<'_, T> {
-    fn is_positive(&mut self, stream: &Stream) -> Result<bool> {
-        if self.positive.is_none() {
-            self.positive = Some(stream.read(&self.bad)?[0] == 0);
+    fn sign(&mut self, stream: &Stream) -> Result<f64> {
+        if self.sign.is_none() {
+            let bad = stream.read(&self.bad)?;
+            self.sign = Some(sign(bad[0] == 0, bad[1] == 0));
         }
-        Ok(self.positive == Some(true))
+        Ok(self.sign.expect("set above"))
+    }
+
+    fn is_positive(&mut self, stream: &Stream) -> Result<bool> {
+        Ok(self.sign(stream)? > 0.0)
     }
 }
 
@@ -555,10 +570,11 @@ impl<'s, T: Field> Sparse<'s, T> {
                 at.map_or(-1, |at| (row.start + at) as i32)
             };
             let diagonal: Vec<i32> = (0..rows).map(place).collect();
-            let mut positive = true;
+            let (mut positive, mut negative) = (true, true);
             let one_over = |&at: &i32| {
                 let d = usize::try_from(at).map_or(T::zeroed(), |at| values[at]);
                 positive &= d.real() > 0.0;
+                negative &= d.real() < 0.0;
                 match d == T::zeroed() {
                     true => T::new(1.0),
                     false => d.inverse(),
@@ -568,8 +584,8 @@ impl<'s, T: Field> Sparse<'s, T> {
             Some(Helper {
                 scale: Buffer::from_slice(stream, &scale)?,
                 diagonal: Buffer::from_slice(stream, &diagonal)?,
-                positive: Some(positive),
-                bad: Buffer::zeroed(stream, 1)?,
+                sign: Some(sign(positive, negative)),
+                bad: Buffer::zeroed(stream, 2)?,
                 better: None,
             })
         } else {
@@ -703,7 +719,7 @@ impl<'s, T: Field> Sparse<'s, T> {
             return Ok(());
         };
         stream.fill_zero(&mut helper.bad)?;
-        helper.positive = None;
+        helper.sign = None;
         let (scale, bad) = (&mut helper.scale, &mut helper.bad);
         let args = (scale, bad, &helper.diagonal, &self.values, n);
         // SAFETY: the arguments match. `diagonal` has places inside of the values, or -1.
@@ -932,8 +948,8 @@ impl<'s, T: Field> Sparse<'s, T> {
     /// kind above, such as for heat that comes and goes periodically. It helps less, or not
     /// at all, the more the imaginary parts outside of the diagonal matter.
     ///
-    /// Returns [`Error::InvalidSystem`] if not all of the diagonal is positive, or its real
-    /// part for complex numbers.
+    /// Returns [`Error::InvalidSystem`] unless all of the diagonal is positive, or all of it is
+    /// negative. For complex numbers, this is about the real parts.
     ///
     /// [`incomplete_lu`]: Self::incomplete_lu
     pub fn multigrid(&mut self) -> Result<()> {
@@ -952,31 +968,33 @@ impl<'s, T: Field> Sparse<'s, T> {
         Ok(())
     }
 
-    fn check_diagonal(&mut self) -> Result<()> {
+    /// The sign of the diagonal, if multigrid can use the matrix. It works with the negated one if
+    /// that is -1, which is just as good, because the solvers do not mind a factor.
+    fn multigrid_sign(&mut self) -> Result<f64> {
         let helper = self.helper.as_mut().expect("the matrix is square");
-        match helper.is_positive(self.stream)? {
-            true => Ok(()),
-            false => Err(invalid(
-                "multigrid: all of the diagonal has to be positive".into(),
+        match helper.sign(self.stream)? {
+            0.0 => Err(invalid(
+                "multigrid: the diagonal has to be all positive or all negative".into(),
             )),
+            sign => Ok(sign),
         }
     }
 
-    /// The current values, if multigrid can use them.
+    /// The current values, if multigrid can use them, with a positive diagonal.
     fn multigrid_values(&mut self) -> Result<Vec<f64>> {
-        self.check_diagonal()?;
+        let sign = self.multigrid_sign()?;
         let stream = self.stream;
         let helper = self.helper.as_ref().expect("the matrix is square");
         let values = stream.read(&self.values)?;
         if !values.iter().all(|v| v.is_finite()) {
             return Err(invalid("multigrid: an element is not finite".into()));
         }
-        let mut real: Vec<f64> = values.iter().map(|v| v.real()).collect();
+        let mut real: Vec<f64> = values.iter().map(|v| sign * v.real()).collect();
         if T::PARTS == 2 {
             // For a matrix k + i * d, where d is diagonal, k + |d| is a much better
             // approximation than k.
             for at in stream.read(&helper.diagonal)? {
-                let at = at as usize; // all are there, because they are positive
+                let at = at as usize; // all are there, because they are not 0
                 real[at] += values[at].imaginary().abs();
             }
         }

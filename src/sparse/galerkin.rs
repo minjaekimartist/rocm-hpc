@@ -225,7 +225,7 @@ impl<'s> Chain<'s> {
 impl<'s, T: Field> Sparse<'s, T> {
     /// Makes all levels.
     pub(super) fn new_levels(&mut self) -> Result<(Vec<Level>, Vec<Csr>)> {
-        self.check_diagonal()?;
+        self.multigrid_sign()?; // the CPU could not do more
         if self.len > 0
             && let Ok(mut values) = Buffer::zeroed(self.stream, self.len)
         {
@@ -266,7 +266,7 @@ impl<'s, T: Field> Sparse<'s, T> {
         mut levels: Vec<Level>,
         setup: Setup<'s>,
     ) -> Result<Option<(Vec<Level>, Setup<'s>)>> {
-        self.check_diagonal()?;
+        self.multigrid_sign()?;
         let chain = match setup {
             Setup::Chain(mut chain) => {
                 self.put_real_values(&mut chain.matrices[0].values)?;
@@ -305,9 +305,9 @@ impl<'s, T: Field> Sparse<'s, T> {
         Ok(a)
     }
 
-    /// Like `multigrid_values`, on the GPU, and divided by the largest one. The diagonal has to be
-    /// positive.
+    /// Like `multigrid_values`, on the GPU, and divided by the largest one.
     fn put_real_values(&mut self, to: &mut Buffer<f64>) -> Result<()> {
+        let sign = self.multigrid_sign()?;
         let (kernels, stream) = (self.kernels()?, self.stream);
         let (n, len) = (self.shape[0] as u32, self.len as u32);
         let per_block = len
@@ -318,7 +318,7 @@ impl<'s, T: Field> Sparse<'s, T> {
         let mut largest = Buffer::<f64>::zeroed(stream, blocks as usize)?;
         let everything = Grid::covering(len, BLOCK);
         // SAFETY of all launches: the arguments match. All of the diagonal is stored, because it
-        // is positive.
+        // is not 0.
         unsafe {
             stream.launch(
                 &kernels.real_parts,
@@ -327,7 +327,7 @@ impl<'s, T: Field> Sparse<'s, T> {
             )?;
             if T::PARTS == 2 {
                 let helper = self.helper.as_ref().expect("the matrix is square");
-                let args = (&mut *to, &helper.diagonal, &self.values, n);
+                let args = (&mut *to, &helper.diagonal, &self.values, sign, n);
                 stream.launch(&kernels.add_damping, Grid::covering(n, BLOCK), args)?;
             }
             let args = (&mut largest, &*to, len, per_block);
@@ -339,7 +339,7 @@ impl<'s, T: Field> Sparse<'s, T> {
             return Err(invalid("multigrid: an element is not finite".into()));
         }
         // SAFETY: as above.
-        unsafe { stream.launch(&kernels.divide, everything, (to, largest, len)) }
+        unsafe { stream.launch(&kernels.divide, everything, (to, sign * largest, len)) }
     }
 }
 
@@ -487,6 +487,9 @@ mod tests {
         matches_the_cpu(|re, _| re);
         matches_the_cpu(|re, _| re as f32);
         matches_the_cpu(Complex::<f64>::new);
+        // With a negative diagonal.
+        matches_the_cpu(|re, _| -re);
+        matches_the_cpu(|re, im| Complex::new(-re, im));
         matches_the_cpu(|re, im| Complex::new(re as f32, im as f32));
     }
 }
