@@ -15,7 +15,7 @@ rocsolver = ["rocblas", "rocm-sys/rocsolver"]
 # The `fft` module. Links libhipfft.
 hipfft = ["rocm-sys/hipfft", "dep:num-complex"]
 # The `sparse` module. Links libhipsparse.
-hipsparse = ["rocblas", "rocm-sys/hipsparse"]
+hipsparse = ["rocm-sys/hipsparse"]
 # The `nn` module. Links libMIOpen.
 miopen = ["rocm-sys/miopen", "dep:half", "dep:safetensors", "dep:serde_json"]
 

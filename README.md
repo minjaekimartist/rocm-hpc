@@ -50,7 +50,7 @@ hpc = { path = "../hpc", features = ["rocblas", "miopen"] }
 | `rocblas` | `hpc::blas` | Matrix products in `f64`, `f32`, `f16` and `bf16`, also batched, and a search for the fastest kernel |
 | `rocsolver` | `hpc::solver` | Linear systems, least squares and symmetric eigenvalues in `f64` and `f32`. Includes `rocblas` |
 | `hipfft` | `hpc::fft` | Fourier transforms of complex and real numbers in 1 to 3 dimensions, also batched, in `f64` and `f32` |
-| `hipsparse` | `hpc::sparse` | Products of sparse matrices and vectors, and a conjugate gradient solver, in `f64` and `f32`. Includes `rocblas` |
+| `hipsparse` | `hpc::sparse` | Products of sparse matrices and vectors, and a conjugate gradient solver, in `f64` and `f32` |
 | `miopen` | `hpc::nn` | Convolution, pooling, normalization, activations, softmax, embeddings, with gradients; cross-entropy, SGD, Adam, gradient clipping; checkpoints and safetensors files |
 | both | `hpc::nn` | Attention with rotary positions, shared key and value heads, and a cache for writing text |
 
@@ -116,7 +116,7 @@ fn main() -> hpc::Result<()> {
 - **Only launching your own kernels is `unsafe`** among the everyday functions, because
   Rust cannot check them. Wrong sizes or shapes elsewhere return an `Error`.
 - **The first call is slow.** rocBLAS and MIOpen load or compile kernels then. MIOpen
-  keeps them on disk, and so does `nn` with its own, in `~/.cache/hpc`. `HPC_CACHE_DIR`
+  keeps them on disk, and so do `nn` and `sparse`, in `~/.cache/hpc`. `HPC_CACHE_DIR`
   sets another directory, or turns this off if it is empty. For `fft`, set
   `ROCFFT_RTC_CACHE_PATH` to the name of a file, or every program start compiles again.
 

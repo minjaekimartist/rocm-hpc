@@ -4,7 +4,6 @@
 
 use hpc::{
     Buffer, Device, Error, Pool, Stream,
-    blas::Blas,
     sparse::{Real, Solved, Sparse, conjugate_gradient},
 };
 
@@ -173,7 +172,6 @@ fn residual<T: Num>(a: &Triplets<T>, x: &[T], b: &[T]) -> f64 {
 
 fn solves<T: Num>(tolerance: f64) {
     let s = stream();
-    let mut blas = Blas::new(&s).unwrap();
     for (n, rough) in [(1, false), (2, false), (12, false), (12, true), (30, true)] {
         let a = heat::<T>(n, rough);
         let size = n * n * n;
@@ -181,7 +179,7 @@ fn solves<T: Num>(tolerance: f64) {
         let b = Random(3).vector::<T>(size);
         let gb = Buffer::from_slice(&s, &b).unwrap();
         let mut x = Buffer::zeroed(&s, size).unwrap();
-        let end = conjugate_gradient(&mut blas, &mut m, &gb, &mut x, tolerance, 2000).unwrap();
+        let end = conjugate_gradient(&mut m, &gb, &mut x, tolerance, 2000).unwrap();
         assert!(
             end.converged && end.residual <= tolerance,
             "{n} {rough}: {end:?}"
@@ -192,7 +190,7 @@ fn solves<T: Num>(tolerance: f64) {
 
         // Starting from the solution takes no steps, and leaves it as it is.
         let before = s.read(&x).unwrap();
-        let again = conjugate_gradient(&mut blas, &mut m, &gb, &mut x, tolerance, 2000).unwrap();
+        let again = conjugate_gradient(&mut m, &gb, &mut x, tolerance, 2000).unwrap();
         assert_eq!((again.steps, again.converged), (0, true));
         assert!(s.read(&x).unwrap() == before);
     }
@@ -211,7 +209,6 @@ fn solves_f64() {
 #[test]
 fn stops_when_it_has_to() {
     let s = stream();
-    let mut blas = Blas::new(&s).unwrap();
     let n = 20 * 20 * 20;
     let a = heat::<f32>(20, true);
     let mut m = Sparse::from_triplets(&s, n, n, &a).unwrap();
@@ -220,7 +217,7 @@ fn stops_when_it_has_to() {
 
     // Impossible for f32, and noticed long before the last step.
     let mut x = Buffer::zeroed(&s, n).unwrap();
-    let end = conjugate_gradient(&mut blas, &mut m, &gb, &mut x, 0.0, 20_000).unwrap();
+    let end = conjugate_gradient(&mut m, &gb, &mut x, 0.0, 20_000).unwrap();
     assert!(!end.converged && end.steps < 10_000, "{end:?}");
     assert!(end.residual < 1e-3, "{end:?}");
     let real = residual(&a, &s.read(&x).unwrap(), &b);
@@ -231,10 +228,10 @@ fn stops_when_it_has_to() {
 
     // Too few steps.
     let mut x = Buffer::zeroed(&s, n).unwrap();
-    let end = conjugate_gradient(&mut blas, &mut m, &gb, &mut x, 1e-4, 3).unwrap();
+    let end = conjugate_gradient(&mut m, &gb, &mut x, 1e-4, 3).unwrap();
     assert_eq!((end.converged, end.steps), (false, 3));
     let mut x = Buffer::zeroed(&s, n).unwrap();
-    let end = conjugate_gradient(&mut blas, &mut m, &gb, &mut x, 1e-4, 0).unwrap();
+    let end = conjugate_gradient(&mut m, &gb, &mut x, 1e-4, 0).unwrap();
     let nothing = Solved {
         converged: false,
         steps: 0,
@@ -245,13 +242,13 @@ fn stops_when_it_has_to() {
     // Zeros need no steps, whatever the first guess.
     let mut x = gb;
     let zeros = Buffer::zeroed(&s, n).unwrap();
-    let end = conjugate_gradient(&mut blas, &mut m, &zeros, &mut x, 0.0, 9).unwrap();
+    let end = conjugate_gradient(&mut m, &zeros, &mut x, 0.0, 9).unwrap();
     assert_eq!((end.converged, end.steps, end.residual), (true, 0, 0.0));
     assert!(s.read(&x).unwrap().iter().all(|&x| x == 0.0));
 
     // NaN does not look like a solution.
     let b = Buffer::from_slice(&s, &vec![f32::NAN; n]).unwrap();
-    let end = conjugate_gradient(&mut blas, &mut m, &b, &mut x, 1e-4, 9).unwrap();
+    let end = conjugate_gradient(&mut m, &b, &mut x, 1e-4, 9).unwrap();
     assert!(!end.converged && end.residual.is_nan());
 }
 
@@ -324,11 +321,9 @@ fn misuse_is_an_error() {
     m.multiply(1.0, &three, 0.0, &mut two).unwrap();
     assert_eq!(s.read(&two).unwrap(), [5.0, 0.0]);
 
-    let mut blas = Blas::new(&s).unwrap();
     let b = Buffer::from_slice(&s, &[1.0, 1.0]).unwrap();
-    let mut solve = |m: &mut Sparse<f64>, tolerance| {
-        conjugate_gradient(&mut blas, m, &b, &mut two, tolerance, 10)
-    };
+    let mut solve =
+        |m: &mut Sparse<f64>, tolerance| conjugate_gradient(m, &b, &mut two, tolerance, 10);
     invalid(solve(&mut m, 0.1), "square");
     // A negative and a missing element on the diagonal, and one that only shows later.
     let mut bad = triplets(2, 2, &[(0, 0, 1.0), (1, 1, -1.0)]).unwrap();
@@ -345,12 +340,6 @@ fn misuse_is_an_error() {
     invalid(solve(&mut good, f64::NAN), "tolerance");
     assert!(solve(&mut good, 1e-12).unwrap().converged);
     assert_eq!(s.read(&two).unwrap(), [1.0, 0.25]);
-    let other = stream();
-    let mut blas = Blas::new(&other).unwrap();
-    invalid(
-        conjugate_gradient(&mut blas, &mut good, &b, &mut two, 0.1, 9),
-        "same stream",
-    );
 }
 
 fn m2(s: &Stream) -> Buffer<f64> {
