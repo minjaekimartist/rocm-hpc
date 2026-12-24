@@ -565,6 +565,31 @@ fn conditions<T: Num>() {
     }
 }
 
+/// rocSOLVER's own LU skips some pivots, and then takes matrices like these for singular.
+fn lu_finds_every_pivot<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [32, 64, 65, 200] {
+        for seed in 0..12 {
+            // One element in each row and column.
+            let keys = Mat::random(n, 1, 100 + seed);
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| keys.at(a, 0).re.total_cmp(&keys.at(b, 0).re));
+            let a = Mat::new(n, n, |r, c| {
+                let x = if order[c] == r { (n - c) as f64 } else { 0.0 };
+                C::new(0.0, x)
+            });
+            let b = Mat::random(n, 2, seed);
+            let (mut ga, mut gb) = (a.to_gpu::<T>(&s), b.to_gpu::<T>(&s));
+            let lu = Lu::new(&mut blas, view(&mut ga, n, n))
+                .unwrap_or_else(|e| panic!("{n}, seed {seed}: {e}"));
+            lu.solve(&mut blas, view(&mut gb, n, 2)).unwrap();
+            let x = Mat::from_gpu(&s, n, 2, &gb);
+            solves::<T>("lu", &a, &x, &b);
+        }
+    }
+}
+
 macro_rules! both {
     ($($name:ident: $f:ident($($single:expr)?; $($double:expr)?);)*) => {$(
         mod $name {
@@ -579,6 +604,7 @@ macro_rules! both {
 both! {
     linear_systems: systems(;);
     many_systems: batches(;);
+    pivots: lu_finds_every_pivot(;);
     hermitian_eigen: eigen(;);
     eigen_sizes: eigen_of_sizes(&[1e-30, 1e-21, 1e18, 1e25]; &[1e-280, 1e-200, 1e155, 1e200, 1e280]);
     least_squares_fit: least(&[1.0, 1e-18, 1e-21, 1e-24, 1e19]; &[1.0, 1e-150, 1e-160, 1e155]);

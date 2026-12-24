@@ -29,7 +29,7 @@
 
 use crate::{
     Buffer,
-    blas::{Blas, Complex, Float, MatMut},
+    blas::{BatchMut, Blas, Complex, Float, MatMut},
     error::{Error, Result, check_blas},
     sys::{rocblas as rb, rocsolver::rocblas_evect},
 };
@@ -37,6 +37,7 @@ use crate::{
 mod batch;
 mod cholesky;
 mod condition;
+mod lu;
 mod noise;
 mod svd;
 pub use batch::{CholeskyBatch, LuBatch};
@@ -78,21 +79,13 @@ impl<'a, T: Field> Lu<'a, T> {
     /// matrix without a unique solution can still seem to have one. To find out, use
     /// [`condition`](Self::condition).
     pub fn new(blas: &mut Blas<'_>, a: MatMut<'a, T>) -> Result<Self> {
-        let n = square("Lu", &a)?;
-        let mut pivots = Buffer::zeroed(blas.stream(), a.rows)?;
-        let ld = int(a.ld)?;
+        square("Lu", &a)?;
         a.memory.use_on(blas.stream())?;
-        let p = pivots.as_mut_ptr();
-        let info = factor(blas, "rocsolver_getrf", n, |handle, info| {
-            // SAFETY: `a` is a valid matrix of this size on this device, and there is
-            // a pivot for each column.
-            unsafe { T::getrf(handle, n, n, a.ptr, ld, p, info) }
-        })?;
-        match info {
+        // SAFETY: `a` is a valid matrix of this size on this device.
+        let (pivots, info) = unsafe { lu::factor(blas, &Matrices::one(&a)?)? };
+        match info[0] {
             0 => Ok(Lu { factors: a, pivots }),
-            column => Err(Error::Singular {
-                column: column as usize - 1,
-            }),
+            column => Err(Error::Singular { column: column - 1 }),
         }
     }
 
@@ -156,16 +149,8 @@ impl<'a, T: Field> Cholesky<'a, T> {
     pub fn new(blas: &mut Blas<'_>, a: MatMut<'a, T>) -> Result<Self> {
         square("Cholesky", &a)?;
         a.memory.use_on(blas.stream())?;
-        let (n, ld) = (a.rows, a.ld);
-        let one = cholesky::Matrices {
-            a: a.ptr,
-            n,
-            ld,
-            stride: ld.checked_mul(n).ok_or(Error::SizeOverflow)?,
-            count: 1,
-        };
         // SAFETY: `a` is a valid matrix of this size on this device.
-        match unsafe { cholesky::factor(blas, &one)? }[0] {
+        match unsafe { cholesky::factor(blas, &Matrices::one(&a)?)? }[0] {
             0 => Ok(Cholesky { factor: a }),
             size => Err(Error::NotPositiveDefinite { size }),
         }
@@ -346,6 +331,38 @@ fn eigen<T: Field>(
     Err(Error::NoConvergence)
 }
 
+/// One or more matrices of the same size.
+struct Matrices<T> {
+    a: *mut T,
+    n: usize,
+    ld: usize,
+    /// From one matrix to the next.
+    stride: usize,
+    count: usize,
+}
+
+impl<T> Matrices<T> {
+    fn one(a: &MatMut<'_, T>) -> Result<Self> {
+        Ok(Matrices {
+            a: a.ptr,
+            n: a.rows,
+            ld: a.ld,
+            stride: a.ld.checked_mul(a.rows).ok_or(Error::SizeOverflow)?,
+            count: 1,
+        })
+    }
+
+    fn all(a: &BatchMut<'_, T>) -> Self {
+        Matrices {
+            a: a.first.ptr,
+            n: a.first.rows,
+            ld: a.first.ld,
+            stride: a.stride,
+            count: a.count,
+        }
+    }
+}
+
 /// Runs a routine that reports problems on the GPU, waits, and returns what it
 /// reported. Does nothing if `n` is 0.
 fn factor(
@@ -409,9 +426,6 @@ mod sealed {
     };
 
     functions! { Lapack:
-        getrf(m: i32, n: i32, a: *mut Self, lda: i32, p: *mut i32, info: *mut i32)
-            = rs::rocsolver_sgetrf, rs::rocsolver_dgetrf, rs::rocsolver_cgetrf,
-              rs::rocsolver_zgetrf;
         getrs(op: rb::rocblas_operation, n: i32, count: i32, a: *mut Self, lda: i32,
               p: *const i32, b: *mut Self, ldb: i32)
             = rs::rocsolver_sgetrs, rs::rocsolver_dgetrs, rs::rocsolver_cgetrs,

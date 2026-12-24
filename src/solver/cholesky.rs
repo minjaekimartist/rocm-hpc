@@ -13,16 +13,6 @@ use super::*;
 /// The largest size to use rocSOLVER for. More is not safe, see above.
 const BLOCK: usize = 64;
 
-/// One or more matrices of the same size. Only their lower triangles count.
-pub(super) struct Matrices<T> {
-    pub a: *mut T,
-    pub n: usize,
-    pub ld: usize,
-    /// From one matrix to the next.
-    pub stride: usize,
-    pub count: usize,
-}
-
 /// Factors all of them in place, and waits. Returns 0 for each matrix that is positive definite,
 /// and for others the size of the first leading part that is not.
 ///

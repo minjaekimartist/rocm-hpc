@@ -1207,3 +1207,55 @@ fn cholesky_is_right_on_a_busy_gpu() {
         }
     });
 }
+
+/// rocSOLVER's own LU skips some pivots, and then takes matrices like these for singular.
+fn lu_finds_every_pivot<T: Num>() {
+    let s = stream();
+    let mut blas = Blas::new(&s).unwrap();
+    for n in [5, 32, 50, 64, 65, 100, 200, 300] {
+        let mut all = Vec::new();
+        for seed in 0..12 {
+            // A triangle with few elements, and its rows in another order.
+            let keys = Mat::random::<f64>(n, 1, 100 + seed);
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| keys.at(a, 0).total_cmp(&keys.at(b, 0)));
+            let few = Mat::random::<f32>(n, n, 200 + seed);
+            let (density, largest) = (0.05 * (seed % 4) as f64, few.largest());
+            let a = few.map(|r, c, x| match order[r] {
+                row if row == c => 1.0,
+                row if row < c && x.abs() > (1.0 - density) * largest => 0.5,
+                _ => 0.0,
+            });
+            all.push(a);
+        }
+        for (seed, a) in all.iter().enumerate() {
+            let mut on_gpu = Gpu::<T>::new(&s, a);
+            let lu = Lu::new(&mut blas, on_gpu.view());
+            assert!(lu.is_ok(), "{n}, seed {seed}: {:?}", lu.err());
+        }
+        let mut batch = GpuBatch::<T>::new(&s, &all);
+        let lu = LuBatch::new(&mut blas, batch.view()).unwrap();
+        assert!(lu.failed().is_empty(), "{n}: {:?} failed", lu.failed());
+
+        // With the best pivots, no factor is larger than 1.
+        let full: Vec<Mat> = (0..4).map(|i| Mat::random::<T>(n, n, 300 + i)).collect();
+        let mut batch = GpuBatch::<T>::new(&s, &full);
+        LuBatch::new(&mut blas, batch.view()).unwrap();
+        let mut single = Gpu::<T>::new(&s, &full[0]);
+        Lu::new(&mut blas, single.view()).unwrap();
+        for f in batch.read(&s).into_iter().chain([single.read(&s)]) {
+            let lower = f.map(|r, c, x| if r > c { x } else { 0.0 });
+            assert!(lower.largest() < 1.0 + 1e-5, "{n}: {}", lower.largest());
+        }
+    }
+}
+
+#[test]
+fn lu_finds_every_pivot_f32() {
+    lu_finds_every_pivot::<f32>();
+}
+
+#[test]
+fn lu_finds_every_pivot_f64() {
+    lu_finds_every_pivot::<f64>();
+}

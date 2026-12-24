@@ -1,7 +1,6 @@
 //! Many systems of the same size at once.
 
 use super::*;
-use crate::blas::BatchMut;
 
 /// Many square matrices of the same size, each factored like [`Lu`].
 ///
@@ -42,21 +41,11 @@ impl<'a, T: Field> LuBatch<'a, T> {
     /// # }
     /// ```
     pub fn new(blas: &mut Blas<'_>, a: BatchMut<'a, T>) -> Result<Self> {
-        let n = square("LuBatch", &a.first)?;
-        let (ld, stride, count) = (int(a.first.ld)?, a.stride as i64, int(a.count)?);
-        let len = a.first.rows.checked_mul(a.count);
-        let mut pivots = Buffer::zeroed(blas.stream(), len.ok_or(Error::SizeOverflow)?)?;
+        square("LuBatch", &a.first)?;
         a.first.memory.use_on(blas.stream())?;
-        let p = pivots.as_mut_ptr();
-        let name = "rocsolver_getrf_strided_batched";
-        let failed = factor_all(blas, name, n, a.count, |handle, info| {
-            // SAFETY: `a` has valid matrices of this size on this device that do not
-            // overlap, and there is a pivot for each column of each.
-            unsafe {
-                let a = a.first.ptr;
-                T::getrf_batch(handle, n, n, a, ld, stride, p, n.into(), info, count)
-            }
-        })?;
+        // SAFETY: `a` has valid matrices of this size on this device that do not overlap.
+        let (pivots, info) = unsafe { lu::factor(blas, &Matrices::all(&a))? };
+        let failed = (0..info.len()).filter(|&i| info[i] != 0).collect();
         Ok(LuBatch {
             factors: a,
             pivots,
@@ -144,15 +133,8 @@ impl<'a, T: Field> CholeskyBatch<'a, T> {
     pub fn new(blas: &mut Blas<'_>, a: BatchMut<'a, T>) -> Result<Self> {
         square("CholeskyBatch", &a.first)?;
         a.first.memory.use_on(blas.stream())?;
-        let all = cholesky::Matrices {
-            a: a.first.ptr,
-            n: a.first.rows,
-            ld: a.first.ld,
-            stride: a.stride,
-            count: a.count,
-        };
         // SAFETY: `a` has valid matrices of this size on this device that do not overlap.
-        let info = unsafe { cholesky::factor(blas, &all)? };
+        let info = unsafe { cholesky::factor(blas, &Matrices::all(&a))? };
         let failed = (0..info.len()).filter(|&i| info[i] != 0).collect();
         Ok(CholeskyBatch { factors: a, failed })
     }
@@ -182,25 +164,6 @@ impl<'a, T: Field> CholeskyBatch<'a, T> {
             unsafe { T::potrs_batch(handle, LOWER, n, columns, a, lda, sa, b, ldb, sb, count) }
         })
     }
-}
-
-/// Like [`factor`] for a batch. Returns the matrices with problems.
-fn factor_all(
-    blas: &mut Blas<'_>,
-    name: &'static str,
-    n: i32,
-    count: usize,
-    f: impl FnOnce(rb::rocblas_handle, *mut i32) -> rb::rocblas_status,
-) -> Result<Vec<usize>> {
-    if n == 0 || count == 0 {
-        return Ok(Vec::new());
-    }
-    let stream = blas.stream();
-    let mut info = Buffer::zeroed(stream, count)?;
-    let to = info.as_mut_ptr();
-    call(blas, name, |handle| f(handle, to))?;
-    let info = stream.read(&info)?.into_iter().enumerate();
-    Ok(info.filter(|&(_, i)| i != 0).map(|(at, _)| at).collect())
 }
 
 /// Like [`system`], and the number of matrices.
@@ -240,6 +203,10 @@ pub(super) mod sealed {
               info: *mut i32, count: i32)
             = rs::rocsolver_sgetrf_strided_batched, rs::rocsolver_dgetrf_strided_batched,
               rs::rocsolver_cgetrf_strided_batched, rs::rocsolver_zgetrf_strided_batched;
+        getrf_wide(m: i64, n: i64, a: *mut Self, lda: i64, sa: i64, p: *mut i64, sp: i64,
+              info: *mut i64, count: i64)
+            = rs::rocsolver_sgetrf_strided_batched_64, rs::rocsolver_dgetrf_strided_batched_64,
+              rs::rocsolver_cgetrf_strided_batched_64, rs::rocsolver_zgetrf_strided_batched_64;
         getrs_batch(op: rb::rocblas_operation, n: i32, columns: i32, a: *mut Self, lda: i32,
               sa: i64, p: *const i32, sp: i64, b: *mut Self, ldb: i32, sb: i64, count: i32)
             = rs::rocsolver_sgetrs_strided_batched, rs::rocsolver_dgetrs_strided_batched,
