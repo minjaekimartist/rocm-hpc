@@ -2,6 +2,8 @@
 name = "hpc"
 version = "0.1.0"
 edition = "2024"
+description = "Computing on AMD GPUs with HIP, rocBLAS and MIOpen"
+readme = "README.md"
 
 [features]
 # The `blas` module. Links librocblas.

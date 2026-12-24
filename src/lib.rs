@@ -53,3 +53,8 @@ pub use pool::{Pool, PoolStats};
 /// The raw bindings this crate is built on.
 pub use rocm_sys as sys;
 pub use stream::Stream;
+
+/// Runs the code in the README as tests.
+#[cfg(all(doctest, feature = "rocblas", feature = "miopen"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
