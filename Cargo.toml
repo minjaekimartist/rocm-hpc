@@ -21,7 +21,7 @@ rocm-sys = { path = "crates/rocm-sys", features = ["hiprtc"] }
 minijinja = { version = "3", features = ["json", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 serde_json = "1"
-tokenizers = { version = "1", default-features = false, features = ["bpe", "convert"] }
+tokenizers = { version = "1", default-features = false, features = ["bpe", "convert", "normalizers"] }
 
 [package.metadata.docs.rs]
 all-features = true

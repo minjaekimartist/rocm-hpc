@@ -26,8 +26,9 @@
 //!     models/SmolLM2-360M-Instruct --chat "You are a friendly pirate."
 //! ```
 //!
-//! Works for models with the architecture of Llama 1 to 3. Others are refused, see
-//! `Config::read`. Large ones come in several files, which
+//! Works for models with the architecture of Llama 1 to 3 or Qwen2, such as
+//! [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct). Others
+//! are refused, see `Config::read`. Large ones come in several files, which
 //! `model.safetensors.index.json` lists. Download that as well then.
 
 use hpc::blas::{Blas, MatMut, MatRef, Scalar};
@@ -83,6 +84,8 @@ struct Config {
     rotary: f32,
     scaling: Option<RotaryScaling>,
     epsilon: f32,
+    /// Whether queries, keys and values have a bias, as in Qwen2.
+    biased: bool,
     /// Whether the scores use the same matrix as the embedding.
     tied: bool,
     /// The most tokens it was made for.
@@ -116,13 +119,17 @@ impl Config {
             Value::Null => &scaling["type"], // in old files
             kind => kind,
         };
-        let supported = json["model_type"] == "llama"
+        let biased = json["model_type"] == "qwen2";
+        let supported = (biased || json["model_type"] == "llama")
+            && json["use_sliding_window"] != true
             && json["hidden_act"] == "silu"
             && json["attention_bias"] != true
             && json["mlp_bias"] != true
             && (kind.is_null() || kind == "default" || kind == "llama3");
         if !supported {
-            return Err("config: only the architecture of Llama 1 to 3 is supported".into());
+            return Err(
+                "config: only the architectures of Llama 1 to 3 and Qwen2 are supported".into(),
+            );
         }
         let scaling = if kind == "llama3" {
             let number = |key: &str| match scaling[key].as_f64() {
@@ -152,6 +159,7 @@ impl Config {
             rotary: rotary["rope_theta"].as_f64().unwrap_or(10000.0) as f32,
             scaling,
             epsilon: json["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+            biased,
             tied: json["tie_word_embeddings"] == true,
             longest: size("max_position_embeddings")?,
             ends: ends(&json["eos_token_id"]),
@@ -197,18 +205,18 @@ impl<'a> Weights<'a> {
     }
 
     fn values<T: Number>(&self, name: &str, shape: &[usize]) -> Result<Vec<T>> {
-        let name = format!("{name}.weight");
-        let file = self.files.iter().find(|f| f.shape(&name).is_ok());
+        let file = self.files.iter().find(|f| f.shape(name).is_ok());
         let file = file.ok_or(format!("there is no `{name}`"))?;
-        let found = file.shape(&name)?;
+        let found = file.shape(name)?;
         if found != shape {
             return Err(format!("`{name}` has shape {found:?}, expected {shape:?}").into());
         }
-        Ok(file.read(&name)?)
+        Ok(file.read(name)?)
     }
 
     fn load<T: Number>(&self, name: &str, shape: &[usize]) -> Result<Buffer<T>> {
-        Ok(Buffer::from_slice(self.stream, &self.values(name, shape)?)?)
+        let values = self.values(&format!("{name}.weight"), shape)?;
+        Ok(Buffer::from_slice(self.stream, &values)?)
     }
 
     /// One matrix that computes queries, keys and values, as [`Attention`] takes
@@ -218,19 +226,35 @@ impl<'a> Weights<'a> {
     /// is half a head away, here it is the next one. So the rows of a head for queries
     /// and keys change places.
     fn qkv<T: Number>(&self, layer: &str, c: &Config) -> Result<Buffer<T>> {
+        self.joined(layer, "weight", c, &[c.width])
+    }
+
+    /// The same for what is added to them.
+    fn qkv_bias<T: Number>(&self, layer: &str, c: &Config) -> Result<Buffer<T>> {
+        self.joined(layer, "bias", c, &[])
+    }
+
+    fn joined<T: Number>(
+        &self,
+        layer: &str,
+        kind: &str,
+        c: &Config,
+        row: &[usize],
+    ) -> Result<Buffer<T>> {
         let size = c.width / c.heads;
-        let mut all = Vec::with_capacity(c.qkv() * c.width);
+        let len: usize = row.iter().product();
+        let mut all = Vec::with_capacity(c.qkv() * len);
         for (part, heads) in [("q", c.heads), ("k", c.kv_heads), ("v", c.kv_heads)] {
-            let name = format!("{layer}.self_attn.{part}_proj");
-            let values = self.values::<T>(&name, &[heads * size, c.width])?;
+            let name = format!("{layer}.self_attn.{part}_proj.{kind}");
+            let values = self.values::<T>(&name, &[&[heads * size], row].concat())?;
             for head in 0..heads {
                 for i in 0..size {
                     let row = match part {
                         "v" => i,
                         _ => i / 2 + i % 2 * (size / 2),
                     };
-                    let start = (head * size + row) * c.width;
-                    all.extend_from_slice(&values[start..start + c.width]);
+                    let start = (head * size + row) * len;
+                    all.extend_from_slice(&values[start..start + len]);
                 }
             }
         }
@@ -241,6 +265,7 @@ impl<'a> Weights<'a> {
 struct Layer<T> {
     attention_norm: Buffer<T>,
     qkv: Buffer<T>,
+    qkv_bias: Option<Buffer<T>>,
     out: Buffer<T>,
     mlp_norm: Buffer<T>,
     gate: Buffer<T>,
@@ -270,6 +295,8 @@ struct Model<'s, T> {
     cache: KvCache<T>,
     /// The new tokens, and which of them are the last of each text.
     ids: Buffer<u32>,
+    /// Looks up the same row for every token.
+    zeros: Buffer<u32>,
     /// `[tokens, width]`, the vectors that all layers add to.
     state: Buffer<T>,
     normed: Buffer<T>,
@@ -316,6 +343,10 @@ impl<'s, T: Number> Model<'s, T> {
             Ok(Layer {
                 attention_norm: load("input_layernorm", &[c.width])?,
                 qkv: w.qkv(&name, &c)?,
+                qkv_bias: match c.biased {
+                    true => Some(w.qkv_bias(&name, &c)?),
+                    false => None,
+                },
                 out: load("self_attn.o_proj", &[c.width, c.width])?,
                 mlp_norm: load("post_attention_layernorm", &[c.width])?,
                 gate: load("mlp.gate_proj", &[c.hidden, c.width])?,
@@ -348,6 +379,7 @@ impl<'s, T: Number> Model<'s, T> {
             cache: KvCache::new(s, &attention, c.layers)?,
             attention,
             ids: Buffer::zeroed(s, n + batch)?,
+            zeros: Buffer::zeroed(s, n)?,
             state: room(c.width)?,
             normed: room(c.width)?,
             mixed: room(c.width)?,
@@ -394,7 +426,18 @@ impl<'s, T: Number> Model<'s, T> {
                 TensorMut::new(normed, &all)?,
             )?;
             let shape = [c.qkv(), c.width];
-            linear(blas, &layer.qkv, shape, normed, n, 0.0, &mut self.projected)?;
+            let y = &mut self.projected;
+            let mut keep = 0.0;
+            if let Some(bias) = &layer.qkv_bias {
+                // Every token starts with a copy of it.
+                nn.embedding(
+                    TensorRef::new(bias, &[1, c.qkv()])?,
+                    TensorRef::new(&self.zeros, &[n])?,
+                    TensorMut::new(y, &[n, c.qkv()])?,
+                )?;
+                keep = 1.0;
+            }
+            linear(blas, &layer.qkv, shape, normed, n, keep, y)?;
             self.attention.extend(
                 nn,
                 blas,
@@ -811,6 +854,7 @@ mod tests {
     fn tiny<T: Number>(eps: f32) {
         tiny_model::<T>("tiny-llama", eps);
         tiny_model::<T>("tiny-llama-scaled", eps);
+        tiny_model::<T>("tiny-qwen2", eps);
     }
 
     fn tiny_model<T: Number>(name: &str, eps: f32) {
@@ -911,7 +955,8 @@ mod tests {
         };
         assert!(read("silu", "silu").is_ok());
         for (from, to) in [
-            (r#""llama""#, r#""qwen2""#),
+            (r#""llama""#, r#""qwen3""#),
+            (r#""llama""#, r#""qwen2", "use_sliding_window": true"#),
             ("silu", "gelu"),
             (r#""attention_bias": false"#, r#""attention_bias": true"#),
             (r#""mlp_bias": false"#, r#""mlp_bias": true"#),
@@ -922,6 +967,8 @@ mod tests {
         ] {
             assert!(read(from, to).is_err(), "{to}");
         }
+        let biased = |to| read(r#""llama""#, to).unwrap().biased;
+        assert!(biased(r#""qwen2""#) && !biased(r#""llama""#));
         // Needs its numbers.
         assert!(read(r#""default""#, r#""llama3""#).is_err());
         // As in the files of Llama 3.1, which are older.
@@ -960,10 +1007,20 @@ mod tests {
         }
     }
 
-    /// The download is not part of the repository.
+    /// The downloads are not part of the repository.
     #[test]
     fn answers_the_same_as_the_original() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models/SmolLM2-360M-Instruct");
+        chats_like("SmolLM2-360M-Instruct", "chat.json");
+    }
+
+    #[test]
+    fn answers_the_same_as_qwen() {
+        chats_like("Qwen2.5-0.5B-Instruct", "chat-qwen2.5.json");
+    }
+
+    fn chats_like(model: &str, expected: &str) {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let dir = models.join(model);
         if !dir.join("model.safetensors").exists() {
             eprintln!("skipped: no model in {}", dir.display());
             return;
@@ -978,8 +1035,8 @@ mod tests {
                 messages: Vec::new(),
             }
         };
-        let mut chat = new_chat(256);
-        for turn in json(&data("chat.json"))["turns"].as_array().unwrap() {
+        let mut chat = new_chat(512);
+        for turn in json(&data(expected))["turns"].as_array().unwrap() {
             // Where it goes on without reading everything again.
             let seen = chat.writer.seen.clone();
             assert!(ids(&turn["prompt"]).starts_with(&seen));
